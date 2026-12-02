@@ -197,6 +197,14 @@ function serviceMetrics(s, radio) {
         ['SPA', ':' + (s.spa_port || 57022)],
       ];
     }
+    if (s.id === 'radar') {
+      return [
+        ['State', s.state],
+        ['Bands', '2.4 / 5 / 6 GHz'],
+        ['Sensing', 'Dual-RX OFDM CSI Micro-Doppler'],
+        ['SPA', ':' + (s.spa_port || 57023)],
+      ];
+    }
     return [
       ['State', s.state],
       ['SPA', s.spa_port ? ':' + s.spa_port : 'none'],
@@ -258,6 +266,25 @@ function serviceMetrics(s, radio) {
       ['Gain / Avg', ((st.config && st.config.gain) || 'agc') + ' · ' + ((st.config && st.config.avg_blocks) || 2) + '×'],
       ['Sweeps / Time', (st.stats ? st.stats.sweeps_total : 0) + ' · ' + sweepMs],
       ['Viewers', st.viewers ?? 0],
+    ];
+  }
+  if (s.id === 'radar') {
+    const cfg = st.config || {};
+    const fr = st.frame || {};
+    const bandName = cfg.band === 1 ? '5G' : (cfg.band === 2 ? '6G' : '2.4G');
+    const rfStr = bandName + ' Ch ' + (cfg.channel ?? '—') + (cfg.dual_rx ? ' · Dual-RX' : ' · 1-RX');
+    const motStr = (fr.state || 'STILL') + ' (' + ((fr.motion_score ?? 0).toFixed(0)) + ')';
+    const tgtStr = (fr.source_fps ? fr.source_fps.toFixed(1) + ' fps' : '0 fps') +
+      (fr.source_snr_db ? ' · ' + fr.source_snr_db.toFixed(0) + ' dB' : '') +
+      (fr.coherence ? ' · coh ' + fr.coherence.toFixed(2) : '');
+    const velStr = fr.peak_vel_ms && Math.abs(fr.peak_vel_ms) > 0.02
+      ? (fr.peak_vel_ms > 0 ? '+' : '') + fr.peak_vel_ms.toFixed(2) + ' m/s'
+      : '0.00 m/s';
+    return [
+      ['Channel / RX', rfStr],
+      ['Motion', motStr],
+      ['Illuminator', tgtStr],
+      ['Peak / Clients', velStr + ' · ' + (st.clients ?? 0)],
     ];
   }
   if (s.id === 'elrs') {

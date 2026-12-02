@@ -56,19 +56,20 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 10
+#define NUM_SERVICES 11
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
 	SVC_SIGWATCH = 1,
 	SVC_GPSVIEW = 2,
 	SVC_SPECTRUM = 3,
-	SVC_ELRS = 4,
-	SVC_ESB = 5,
-	SVC_ESB_VIDEO = 6,
-	SVC_DRONEID = 7,
-	SVC_SDR = 8,
-	SVC_TX = 9
+	SVC_RADAR = 4,
+	SVC_ELRS = 5,
+	SVC_ESB = 6,
+	SVC_ESB_VIDEO = 7,
+	SVC_DRONEID = 8,
+	SVC_SDR = 9,
+	SVC_TX = 10
 };
 
 struct service_cfg {
@@ -1765,7 +1766,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, sdr, tx, or all)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2041,7 +2042,8 @@ static int usage(void)
 		"       [--esb-script PATH] [--esb-run DIR] [--esb-pcap-port N] [--esb-http-port N]\n"
 		"       [--esb-video-script PATH] [--esb-video-run DIR] [--esb-video-port N]\n"
 		"       [--droneid-script PATH] [--droneid-run DIR] [--droneid-port N]\n"
-"       [--spectrum-script PATH] [--spectrum-run DIR] [--spectrum-port N]\n"
+		"       [--spectrum-script PATH] [--spectrum-run DIR] [--spectrum-port N]\n"
+		"       [--radar-script PATH] [--radar-run DIR] [--radar-port N]\n"
 		"       [--sdr-script PATH] [--sdr-run DIR] [--sdr-port N]\n"
 		"       [--tx-script PATH] [--tx-run DIR] [--tx-iq-port N] [--tx-ctl-port N]\n");
 	return 2;
@@ -2137,6 +2139,13 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 		} else if (!strcmp(a, "--spectrum-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_SPECTRUM].spa_port))
 				return -1;
+		} else if (!strcmp(a, "--radar-script")) {
+			c->svcs[SVC_RADAR].script = v;
+		} else if (!strcmp(a, "--radar-run")) {
+			c->svcs[SVC_RADAR].run_dir = v;
+		} else if (!strcmp(a, "--radar-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_RADAR].spa_port))
+				return -1;
 		} else if (!strcmp(a, "--sdr-script")) {
 			c->svcs[SVC_SDR].script = v;
 		} else if (!strcmp(a, "--sdr-run")) {
@@ -2216,6 +2225,16 @@ int main(int argc, char **argv)
 				.script = "/usr/sbin/w1700k-spectrum",
 				.run_dir = "/run/w1700k-spectrum",
 				.spa_port = 57022,
+				.pcap_port = 0,
+			},
+			[SVC_RADAR] = {
+				.id = "radar",
+				.name = "Wi-Fi Micro-Doppler Radar",
+				.daemon = "w1700k-radard",
+				.description = "Passive 2.4 / 5 / 6 GHz dual-RX OFDM CSI micro-Doppler, motion & respiration sensing SPA (direct irregular-time DFT, beacon/data isolation, signed radial velocity)",
+				.script = "/usr/sbin/w1700k-radar",
+				.run_dir = "/run/w1700k-radar",
+				.spa_port = 57023,
 				.pcap_port = 0,
 			},
 			[SVC_ELRS] = {

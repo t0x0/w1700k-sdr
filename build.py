@@ -77,9 +77,10 @@ TARGETS = {
     'esb-video': ((), [['services/esb-video/build.py', 'host']]),
     'droneid': ((), [['services/droneid/build.py', 'host']]),
     'spectrum': ((), [['services/spectrum/build.py', 'host']]),
+    'radar': ((), [['services/radar/build.py', 'host']]),
     'hub': ((), [['services/hub/build.py', 'host']]),
     'tx': ((), [['services/tx/build.py', 'host']]),
-    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'hub'), []),
+    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub'), []),
     'check': ((), [['tools/check_hw_names.py'], ['tools/test_report.py']]),
     'sweep': ((), [['tools/unit_sweep.py']]),
     'bench': ((), [['tools/host_bench.py']]),
@@ -89,16 +90,16 @@ TARGETS = {
 TX_AWARE_TARGETS = {'firmware', 'sdr', 'rootfs'}
 # Targets that build only on Linux: elsewhere they are a container's work.
 LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host',
-              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'droneid', 'spectrum', 'hub', 'tx'}
+              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'droneid', 'spectrum', 'radar', 'hub', 'tx'}
 CLEAN = ('platform/build/buildroot', 'platform/build/linux', 'platform/build/loader', 'platform/build/dumper',
          'platform/build/restorer', 'platform/build/mkimage', 'platform/build/bootstrap', 'platform/build/images',
          'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'kernel/w1700k_sdr/build',
          'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-         'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/hub/build', 'services/tx/build',
+         'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/hub/build', 'services/tx/build',
          'tools/dsp/build', 'tests/build')
 DISTCLEAN = ('platform/build', 'firmware/build', 'kernel/w1700k_sdr/build',
              'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-             'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/hub/build', 'services/tx/build',
+             'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/hub/build', 'services/tx/build',
              'tools/dsp/build', 'tests/build')
 
 # ---- the container ---------------------------------------------------------------------------
@@ -120,6 +121,7 @@ ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/
              ('services/esb-video/build/host', ('w1700k-esb-videod',)), ('services/esb-video/build/unit', ('w1700k-esb-videod',)),
              ('services/droneid/build/host', ('w1700k-droneidd',)), ('services/droneid/build/unit', ('w1700k-droneidd',)),
              ('services/spectrum/build/host', ('w1700k-specd',)), ('services/spectrum/build/unit', ('w1700k-specd',)),
+             ('services/radar/build/host', ('w1700k-radard',)), ('services/radar/build/unit', ('w1700k-radard',)),
              ('services/hub/build/host', ('w1700k-hubd', 'w1700k-sdrd')), ('services/hub/build/unit', ('w1700k-hubd', 'w1700k-sdrd')),
              ('services/tx/build/host', ('w1700k-txd',)), ('services/tx/build/unit', ('w1700k-txd',)),
              ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko',)), ('platform/build/logs', None))

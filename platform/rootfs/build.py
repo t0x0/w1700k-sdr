@@ -49,6 +49,7 @@ ESB = ROOT / 'services/esb/build/unit/w1700k-esbd'
 ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
 DRONEID = ROOT / 'services/droneid/build/unit/w1700k-droneidd'
 SPECTRUM = ROOT / 'services/spectrum/build/unit/w1700k-specd'
+RADAR = ROOT / 'services/radar/build/unit/w1700k-radard'
 HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'
 SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
@@ -192,7 +193,7 @@ def overlay_files(with_sdr, with_tx=False):
             files[name] = (data, overlay_mode(name))
     files['etc/fw_env.config'] = (fw_env_config().encode(), 0o644)
     if with_sdr:
-        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPS, ELRS, ESB, ESB_VIDEO, DRONEID, SPECTRUM, HUB, SDRD]
+        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPS, ELRS, ESB, ESB_VIDEO, DRONEID, SPECTRUM, RADAR, HUB, SDRD]
         if with_tx:
             needed.append(TX)
         missing = [path for path in needed if not path.is_file()]
@@ -210,6 +211,7 @@ def overlay_files(with_sdr, with_tx=False):
         files[f'usr/sbin/{ESB_VIDEO.name}'] = (ESB_VIDEO.read_bytes(), 0o755)
         files[f'usr/sbin/{DRONEID.name}'] = (DRONEID.read_bytes(), 0o755)
         files[f'usr/sbin/{SPECTRUM.name}'] = (SPECTRUM.read_bytes(), 0o755)
+        files[f'usr/sbin/{RADAR.name}'] = (RADAR.read_bytes(), 0o755)
         files[f'usr/sbin/{HUB.name}'] = (HUB.read_bytes(), 0o755)
         files[f'usr/sbin/{SDRD.name}'] = (SDRD.read_bytes(), 0o755)
         if with_tx:

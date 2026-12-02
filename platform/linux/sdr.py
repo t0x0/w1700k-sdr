@@ -152,6 +152,14 @@ def spectrum():
     return ROOT / 'services/spectrum/build/unit/w1700k-specd'
 
 
+def radar():
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/radar/build.py'), 'unit'], env=env).returncode:
+        raise cbuild.BuildFailed('the micro-Doppler radar did not build')
+    return ROOT / 'services/radar/build/unit/w1700k-radard'
+
+
 def tx():
     env = environment()
     env['CROSS_COMPILE'] = cross()
@@ -160,7 +168,7 @@ def tx():
     return ROOT / 'services/tx/build/unit/w1700k-txd'
 
 
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'elrs': elrs, 'esb': esb, 'esb-video': esb_video, 'droneid': droneid, 'spectrum': spectrum, 'hub': hub}
+RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'elrs': elrs, 'esb': esb, 'esb-video': esb_video, 'droneid': droneid, 'spectrum': spectrum, 'radar': radar, 'hub': hub}
 TX_STEPS = {'tx': tx}
 STEPS = {**RX_STEPS, **TX_STEPS}
 

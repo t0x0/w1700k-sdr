@@ -18,6 +18,7 @@ SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
 ELRS=${W1700K_ELRS:-/usr/sbin/w1700k-elrs}
 DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
+RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 ESB_VIDEO=${W1700K_ESB_VIDEO:-/usr/sbin/w1700k-esb-video}
@@ -75,12 +76,13 @@ arguments() {
 running() { pidof "$DAEMON" > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-sniffd w1700k-elrsd w1700k-droneidd w1700k-specd w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
+	pidof w1700k-sniffd w1700k-elrsd w1700k-droneidd w1700k-specd w1700k-radard w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
 	if [ -r "$STATE" ]; then
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null && return 0
 	fi
@@ -142,6 +144,9 @@ start() {
 	fi
 	if [ -x "$SPECTRUM" ]; then
 		"$SPECTRUM" stop || die "could not stop $SPECTRUM"
+	fi
+	if [ -x "$RADAR" ]; then
+		"$RADAR" stop || die "could not stop $RADAR"
 	fi
 	if [ -x "$SDR" ]; then
 		"$SDR" stop || die "could not stop $SDR"

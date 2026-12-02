@@ -47,6 +47,7 @@ RX_SERVICES = {
     'sigwatch':  ('services/sigwatch/build.py',  ['services/sigwatch/build/unit/w1700k-sigwatchd']),
     'gps':       ('services/gps/build.py',       ['services/gps/build/unit/w1700k-gpsd']),
     'spectrum':  ('services/spectrum/build.py',  ['services/spectrum/build/unit/w1700k-specd']),
+    'radar':     ('services/radar/build.py',     ['services/radar/build/unit/w1700k-radard']),
     'elrs':      ('services/elrs/build.py',      ['services/elrs/build/unit/w1700k-elrsd']),
     'esb':       ('services/esb/build.py',       ['services/esb/build/unit/w1700k-esbd']),
     'esb-video': ('services/esb-video/build.py', ['services/esb-video/build/unit/w1700k-esb-videod']),
@@ -62,14 +63,14 @@ SERVICES = {**RX_SERVICES, **TX_SERVICES}
 OVERLAY_SCRIPTS = (
     'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
     'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
-    'w1700k-network', 'w1700k-sdr', 'w1700k-sigwatch', 'w1700k-sniffer',
+    'w1700k-network', 'w1700k-radar', 'w1700k-sdr', 'w1700k-sigwatch', 'w1700k-sniffer',
     'w1700k-spectrum',
 )
 TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
 
 OVERLAY_CONFS = (
     'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
-    'hub.conf', 'sdr.conf', 'sigwatch.conf', 'spectrum.conf',
+    'hub.conf', 'radar.conf', 'sdr.conf', 'sigwatch.conf', 'spectrum.conf',
 )
 TX_OVERLAY_CONFS = ('tx.conf',)
 TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'

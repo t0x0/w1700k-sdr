@@ -54,9 +54,10 @@
 #define GAIN_AGC 1
 #define GAIN_FIXED 2
 #define CLIP 7800
-#define CLIP_LOOKS_STEP 200		/* >= 5.1 ms/s (0.5%) sustained clipping before stepping LNA down */
-#define QUIET 3200			/* -8.2 dBFS -> safe >2 dB headroom after stepping up 1 rung */
-#define QUIET_SECONDS 5
+#define CLIP_LOOKS_STEP 1000		/* >= ~5% sustained clipping before stepping LNA down */
+#define CLIP_LOOKS_UP 20		/* < ~0.1% clipping required to step LNA back up */
+#define HOT_LOOKS_UP 400		/* < ~2% looks >= 3800 (~7410 after +5.8 dB step) to step up */
+#define QUIET_SECONDS 4
 #define GPS_AGAIN_S 2
 #define GPS_SILENT_NS 5000000000ull
 #define GPS_FRESH_NS 250000000ull
@@ -77,6 +78,7 @@ struct options {
 	int pcap_port, http_port;
 	enum replay_fmt fmt;
 	int gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, drop_given;
+	int dual_rx_set, follow_set;
 	int set_clock, gps_only;
 	long gps_baud;
 	struct esb_pipe_cfg pipe;
@@ -249,8 +251,9 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-esbd [--device DEV] [--listen ADDRESS] [--port N] [--http-port N]\n"
 		"       [--rate 40|80|160] [--lo HZ] [--filter MHZ] [--channels LIST] [--rates 2M,1M,250K|all]\n"
-		"       [--gain auto|agc|LNA,LPF] [--workers N] [--payloads|--no-payloads] [--xn297]\n"
-		"       [--xn297-crc-init HEX] [--xn297-xorout HEX] [--legacy] [--crc8] [--no-preamble-check]\n"
+		"       [--gain auto|agc|LNA,LPF] [--workers N] [--dual-rx|--single-rx] [--follow|--no-follow]\n"
+		"       [--payloads|--no-payloads] [--xn297] [--xn297-crc-init HEX] [--xn297-xorout HEX]\n"
+		"       [--legacy] [--crc8] [--no-preamble-check]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--max-burst-us US] [--drop-ms MS]\n"
 		"       [--pump-cpu N] [--gps PORT] [--gps-baud N] [--set-clock]\n"
 		"       [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
@@ -405,6 +408,18 @@ static int parse(int argc, char **argv, struct options *o)
 			o->fmt = FMT_CI16;
 		} else if (!strcmp(a, "--cf32")) {
 			o->fmt = FMT_CF32;
+		} else if (!strcmp(a, "--dual-rx")) {
+			o->pipe.dual_rx = 1;
+			o->dual_rx_set = 1;
+		} else if (!strcmp(a, "--single-rx")) {
+			o->pipe.dual_rx = 0;
+			o->dual_rx_set = 1;
+		} else if (!strcmp(a, "--follow")) {
+			o->pipe.follow = 1;
+			o->follow_set = 1;
+		} else if (!strcmp(a, "--no-follow")) {
+			o->pipe.follow = 0;
+			o->follow_set = 1;
 		} else if (!strcmp(a, "--payloads")) {
 			o->pipe.include_payload = 1;
 		} else if (!strcmp(a, "--no-payloads")) {
@@ -590,6 +605,10 @@ static int parse(int argc, char **argv, struct options *o)
 	}
 	if (!o->filter_mhz)
 		o->filter_mhz = (int)(o->pipe.fs / 1e6);
+	if (!o->dual_rx_set)
+		o->pipe.dual_rx = o->replay ? 0 : 1;
+	if (!o->follow_set)
+		o->pipe.follow = o->replay ? 0 : 1;
 	return 0;
 }
 
@@ -824,17 +843,20 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	esb_sb_printf(&sb,
 		      ",\"pcap_listening\":%s,\"pcap_clients\":%d,\"pcap_bytes\":%llu,"
 		      "\"http_listening\":%s,\"sse_clients\":%d,\"http_requests\":%llu,\"http_bytes\":%llu,"
-		      "\"rate_msps\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
+		      "\"rate_msps\":%d,\"dual_rx\":%s,\"follow\":%s,\"tracking\":%s,\"tracked_channels\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
 		      "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
 		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
+		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
 		      "\"top_burst_ch\":[",
 		      ps.listening ? "true" : "false", ps.connected, (unsigned long long)ps.sent,
 		      hs.listening ? "true" : "false", hs.sse_clients,
 		      (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
-		      (int)(app->o->pipe.fs / 1e6), app->o->pipe.lo_hz, filter_mhz,
+		      (int)(app->o->pipe.fs / 1e6), app->o->pipe.dual_rx ? "true" : "false",
+		      app->o->pipe.follow ? "true" : "false", st.tracking ? "true" : "false", st.tracked_channels,
+		      app->o->pipe.lo_hz, filter_mhz,
 		      gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
 		      eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
 		      inc_pay ? "true" : "false", try_xn ? "true" : "false",
@@ -844,7 +866,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.packets,
 		      (unsigned long long)st.packets_confirmed, (unsigned long long)st.duplicates,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
-		      st.queued);
+		      st.queued,
+		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched);
 	{
 		int used[ESB_NCHAN] = { 0 };
 
@@ -1251,6 +1274,7 @@ static int replay(struct app_ctx *app)
 	view.n_slices = (uint32_t)(n + slots + 65);
 	view.slots = slots;
 	view.final = 1;
+	view.dual_rx = cfg.dual_rx ? 1 : 0;
 	if (!o->drop_given)
 		cfg.drop_s = 1e9;
 
@@ -1314,7 +1338,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
-	       (double)n * ESB_SLICE_SAMPLES / cfg.fs,
+	       (double)n * (double)esb_ring_slice_samples(&view) / cfg.fs,
 	       (double)(ended.tv_sec - began.tv_sec) + (double)(ended.tv_nsec - began.tv_nsec) / 1e9,
 	       (double)(cpu_ended.tv_sec - cpu_began.tv_sec) + (double)(cpu_ended.tv_nsec - cpu_began.tv_nsec) / 1e9);
 
@@ -1459,7 +1483,11 @@ static void stream_stop(struct device *d, const struct radio_io *io, uint32_t re
 
 static int stream_start(struct device *d, const struct radio_io *io, uint32_t *req, struct radio_err *err)
 {
-	const uint32_t args[4] = { RADIO_PACKING_RAW };
+	const uint32_t args[4] = {
+		RADIO_PACKING_RAW,
+		d->view.dual_rx ? RADIO_STREAM_PATHS_TWO : RADIO_STREAM_PATHS_ONE,
+		0, 0,
+	};
 	uint32_t res = 0, word = 0;
 
 	if (radio_post(io, RADIO_OP_STREAM, args, req, err))
@@ -1642,9 +1670,11 @@ static int session(struct app_ctx *app)
 		set_error(app, "%s", err.text[0] ? err.text : "cannot map ring");
 		return 1;
 	}
+	d->view.dual_rx = cfg.dual_rx ? 1 : 0;
 
 	if (d->view.n_slices > d->view.slots + 64) {
-		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) * ESB_SLICE_SAMPLES / cfg.fs;
+		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) *
+			       (double)esb_ring_slice_samples(&d->view) / cfg.fs;
 
 		if (!o->drop_given || cfg.drop_s > keeps)
 			cfg.drop_s = keeps;
@@ -1673,7 +1703,7 @@ static int session(struct app_ctx *app)
 		streaming = 1;
 		{
 			const uint64_t come = esb_ring_completed(&d->view) - from;
-			const double since = (double)come * ESB_SLICE_SAMPLES / cfg.fs;
+			const double since = (double)come * (double)esb_ring_slice_samples(&d->view) / cfg.fs;
 
 			if (esb_pipe_start(p, from, wall_ns() - (since < 15.0 ? (uint64_t)llround(since * 1e9) : 0))) {
 				set_error(app, "cannot start pipeline threads");
@@ -1693,6 +1723,7 @@ static int session(struct app_ctx *app)
 			esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
 			int peak = esb_pipe_take_peak(p);
 			int clips = esb_pipe_take_clips(p);
+			int hots = esb_pipe_take_hots(p);
 
 			pthread_mutex_lock(&app->lock);
 			int do_gain = app->pending_gain_change;
@@ -1730,7 +1761,7 @@ static int session(struct app_ctx *app)
 			} else if (cur_gm == GAIN_AUTO) {
 				int to = rung;
 
-				quiet = peak < QUIET ? quiet + 1 : 0;
+				quiet = (clips < CLIP_LOOKS_UP && hots < HOT_LOOKS_UP) ? quiet + 1 : 0;
 				if (peak >= CLIP && clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
 					to = rung + 1;
 				else if (quiet >= QUIET_SECONDS && rung > 0)
@@ -1833,13 +1864,16 @@ int main(int argc, char **argv)
 			.fs = ESB_DEFAULT_FS,
 			.lo_hz = ESB_DEFAULT_LO_HZ,
 			.workers = 2,
+			.pump_cpu = -1,
+			.dual_rx = 1,
+			.follow = 1,
 			.rate_mask = ESB_RATE_MASK_ALL,
 			.include_payload = 1,
 			.have_noise = 1,
 			.noise_dbm = -95.0f,
 			.open_db = 10.0f,
 			.strong_db = 14.0f,
-			.max_burst_us = 7500.0,
+			.max_burst_us = 3200.0,
 			.drop_s = 1e9,
 		},
 	};
@@ -1934,6 +1968,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	dev.cpu = o.pump_cpu;
+	o.pipe.pump_cpu = o.pump_cpu;
 	if (dev_open(&dev, o.device)) {
 		stop_servers(&sink, 0);
 		file_close(&sink);

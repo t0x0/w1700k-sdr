@@ -67,87 +67,28 @@ static inline float32x4_t neon_atan2f(float32x4_t y, float32x4_t x)
 }
 #endif
 
-int esb_demod_prep(const cf *iq, int nsamp, float *freq, float *pwr,
-		   double *mean_freq, float *mean_pwr, float *p_thr_out,
-		   int *act_first_out, int *act_last_out)
+static void seg_estimate(const float *freq, const float *pwr, int lo, int hi,
+			 int *act_first_out, int *act_last_out,
+			 double *mean_freq_out, float *mean_pwr_out, float *p_thr_out)
 {
-	if (!iq || !freq || !pwr || nsamp < 4) {
-		if (mean_freq)
-			*mean_freq = 0.0;
-		if (mean_pwr)
-			*mean_pwr = 0.0f;
-		if (p_thr_out)
-			*p_thr_out = 0.0f;
-		if (act_first_out)
-			*act_first_out = 0;
-		if (act_last_out)
-			*act_last_out = 0;
-		return 0;
-	}
-
-	int nf = nsamp - 1;
 	float peak_p = 0.0f;
-	int n = 0;
 
-#if defined(__ARM_NEON)
-	const float *iqf = (const float *)(const void *)iq;
-	float32x4_t v_peak = vdupq_n_f32(0.0f);
-
-	if (nf >= 8) {
-		float32x4x2_t prev = vld2q_f32(iqf);
-
-		for (; n + 8 <= nf; n += 4) {
-			float32x4x2_t nxt = vld2q_f32(iqf + 2 * (n + 4));
-			float32x4_t cur_r = vextq_f32(prev.val[0], nxt.val[0], 1);
-			float32x4_t cur_i = vextq_f32(prev.val[1], nxt.val[1], 1);
-			float32x4_t re = vmlaq_f32(vmulq_f32(cur_r, prev.val[0]), cur_i, prev.val[1]);
-			float32x4_t im = vmlsq_f32(vmulq_f32(cur_i, prev.val[0]), cur_r, prev.val[1]);
-			float32x4_t pv = vmlaq_f32(vmulq_f32(cur_r, cur_r), cur_i, cur_i);
-
-			vst1q_f32(freq + n, neon_atan2f(im, re));
-			vst1q_f32(pwr + n, pv);
-			v_peak = vmaxq_f32(v_peak, pv);
-			prev = nxt;
-		}
-	}
-	for (; n + 4 <= nf; n += 4) {
-		float32x4x2_t prev = vld2q_f32(iqf + 2 * n);
-		float32x4x2_t cur = vld2q_f32(iqf + 2 * (n + 1));
-		float32x4_t re = vmlaq_f32(vmulq_f32(cur.val[0], prev.val[0]), cur.val[1], prev.val[1]);
-		float32x4_t im = vmlsq_f32(vmulq_f32(cur.val[1], prev.val[0]), cur.val[0], prev.val[1]);
-		float32x4_t pv = vmlaq_f32(vmulq_f32(cur.val[0], cur.val[0]), cur.val[1], cur.val[1]);
-
-		vst1q_f32(freq + n, neon_atan2f(im, re));
-		vst1q_f32(pwr + n, pv);
-		v_peak = vmaxq_f32(v_peak, pv);
-	}
-	peak_p = vmaxvq_f32(v_peak);
-#endif
-	for (; n < nf; n++) {
-		float ar = crealf(iq[n + 1]), ai = cimagf(iq[n + 1]);
-		float pr = crealf(iq[n]), pi_v = cimagf(iq[n]);
-		float re = ar * pr + ai * pi_v;
-		float im = ai * pr - ar * pi_v;
-		float p = ar * ar + ai * ai;
-
-		freq[n] = fast_atan2f(im, re);
-		pwr[n] = p;
-		if (p > peak_p)
-			peak_p = p;
-	}
+	for (int i = lo; i < hi; i++)
+		if (pwr[i] > peak_p)
+			peak_p = pwr[i];
 
 	float p_thr = 0.20f * peak_p;
 	float p_sum = 0.0f, f_sum = 0.0f;
 	float f_min = 1e9f, f_max = -1e9f;
-	int active_n = 0, valid_f_n = 0, act_first = 0, act_last = nf;
+	int active_n = 0, valid_f_n = 0, act_first = lo, act_last = hi;
 
-	while (act_first < nf && pwr[act_first] < p_thr)
+	while (act_first < hi && pwr[act_first] < p_thr)
 		act_first++;
 	while (act_last > act_first && pwr[act_last - 1] < p_thr)
 		act_last--;
 	if (act_first >= act_last) {
-		act_first = 0;
-		act_last = nf;
+		act_first = lo;
+		act_last = hi;
 	}
 	/* Stride to ~1000..2048 representative active samples using an odd stride coprime to
 	 * 2/4/5/8/32 (preventing harmonic aliasing with sps or periodic packet spacings) and
@@ -217,17 +158,233 @@ int esb_demod_prep(const cf *iq, int nsamp, float *freq, float *pwr,
 		mean = (double)mid;
 	}
 
-	if (mean_freq)
-		*mean_freq = mean;
-	if (mean_pwr)
-		*mean_pwr = active_n > 0 ? (p_sum / (float)active_n) : 0.0f;
+	if (mean_freq_out)
+		*mean_freq_out = mean;
+	if (mean_pwr_out)
+		*mean_pwr_out = active_n > 0 ? (p_sum / (float)active_n) : 0.0f;
 	if (p_thr_out)
 		*p_thr_out = p_thr;
 	if (act_first_out)
 		*act_first_out = act_first;
 	if (act_last_out)
 		*act_last_out = act_last;
+}
+
+int esb_demod_prep(const cf *iq, int nsamp, float *freq, float *pwr,
+		   double *mean_freq, float *mean_pwr, float *p_thr_out,
+		   int *act_first_out, int *act_last_out)
+{
+	if (!iq || !freq || !pwr || nsamp < 4) {
+		if (mean_freq)
+			*mean_freq = 0.0;
+		if (mean_pwr)
+			*mean_pwr = 0.0f;
+		if (p_thr_out)
+			*p_thr_out = 0.0f;
+		if (act_first_out)
+			*act_first_out = 0;
+		if (act_last_out)
+			*act_last_out = 0;
+		return 0;
+	}
+
+	int nf = nsamp - 1;
+	int n = 0;
+
+#if defined(__ARM_NEON)
+	const float *iqf = (const float *)(const void *)iq;
+
+	if (nf >= 8) {
+		float32x4x2_t prev = vld2q_f32(iqf);
+
+		for (; n + 8 <= nf; n += 4) {
+			float32x4x2_t nxt = vld2q_f32(iqf + 2 * (n + 4));
+			float32x4_t cur_r = vextq_f32(prev.val[0], nxt.val[0], 1);
+			float32x4_t cur_i = vextq_f32(prev.val[1], nxt.val[1], 1);
+			float32x4_t re = vmlaq_f32(vmulq_f32(cur_r, prev.val[0]), cur_i, prev.val[1]);
+			float32x4_t im = vmlsq_f32(vmulq_f32(cur_i, prev.val[0]), cur_r, prev.val[1]);
+			float32x4_t pv = vmlaq_f32(vmulq_f32(cur_r, cur_r), cur_i, cur_i);
+
+			vst1q_f32(freq + n, neon_atan2f(im, re));
+			vst1q_f32(pwr + n, pv);
+			prev = nxt;
+		}
+	}
+	for (; n + 4 <= nf; n += 4) {
+		float32x4x2_t prev = vld2q_f32(iqf + 2 * n);
+		float32x4x2_t cur = vld2q_f32(iqf + 2 * (n + 1));
+		float32x4_t re = vmlaq_f32(vmulq_f32(cur.val[0], prev.val[0]), cur.val[1], prev.val[1]);
+		float32x4_t im = vmlsq_f32(vmulq_f32(cur.val[1], prev.val[0]), cur.val[0], prev.val[1]);
+		float32x4_t pv = vmlaq_f32(vmulq_f32(cur.val[0], cur.val[0]), cur.val[1], cur.val[1]);
+
+		vst1q_f32(freq + n, neon_atan2f(im, re));
+		vst1q_f32(pwr + n, pv);
+	}
+#endif
+	for (; n < nf; n++) {
+		float ar = crealf(iq[n + 1]), ai = cimagf(iq[n + 1]);
+		float pr = crealf(iq[n]), pi_v = cimagf(iq[n]);
+		float re = ar * pr + ai * pi_v;
+		float im = ai * pr - ar * pi_v;
+		float p = ar * ar + ai * ai;
+
+		freq[n] = fast_atan2f(im, re);
+		pwr[n] = p;
+	}
+
+	if (mean_freq || mean_pwr || p_thr_out || act_first_out || act_last_out)
+		seg_estimate(freq, pwr, 0, nf, act_first_out, act_last_out, mean_freq, mean_pwr, p_thr_out);
 	return nf;
+}
+
+static void seg_push_or_merge(const float *freq, const float *pwr, int rs, int re,
+			      struct esb_demod_seg *segs, int *n_segs, int max_segs)
+{
+	if (re - rs < 160)
+		return;
+	struct esb_demod_seg cur;
+
+	seg_estimate(freq, pwr, rs, re, &cur.first, &cur.last, &cur.mean_freq, &cur.mean_pwr, &cur.p_thr);
+	if (cur.last - cur.first < 120)
+		return;
+	if (*n_segs > 0) {
+		struct esb_demod_seg *prev = &segs[*n_segs - 1];
+		float p_lo = prev->mean_pwr < cur.mean_pwr ? prev->mean_pwr : cur.mean_pwr;
+		float p_hi = prev->mean_pwr > cur.mean_pwr ? prev->mean_pwr : cur.mean_pwr;
+
+		/* Merge adjacent active runs from the same transmitter (within 6 dB power & 60 kHz CFO)
+		 * in O(1) without re-scanning the growing prefix. */
+		if (p_hi <= 4.0f * p_lo + 1e-12f && fabs(cur.mean_freq - prev->mean_freq) <= 0.047) {
+			double w0 = (double)(prev->last - prev->first);
+			double w1 = (double)(cur.last - cur.first);
+			double inv = 1.0 / (w0 + w1);
+
+			prev->last = cur.last;
+			prev->mean_freq = (prev->mean_freq * w0 + cur.mean_freq * w1) * inv;
+			prev->mean_pwr = (float)(((double)prev->mean_pwr * w0 + (double)cur.mean_pwr * w1) * inv);
+			if (cur.p_thr < prev->p_thr)
+				prev->p_thr = cur.p_thr;
+			return;
+		}
+	}
+	if (*n_segs < max_segs) {
+		segs[(*n_segs)++] = cur;
+	} else if (max_segs > 0) {
+		struct esb_demod_seg *prev = &segs[max_segs - 1];
+
+		prev->last = cur.last;
+		if (cur.p_thr < prev->p_thr)
+			prev->p_thr = cur.p_thr;
+	}
+}
+
+/* Split a burst into active segments with independent local power thresholds and CFO estimates so a
+ * strong nearby ACK/monitor (-41 dBm, -142 kHz) sharing a burst with weaker video packets (-76 dBm,
+ * +167 kHz) never trims out or CFO-biases the weaker transmitter. */
+int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_floor,
+		       struct esb_demod_seg *segs, int max_segs)
+{
+	enum { BLK = 64, MAX_BLKS = 1024 };
+
+	if (!freq || !pwr || !segs || max_segs <= 0 || nf < 160)
+		return 0;
+
+	int blk_sz = BLK;
+
+	if ((nf + blk_sz - 1) / blk_sz > MAX_BLKS)
+		blk_sz = (nf + MAX_BLKS - 1) / MAX_BLKS;
+	int nb = (nf + blk_sz - 1) / blk_sz;
+	float blk_p[MAX_BLKS];
+	float p_min = 1e30f, p_max = 0.0f;
+
+	for (int b = 0; b < nb; b++) {
+		int s = b * blk_sz;
+		int e = s + blk_sz;
+
+		if (e > nf)
+			e = nf;
+		float sum = 0.0f;
+
+		for (int i = s; i < e; i++)
+			sum += pwr[i];
+		float mp = sum / (float)(e - s);
+
+		blk_p[b] = mp;
+		if (e - s == blk_sz && mp < p_min)
+			p_min = mp;
+		if (mp > p_max)
+			p_max = mp;
+	}
+	if (p_min > p_max)
+		p_min = p_max;
+	if (noise_floor > 0.0f && noise_floor < p_min)
+		p_min = noise_floor;
+
+	int use_quiet = (p_max > 6.0f * p_min && p_max > 0.0f);
+	float q_thr = (p_min > 0.0f) ? (3.5f * p_min) : (1e-6f * p_max);
+	int n_segs = 0;
+	int in_run = 0, run_start = 0, last_act = 0, quiet_run = 0;
+	double run_p_sum = 0.0;
+	int run_blks = 0;
+
+	for (int b = 0; b < nb; b++) {
+		float mp = blk_p[b];
+		int is_q = use_quiet && (mp < q_thr);
+
+		if (is_q) {
+			quiet_run++;
+			if (in_run && quiet_run >= 2) {
+				int rs = run_start * blk_sz;
+				int re = (last_act + 1) * blk_sz;
+
+				if (re > nf)
+					re = nf;
+				seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+				in_run = 0;
+				run_p_sum = 0.0;
+				run_blks = 0;
+			}
+			continue;
+		}
+		quiet_run = 0;
+		/* Split immediately on a >8 dB (6.3x) sudden power step between back-to-back transmitters. */
+		if (in_run && run_blks >= 2) {
+			float avg = (float)(run_p_sum / (double)run_blks);
+
+			if (mp > 6.3f * avg || avg > 6.3f * mp) {
+				int rs = run_start * blk_sz;
+				int re = b * blk_sz;
+
+				seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+				run_start = b;
+				run_p_sum = 0.0;
+				run_blks = 0;
+			}
+		}
+		if (!in_run) {
+			in_run = 1;
+			run_start = b;
+			run_p_sum = 0.0;
+			run_blks = 0;
+		}
+		run_p_sum += (double)mp;
+		run_blks++;
+		last_act = b;
+	}
+	if (in_run) {
+		int rs = run_start * blk_sz;
+		int re = (last_act + 1) * blk_sz;
+
+		if (re > nf)
+			re = nf;
+		seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+	}
+	if (n_segs == 0) {
+		seg_estimate(freq, pwr, 0, nf, &segs[0].first, &segs[0].last,
+			     &segs[0].mean_freq, &segs[0].mean_pwr, &segs[0].p_thr);
+		n_segs = 1;
+	}
+	return n_segs;
 }
 
 static inline float interp_f(const float *arr, int n, float pos)

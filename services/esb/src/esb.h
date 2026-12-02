@@ -60,7 +60,13 @@ struct esb_ring_view {
 	const uint8_t *slices;
 	uint32_t n_slices, slots;
 	int final;
+	int dual_rx;			/* 1 = 2-path interleaved beats (1024 time samples/slice per path) */
 };
+
+static inline int esb_ring_slice_samples(const struct esb_ring_view *v)
+{
+	return (v && v->dual_rx) ? (ESB_SLICE_SAMPLES / 2) : ESB_SLICE_SAMPLES;
+}
 
 static inline uint64_t esb_ring_completed(const struct esb_ring_view *v)
 {
@@ -147,12 +153,15 @@ struct esb_burst {
 	int channel;			/* 0..125 */
 	int64_t first, last;		/* capture sample indices */
 	float power, floor;		/* linear power & channel floor in ADC^2 units */
+	float p0, p1;			/* mean active-look power on path 0 / path 1 (dual-RX) */
+	float min_p0, min_p1;		/* minimum active-look power on path 0 / path 1 (dual-RX) */
 };
 
 struct esb_detect_cfg {
 	double fs, lo_hz;
 	float open_db, strong_db;
 	double max_us;			/* default 1600 us (covers full 32B 250 kbps packet = 1316 us) */
+	int dual_rx;			/* 1 = 2-path interleaved beats (paths 0 & 1 combined in detector) */
 	uint8_t chan_mask[16];		/* 126-bit mask of enabled channels (all 0 = all 0..125) */
 };
 
@@ -164,9 +173,13 @@ void esb_detect_free(struct esb_detect *d);
 int esb_detect_stride(const struct esb_detect *d);
 void esb_detect_slice(struct esb_detect *d, uint64_t seq, const uint32_t *words);
 void esb_detect_reset(struct esb_detect *d);
+/* Restrict burst detection to a subset of channels (126-bit mask); lo==0 && hi==0 scans all usable. */
+void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
+void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
 int esb_detect_take_clips(struct esb_detect *d);
+int esb_detect_take_hots(struct esb_detect *d);
 float esb_detect_floor(const struct esb_detect *d, int ch);
 uint64_t esb_detect_images(const struct esb_detect *d);
 
@@ -174,12 +187,21 @@ uint64_t esb_detect_images(const struct esb_detect *d);
 
 struct esb_ddc;
 
+/* Dual-RX path selection mode for esb_ddc_extract_dual() / esb_ddc_extract2_dual(). */
+#define ESB_DDC_MRC   0			/* coherent dual-RX MRC combining (paths 0 & 1) */
+#define ESB_DDC_PATH0 1			/* single-path extraction of path 0 from dual-RX beats */
+#define ESB_DDC_PATH1 2			/* single-path extraction of path 1 from dual-RX beats */
+
 struct esb_ddc *esb_ddc_new(const struct esb_ring_view *v, double fs, double lo_hz);
 void esb_ddc_free(struct esb_ddc *d);
 /* Extract channel [first, last] into `out` at exact 8.0 Msps.
+ * When ring view has dual_rx enabled, extracts both paths and applies coherent MRC combining.
  * Returns number of output samples written (<= max_out). */
 int esb_ddc_extract(struct esb_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
 		    cf *out, int max_out, int64_t *out_start_sample);
+int esb_ddc_extract_dual(struct esb_ddc *d, int channel, int64_t first, int64_t last,
+			 int rx_mode, float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+			 cf *out, int max_out, int64_t *out_start_sample);
 /* Extract two overlapping channels at 160 Msps in a single shared pass over the capture ring.
  * Falls back to two sequential extractions when capture rate != 160 Msps. */
 void esb_ddc_extract2(struct esb_ddc *d,
@@ -188,6 +210,12 @@ void esb_ddc_extract2(struct esb_ddc *d,
 		      int ch1, int64_t first1, int64_t last1, cf *out1, int max_out1,
 		      int64_t *out_start1, int *n_out1,
 		      float dc_i, float dc_q);
+void esb_ddc_extract2_dual(struct esb_ddc *d,
+			   int ch0, int64_t first0, int64_t last0, int mode0, cf *out0, int max_out0,
+			   int64_t *out_start0, int *n_out0,
+			   int ch1, int64_t first1, int64_t last1, int mode1, cf *out1, int max_out1,
+			   int64_t *out_start1, int *n_out1,
+			   float dc0_i, float dc0_q, float dc1_i, float dc1_q);
 int esb_ddc_lapped(const struct esb_ddc *d);
 int64_t esb_ddc_converted(const struct esb_ddc *d);
 
@@ -197,9 +225,20 @@ int64_t esb_ddc_converted(const struct esb_ddc *d);
  * Estimates CFO strictly over the active burst envelope (ignoring leading/trailing noise),
  * returning mean frequency in rad/sample via `mean_freq` and active-burst mean power via `mean_pwr`.
  * For multi-rate scanning of one burst, call `esb_demod_prep` once and `esb_demod_slice` per rate. */
+#define ESB_DEMOD_SEGS_MAX 16
+
+struct esb_demod_seg {
+	int first, last;
+	double mean_freq;
+	float mean_pwr;
+	float p_thr;
+};
+
 int esb_demod_prep(const cf *iq, int nsamp, float *freq_scratch, float *pwr_scratch,
 		   double *mean_freq, float *mean_pwr, float *p_thr_out,
 		   int *act_first_out, int *act_last_out);
+int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_floor,
+		       struct esb_demod_seg *segs, int max_segs);
 int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
 		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out);
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq_scratch, float *pwr_scratch,
@@ -266,6 +305,9 @@ size_t esb_cap_record(uint8_t *out, const struct esb_packet *p, const struct esb
 struct esb_pipe_cfg {
 	double fs, lo_hz;
 	int workers;
+	int pump_cpu;			/* >= 0: exclude this core from detector/workers so pump thread never stalls them */
+	int dual_rx;			/* 1 = coherent 2-path MRC (default live); 0 = single-path */
+	int follow;			/* 1 = lock to active/hopping ESB channels + periodic/chase discovery */
 	unsigned int rate_mask;		/* ESB_RATE_MASK_* */
 	struct esb_scan_cfg scan;
 	struct esb_track_cfg track;
@@ -287,6 +329,8 @@ struct esb_pipe_stats {
 	uint64_t packets, packets_confirmed, duplicates;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
+	int tracking, tracked_channels;
+	uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	float floor_dbfs[ESB_NCHAN];
 	uint64_t ch_bursts[ESB_NCHAN];
 	uint64_t ch_dropped[ESB_NCHAN];
@@ -306,6 +350,7 @@ void esb_pipe_drain(struct esb_pipe *p, uint64_t upto_seq);
 void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out);
 int esb_pipe_take_peak(struct esb_pipe *p);
 int esb_pipe_take_clips(struct esb_pipe *p);
+int esb_pipe_take_hots(struct esb_pipe *p);
 int esb_pipe_fix(struct esb_pipe *p, int64_t at, const struct gps_fix *fix);
 int64_t esb_pipe_newest(struct esb_pipe *p);
 void esb_pipe_gain(struct esb_pipe *p, int64_t at, float less_db);

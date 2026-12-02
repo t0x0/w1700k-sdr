@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K Wi-Fi / OFDM Micro-Doppler Radar</title>
+<style>
+:root{
+  --bg:#0b0f14;--panel:#121822;--panel2:#18202c;--border:#243044;
+  --fg:#e6edf7;--muted:#8b9bb4;--accent:#38bdf8;--good:#22c55e;
+  --warn:#f59e0b;--hot:#ef4444;--purple:#a855f7;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:12px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:10px}
+.title{display:flex;align-items:center;gap:10px}
+.title h1{font-size:16px;font-weight:700;letter-spacing:.3px}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#86efac;border-color:#166534;background:#052e16}
+.pill.warn{color:#fde68a;border-color:#92400e;background:#451a03}
+.pill.hot{color:#fca5a5;border-color:#991b1b;background:#450a0a}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+label{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-size:12px}
+select,button,input[type=range]{background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px}
+button{cursor:pointer;font-weight:600}
+button:hover{border-color:var(--accent);color:var(--accent)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:10px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.card .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:4px}
+.card .val{font-size:22px;font-weight:700}
+.card .sub{font-size:11px;color:var(--muted);margin-top:3px}
+.bar{height:6px;border-radius:4px;background:#1e293b;overflow:hidden;margin-top:6px}
+.bar>i{display:block;height:100%;width:0;background:var(--good);transition:width .12s,background .2s}
+.grid{display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:10px}
+@media(max-width:960px){.grid{grid-template-columns:1fr}}
+.pane{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.pane-hd{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pane-hd h2{font-size:13px;font-weight:700;letter-spacing:.3px}
+.pane-hd span{font-size:11px;color:var(--muted)}
+canvas{width:100%;display:block;border-radius:6px;background:#06090e;border:1px solid #1b2536}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1d2738}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase}
+tr.src-row{cursor:pointer}
+tr.src-row:hover{background:#182334}
+tr.src-row.active{background:#0f2942}
+.st-badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;font-weight:700}
+.st-STILL{background:#14281d;color:#86efac}
+.st-MICRO{background:#172554;color:#93c5fd}
+.st-MOTION{background:#451a03;color:#fcd34d}
+.st-ACTIVE{background:#450a0a;color:#fca5a5}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1>W1700K Wi-Fi / OFDM Micro-Doppler Radar</h1>
+    <span id="connPill" class="pill">Connecting...</span>
+    <span id="rxPill" class="pill mono">--</span>
+  </div>
+  <div class="controls">
+    <label>Band
+      <select id="bandSel">
+        <option value="0">2.4 GHz</option>
+        <option value="1" selected>5 GHz</option>
+        <option value="2">6 GHz</option>
+      </select>
+    </label>
+    <label>Ch
+      <select id="chSel"></select>
+    </label>
+    <label>Span
+      <select id="spanSel">
+        <option value="10">±10 Hz</option>
+        <option value="25" selected>±25 Hz</option>
+        <option value="50">±50 Hz</option>
+        <option value="100">±100 Hz</option>
+      </select>
+    </label>
+    <label>CSI
+      <select id="modeSel">
+        <option value="0">Auto (Coherent Ratio)</option>
+        <option value="1">Force Dual-RX Ratio</option>
+        <option value="2">Amplitude Only</option>
+      </select>
+    </label>
+    <label>Sens <input id="sensRng" type="range" min="0.25" max="3.0" step="0.25" value="1.0" style="width:76px"><span id="sensVal" class="mono">1.0×</span></label>
+    <button id="btnAutoSrc">Auto TX</button>
+    <button id="btnReset">Reset Floor</button>
+  </div>
+</header>
+
+<section class="kpis">
+  <div class="card">
+    <div class="lbl">Motion Status</div>
+    <div class="val"><span id="stBadge" class="st-badge st-STILL">STILL</span> <span id="motScore" class="mono">0.0</span></div>
+    <div class="bar"><i id="motBar"></i></div>
+    <div class="sub mono" id="motRaw">mod=0.000</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Peak Doppler Velocity</div>
+    <div class="val mono" id="peakVel">0.00 m/s</div>
+    <div class="sub mono" id="peakHz">+0.0 Hz (signed)</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Respiration (PC1)</div>
+    <div class="val mono" id="breathBpm">-- BPM</div>
+    <div class="bar"><i id="breathBar" style="background:var(--accent)"></i></div>
+    <div class="sub mono" id="breathConf">quiet-band 5–35 BPM</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Heart Rate (Quiet)</div>
+    <div class="val mono" id="heartBpm">-- BPM</div>
+    <div class="bar"><i id="heartBar" style="background:var(--hot)"></i></div>
+    <div class="sub mono" id="heartConf">high-pass 48–118 BPM</div>
+  </div>
+  <div class="card">
+    <div class="lbl">RX1 / RX0 Coherence</div>
+    <div class="val mono" id="phaseDeg">0°</div>
+    <div class="bar"><i id="cohBar" style="background:var(--purple)"></i></div>
+    <div class="sub mono" id="cohTxt">coherence 0%</div>
+  </div>
+  <div class="card">
+    <div class="lbl">Active Illuminator</div>
+    <div class="val mono" id="srcLbl" style="font-size:16px;padding-top:3px">Waiting...</div>
+    <div class="sub mono" id="srcMeta">0.0 Hz • SNR -- dB • -- dBFS</div>
+  </div>
+</section>
+
+<section class="grid">
+  <div class="pane">
+    <div class="pane-hd">
+      <h2>Signed Micro-Doppler Spectrogram</h2>
+      <span id="specAxis" class="mono">−25 Hz … 0 … +25 Hz</span>
+    </div>
+    <canvas id="specCv" width="768" height="90"></canvas>
+    <canvas id="wfCv" width="768" height="280"></canvas>
+  </div>
+  <div class="pane">
+    <div class="pane-hd">
+      <h2>Motion Timeline &amp; 52-Subcarrier CSI</h2>
+      <span id="csiTag" class="mono">ratio</span>
+    </div>
+    <canvas id="histCv" width="420" height="150"></canvas>
+    <canvas id="csiCv" width="420" height="220"></canvas>
+  </div>
+</section>
+
+<section class="pane">
+  <div class="pane-hd">
+    <h2>Detected Wi-Fi / OFDM Illuminators (click row to lock)</h2>
+    <span id="statsLine" class="mono">obs=0 mac=0</span>
+  </div>
+  <div style="overflow-x:auto">
+    <table>
+      <thead>
+        <tr>
+          <th>Transmitter</th><th>Rate</th><th>Frames</th><th>SNR</th><th>RSSI</th>
+          <th>CFO</th><th>Motion</th><th>State</th><th>Doppler</th><th>Phase</th>
+        </tr>
+      </thead>
+      <tbody id="srcBody"></tbody>
+    </table>
+  </div>
+</section>
+
+<script>
+const CHANS = {
+  0: [1,2,3,4,5,6,7,8,9,10,11,12,13],
+  1: [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165],
+  2: [1,5,9,13,17,21,25,29,33,37,41,45,49,53,57,61,65,69,73,77,81,85,89,93,97,101,105,109,113,117,121,125,129,133,137,141,145,149,153,157,161,165,169,173,177,181,185,189,193,197,201,205,209,213,217,221,225,229,233]
+};
+const bandSel = document.getElementById('bandSel');
+const chSel = document.getElementById('chSel');
+const spanSel = document.getElementById('spanSel');
+const modeSel = document.getElementById('modeSel');
+const sensRng = document.getElementById('sensRng');
+const sensVal = document.getElementById('sensVal');
+
+function fillChannels(band, curCh){
+  const list = CHANS[band] || CHANS[1];
+  chSel.innerHTML = '';
+  for(const c of list){
+    const o = document.createElement('option');
+    o.value = c; o.textContent = c;
+    if(c === curCh) o.selected = true;
+    chSel.appendChild(o);
+  }
+}
+fillChannels(1, 36);
+
+async function sendControl(obj){
+  try{
+    const r = await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+    if(r.ok) applyStatus(await r.json());
+  }catch(e){console.error(e);}
+}
+
+bandSel.onchange = ()=>{ const b=+bandSel.value; const c=CHANS[b][b===0?5:0]; fillChannels(b,c); sendControl({band:b,channel:c}); };
+chSel.onchange = ()=> sendControl({band:+bandSel.value, channel:+chSel.value});
+spanSel.onchange = ()=> sendControl({doppler_span_hz:+spanSel.value});
+modeSel.onchange = ()=> sendControl({csi_mode:+modeSel.value});
+sensRng.oninput = ()=>{ sensVal.textContent = (+sensRng.value).toFixed(2)+'×'; };
+sensRng.onchange = ()=> sendControl({sensitivity:+sensRng.value});
+document.getElementById('btnAutoSrc').onclick = ()=> sendControl({target_source_id:-1});
+document.getElementById('btnReset').onclick = ()=> sendControl({reset:1});
+
+// Color LUT for waterfall (-60..0 dB)
+const LUT = new Uint8Array(256*3);
+for(let i=0;i<256;i++){
+  const t = i/255;
+  let r,g,b;
+  if(t<0.25){const u=t/0.25; r=6+u*14; g=9+u*22; b=16+u*74;}
+  else if(t<0.55){const u=(t-0.25)/0.30; r=20+u*160; g=31+u*30; b=90+u*50;}
+  else if(t<0.82){const u=(t-0.55)/0.27; r=180+u*70; g=61+u*120; b=140-u*115;}
+  else{const u=(t-0.82)/0.18; r=250+u*5; g=181+u*74; b=25+u*210;}
+  LUT[3*i]=r; LUT[3*i+1]=g; LUT[3*i+2]=b;
+}
+
+const wfCv = document.getElementById('wfCv'), wfCtx = wfCv.getContext('2d');
+const wfImg = wfCtx.createImageData(wfCv.width, 1);
+const specCv = document.getElementById('specCv'), specCtx = specCv.getContext('2d');
+const histCv = document.getElementById('histCv'), histCtx = histCv.getContext('2d');
+const csiCv = document.getElementById('csiCv'), csiCtx = csiCv.getContext('2d');
+
+function drawSpectrumAndWaterfall(db, spanHz, maxVel){
+  const W = specCv.width, H = specCv.height, N = db.length;
+  // Scroll waterfall down 2px
+  wfCtx.drawImage(wfCv, 0, 0, W, wfCv.height-2, 0, 2, W, wfCv.height-2);
+  const d = wfImg.data;
+  for(let x=0;x<W;x++){
+    const b = Math.min(N-1, Math.floor(x * N / W));
+    const norm = Math.max(0, Math.min(1, (db[b] + 58) / 55));
+    const idx = Math.floor(norm * 255) * 3;
+    d[4*x]=LUT[idx]; d[4*x+1]=LUT[idx+1]; d[4*x+2]=LUT[idx+2]; d[4*x+3]=255;
+  }
+  wfCtx.putImageData(wfImg, 0, 0);
+  wfCtx.putImageData(wfImg, 0, 1);
+  // Center 0 Hz line on waterfall
+  wfCtx.fillStyle = 'rgba(255,255,255,0.18)';
+  wfCtx.fillRect(W/2, 0, 1, 2);
+
+  // Instantaneous spectrum
+  specCtx.fillStyle = '#06090e'; specCtx.fillRect(0,0,W,H);
+  specCtx.strokeStyle = '#1b2536'; specCtx.lineWidth = 1;
+  for(const frac of [0.25,0.5,0.75]){
+    specCtx.beginPath(); specCtx.moveTo(W*frac,0); specCtx.lineTo(W*frac,H); specCtx.stroke();
+  }
+  specCtx.beginPath();
+  for(let i=0;i<N;i++){
+    const x = (i/(N-1))*W;
+    const norm = Math.max(0, Math.min(1, (db[i] + 60) / 60));
+    const y = H - 6 - norm*(H - 14);
+    if(i===0) specCtx.moveTo(x,y); else specCtx.lineTo(x,y);
+  }
+  specCtx.strokeStyle = '#38bdf8'; specCtx.lineWidth = 1.6; specCtx.stroke();
+  specCtx.fillStyle = '#8b9bb4'; specCtx.font = '10px monospace';
+  specCtx.fillText((-spanHz).toFixed(0)+' Hz', 4, 11);
+  specCtx.fillText('0 Hz', W/2 - 12, 11);
+  specCtx.fillText('+'+spanHz.toFixed(0)+' Hz', W - 46, 11);
+  document.getElementById('specAxis').textContent =
+    `−${spanHz.toFixed(0)} Hz (−${maxVel.toFixed(2)} m/s) … 0 … +${spanHz.toFixed(0)} Hz (+${maxVel.toFixed(2)} m/s)`;
+}
+
+function drawHistory(hist){
+  const W = histCv.width, H = histCv.height;
+  histCtx.fillStyle = '#06090e'; histCtx.fillRect(0,0,W,H);
+  // Threshold bands
+  const thrs = [[12,'#1e3a8a','MICRO'],[30,'#78350f','MOTION'],[65,'#7f1d1d','ACTIVE']];
+  histCtx.font = '9px monospace';
+  for(const [v,col,lbl] of thrs){
+    const y = H - (v/100)*H;
+    histCtx.strokeStyle = col; histCtx.setLineDash([4,4]);
+    histCtx.beginPath(); histCtx.moveTo(0,y); histCtx.lineTo(W,y); histCtx.stroke();
+    histCtx.fillStyle = '#64748b'; histCtx.fillText(lbl, 4, y - 2);
+  }
+  histCtx.setLineDash([]);
+  if(!hist || hist.length<2) return;
+  histCtx.beginPath();
+  const N = hist.length;
+  for(let i=0;i<N;i++){
+    const x = (i/(Math.max(N-1,1)))*W;
+    const y = H - (Math.min(100,Math.max(0,hist[i]))/100)*H;
+    if(i===0) histCtx.moveTo(x,y); else histCtx.lineTo(x,y);
+  }
+  histCtx.strokeStyle = '#22c55e'; histCtx.lineWidth = 2; histCtx.stroke();
+  histCtx.lineTo(W,H); histCtx.lineTo(0,H); histCtx.closePath();
+  histCtx.fillStyle = 'rgba(34,197,94,0.14)'; histCtx.fill();
+}
+
+function drawCSI(amp, ph){
+  const W = csiCv.width, H = csiCv.height, N = amp.length;
+  csiCtx.fillStyle = '#06090e'; csiCtx.fillRect(0,0,W,H);
+  const mid = H/2;
+  csiCtx.strokeStyle = '#1b2536'; csiCtx.beginPath(); csiCtx.moveTo(0,mid); csiCtx.lineTo(W,mid); csiCtx.stroke();
+  // Top half: normalized CSI amplitude (0..2.2)
+  const bw = W / N;
+  csiCtx.fillStyle = 'rgba(56,189,248,0.65)';
+  for(let i=0;i<N;i++){
+    const h = Math.min(1, amp[i]/2.2) * (mid - 16);
+    csiCtx.fillRect(i*bw + 1, mid - 2 - h, Math.max(1, bw - 2), h);
+  }
+  // Bottom half: coherent RX1-RX0 differential phase (-180..+180 deg)
+  csiCtx.beginPath();
+  for(let i=0;i<N;i++){
+    const x = (i + 0.5)*bw;
+    const y = mid + (mid/2) - (ph[i]/180)*(mid/2 - 10);
+    if(i===0) csiCtx.moveTo(x,y); else csiCtx.lineTo(x,y);
+  }
+  csiCtx.strokeStyle = '#a855f7'; csiCtx.lineWidth = 1.6; csiCtx.stroke();
+  csiCtx.fillStyle = '#8b9bb4'; csiCtx.font = '10px monospace';
+  csiCtx.fillText('CSI |H(k)| (52 subcarriers)', 6, 12);
+  csiCtx.fillText('Coherent ∠H1·H0* (±180°)', 6, mid + 13);
+}
+
+function applyFrame(f){
+  if(!f || !f.doppler_db) return;
+  document.getElementById('rxPill').textContent =
+    `${f.freq_mhz.toFixed(0)} MHz (ch ${f.channel}) • ${f.dual_rx?'Dual-RX MRC':'Single-RX'}`;
+  document.getElementById('csiTag').textContent = f.csi_mode === 'ratio' ? 'Coherent RX1/RX0 Ratio' : 'Amplitude Only';
+  const st = f.state || 'STILL';
+  const sb = document.getElementById('stBadge');
+  sb.textContent = st; sb.className = 'st-badge st-' + st;
+  document.getElementById('motScore').textContent = f.motion_score.toFixed(1);
+  const mb = document.getElementById('motBar');
+  mb.style.width = Math.min(100, f.motion_score) + '%';
+  mb.style.background = st==='ACTIVE'?'var(--hot)':st==='MOTION'?'var(--warn)':st==='MICRO'?'var(--accent)':'var(--good)';
+  document.getElementById('motRaw').textContent = `mod=${f.motion_raw.toFixed(4)}`;
+
+  const sgn = f.peak_vel_ms > 0.005 ? '+' : '';
+  document.getElementById('peakVel').textContent = `${sgn}${f.peak_vel_ms.toFixed(2)} m/s`;
+  document.getElementById('peakVel').style.color = f.peak_doppler_hz > 0.5 ? '#86efac' : f.peak_doppler_hz < -0.5 ? '#fdba74' : 'var(--fg)';
+  document.getElementById('peakHz').textContent = `${f.peak_doppler_hz>=0?'+':''}${f.peak_doppler_hz.toFixed(1)} Hz`;
+
+  document.getElementById('breathBpm').textContent = f.breath_bpm > 0 ? `${f.breath_bpm.toFixed(1)} BPM` : '-- BPM';
+  document.getElementById('breathBar').style.width = Math.round((f.breath_conf||0)*100) + '%';
+  document.getElementById('breathConf').textContent = f.breath_bpm > 0 ? `conf ${Math.round(f.breath_conf*100)}% (PC1 5–35 BPM)` : 'quiet-band 5–35 BPM';
+
+  document.getElementById('heartBpm').textContent = f.heart_bpm > 0 ? `${f.heart_bpm.toFixed(0)} BPM` : '-- BPM';
+  document.getElementById('heartBar').style.width = Math.round((f.heart_conf||0)*100) + '%';
+  document.getElementById('heartConf').textContent = f.heart_bpm > 0 ? `conf ${Math.round(f.heart_conf*100)}% (HP PC1)` : 'requires STILL + close range';
+
+  document.getElementById('phaseDeg').textContent = `${f.phase_deg.toFixed(0)}°`;
+  document.getElementById('cohBar').style.width = Math.round((f.coherence||0)*100) + '%';
+  document.getElementById('cohTxt').textContent = `coherence ${Math.round((f.coherence||0)*100)}%`;
+
+  document.getElementById('srcLbl').textContent = f.source_label + (f.locked_source_id >= 0 ? ' 🔒' : '');
+  document.getElementById('srcMeta').textContent = `${f.source_fps.toFixed(1)} Hz • SNR ${f.source_snr_db.toFixed(1)} dB • ${f.source_rssi_dbfs.toFixed(1)} dBFS`;
+
+  drawSpectrumAndWaterfall(f.doppler_db, f.doppler_span_hz, f.max_vel_ms);
+  drawHistory(f.motion_hist);
+  if(f.csi_amp) drawCSI(f.csi_amp, f.csi_phase_deg);
+
+  const tb = document.getElementById('srcBody');
+  tb.innerHTML = '';
+  for(const s of (f.sources || [])){
+    const tr = document.createElement('tr');
+    tr.className = 'src-row' + (s.id === f.active_source_id ? ' active' : '');
+    tr.onclick = ()=> sendControl({target_source_id: s.id});
+    tr.innerHTML = `<td class="mono">${s.label}${s.id===f.locked_source_id?' 🔒':''}</td>`+
+      `<td class="mono">${s.fps.toFixed(1)} Hz</td>`+
+      `<td class="mono">${s.frames}</td>`+
+      `<td class="mono">${s.snr_db.toFixed(1)} dB</td>`+
+      `<td class="mono">${s.rssi_dbfs.toFixed(1)}</td>`+
+      `<td class="mono">${s.cfo_hz>=0?'+':''}${(s.cfo_hz/1000).toFixed(1)} kHz</td>`+
+      `<td class="mono">${s.motion_score.toFixed(1)}</td>`+
+      `<td><span class="st-badge st-${s.state}">${s.state}</span></td>`+
+      `<td class="mono">${s.peak_doppler_hz>=0?'+':''}${s.peak_doppler_hz.toFixed(1)} Hz</td>`+
+      `<td class="mono">${s.phase_deg.toFixed(0)}°</td>`;
+    tb.appendChild(tr);
+  }
+}
+
+function applyStatus(st){
+  if(!st) return;
+  const cp = document.getElementById('connPill');
+  cp.textContent = st.state || 'running';
+  cp.className = 'pill ' + (st.state==='running'||st.state==='demo'?'ok':'warn');
+  if(st.config){
+    if(+bandSel.value !== st.config.band){ bandSel.value = st.config.band; fillChannels(st.config.band, st.config.channel); }
+    else chSel.value = st.config.channel;
+    spanSel.value = Math.round(st.config.doppler_span_hz);
+    modeSel.value = st.config.csi_mode;
+    sensRng.value = st.config.sensitivity;
+    sensVal.textContent = st.config.sensitivity.toFixed(2)+'×';
+  }
+  if(st.stats){
+    document.getElementById('statsLine').textContent =
+      `obs=${st.stats.csi_obs} mac=${st.stats.mac_decoded} ltf=${st.stats.ltf_ok} LNA=${st.stats.eff_lna} LPF=${st.stats.eff_lpf} peak=${st.stats.peak_adc} lost=${st.stats.slices_lost}`;
+  }
+  if(st.frame) applyFrame(st.frame);
+}
+
+async function pollStatus(){
+  try{ const r = await fetch('/api/status'); if(r.ok) applyStatus(await r.json()); }catch(e){}
+}
+pollStatus();
+setInterval(pollStatus, 2000);
+
+function connectSSE(){
+  const es = new EventSource('/events');
+  es.addEventListener('frame', e=>{ try{ applyFrame(JSON.parse(e.data)); }catch(_){} });
+  es.onerror = ()=>{ const cp=document.getElementById('connPill'); cp.textContent='Reconnecting...'; cp.className='pill warn'; };
+}
+connectSSE();
+</script>
+</body>
+</html>

@@ -216,6 +216,39 @@ class SpectrumDaemonTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_demo_clean_shutdown_without_status_and_atomic_control(self):
+        port = free_port()
+        proc = subprocess.Popen(
+            [str(SPEC_BIN), '--demo', '--listen', '127.0.0.1', '--port', str(port), '--bands', '2g4'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            base = f'http://127.0.0.1:{port}'
+            st = None
+            for _ in range(40):
+                try:
+                    code, st = http_json(base + '/api/status')
+                    if code == 200:
+                        break
+                except Exception:
+                    time.sleep(0.05)
+            self.assertIsNotNone(st)
+            self.assertEqual(st['config']['bands_mask'], 1)
+            # Mixed valid + invalid control must fail atomically without mutating bands_mask
+            code, bad = http_json(base + '/api/control', 'POST', {'bands_mask': 7, 'rate_hz': 99})
+            self.assertEqual(code, 400)
+            self.assertFalse(bad['ok'])
+            _, st_after = http_json(base + '/api/status')
+            self.assertEqual(st_after['config']['bands_mask'], 1)
+        finally:
+            proc.terminate()
+            rc = proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertEqual(rc, 0, f'expected clean exit 0 without --status/--state, got {rc}')
+
     def test_control_script_args(self):
         out = subprocess.check_output(['sh', str(SPEC_SCRIPT), 'args'], text=True).splitlines()
         self.assertIn('--port', out)

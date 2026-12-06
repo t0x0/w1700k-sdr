@@ -154,6 +154,7 @@ struct radar_stats {
 };
 
 /* ---- Wi-Fi channel helpers (radar_csi.c) ------------------------------------------------------ */
+int radar_channel_valid(int band, int channel);
 double radar_channel_freq_mhz(int band, int channel);
 int radar_default_channel(int band);
 

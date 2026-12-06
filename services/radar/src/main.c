@@ -96,6 +96,7 @@ struct app_ctx {
 	pthread_t dsp_thr;
 	int dsp_started;
 	atomic_int dsp_stop;
+	atomic_int csi_reset_req;
 	uint64_t start_seq;
 	_Atomic uint64_t dsp_seq;
 };
@@ -424,6 +425,10 @@ static void *dsp_thread_main(void *arg)
 	atomic_store_explicit(&app->dsp_seq, seq, memory_order_relaxed);
 
 	while (!atomic_load_explicit(&app->dsp_stop, memory_order_relaxed)) {
+		if (atomic_exchange_explicit(&app->csi_reset_req, 0, memory_order_acquire)) {
+			was_active = 0;
+			radar_csi_reset(app->csi);
+		}
 		uint64_t done = ring_completed(d);
 
 		if (seq >= done) {
@@ -522,9 +527,26 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 
 	if (!fjson)
 		return 0;
+	char err_esc[256];
+	size_t eo = 0;
+
+	for (size_t ei = 0; err_s[ei] && eo + 2 < sizeof(err_esc); ei++) {
+		unsigned char ch = (unsigned char)err_s[ei];
+
+		if (ch == '"' || ch == '\\') {
+			err_esc[eo++] = '\\';
+			err_esc[eo++] = (char)ch;
+		} else if (ch >= 0x20 && ch != 0x7f) {
+			err_esc[eo++] = (char)ch;
+		} else {
+			err_esc[eo++] = ' ';
+		}
+	}
+	err_esc[eo] = '\0';
+
 	int flen = radar_format_frame_json(&f, fjson, 16384);
 	int n = snprintf(buf, cap,
-			 "{\"state\":\"%.31s\",\"error\":\"%.240s\",\"clients\":%d,"
+			 "{\"state\":\"%.31s\",\"error\":\"%s\",\"clients\":%d,"
 			 "\"config\":{\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
 			 "\"dual_rx\":%s,\"csi_mode\":%d,\"doppler_span_hz\":%.1f,"
 			 "\"sensitivity\":%.2f,\"gain_auto\":%s,\"lna\":%d,\"lpf\":%d,"
@@ -533,7 +555,7 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 			 "\"ltf_ok\":%llu,\"mac_decoded\":%llu,\"csi_obs\":%llu,"
 			 "\"peak_adc\":%d,\"eff_lna\":%d,\"eff_lpf\":%d},"
 			 "\"frame\":%s}\n",
-			 state_s, err_s, radar_http_client_count(app->http),
+			 state_s, err_esc, radar_http_client_count(app->http),
 			 cfg.band, cfg.channel, cfg.freq_mhz,
 			 cfg.dual_rx ? "true" : "false", cfg.csi_mode,
 			 (double)cfg.doppler_span_hz, (double)cfg.sensitivity,
@@ -627,9 +649,9 @@ static int http_on_control(void *ctx, const char *body, char *err, size_t err_ca
 		}
 	}
 	if (json_get_int(body, "channel", &iv)) {
-		if (iv < 1 || iv > 233) {
+		if (!radar_channel_valid(nc.band, iv)) {
 			pthread_mutex_unlock(&app->lock);
-			snprintf(err, err_cap, "invalid channel %d", iv);
+			snprintf(err, err_cap, "invalid channel %d for band %d", iv, nc.band);
 			return -1;
 		}
 		if (iv != nc.channel) {
@@ -932,19 +954,34 @@ static int run_live_session(struct app_ctx *app)
 	}
 
 	app->csi = radar_csi_new(cfg.dual_rx, RADAR_RAW_FS_HZ, on_csi_obs, app);
-	if (!app->csi)
+	if (!app->csi) {
+		dev_unmap(d);
 		return 1;
+	}
 
 	if (stream_start(d, &io, cfg.dual_rx, &stream_req, &err) != 0) {
 		say("stream_start failed: %s", err.text);
 		radar_csi_free(app->csi);
 		app->csi = NULL;
+		dev_unmap(d);
 		return 1;
 	}
 	streaming = 1;
 	usleep(30000);
 	app->start_seq = ring_completed(d);
-	start_dsp_thread(app);
+	atomic_store(&app->csi_reset_req, 0);
+	if (start_dsp_thread(app) != 0) {
+		say("cannot create DSP thread");
+		pthread_mutex_lock(&app->lock);
+		snprintf(app->state_str, sizeof(app->state_str), "error");
+		snprintf(app->error_str, sizeof(app->error_str), "cannot create DSP thread");
+		pthread_mutex_unlock(&app->lock);
+		stream_stop(d, &io, stream_req);
+		radar_csi_free(app->csi);
+		app->csi = NULL;
+		dev_unmap(d);
+		return 1;
+	}
 
 	pthread_mutex_lock(&app->lock);
 	snprintf(app->state_str, sizeof(app->state_str), "running");
@@ -1000,12 +1037,27 @@ static int run_live_session(struct app_ctx *app)
 			radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, nb, (uint32_t)lna, (uint32_t)lpf, NULL, &err);
 			radar_csi_reset(app->csi);
 			radar_doppler_reset(app->dopp);
-			if (stream_start(d, &io, ncfg.dual_rx, &stream_req, &err) != 0)
+			if (stream_start(d, &io, ncfg.dual_rx, &stream_req, &err) != 0) {
+				say("band switch stream_start failed: %s", err.text);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "%s",
+					 err.text[0] ? err.text : "band switch failed");
+				pthread_mutex_unlock(&app->lock);
 				break;
+			}
 			streaming = 1;
 			usleep(30000);
 			app->start_seq = ring_completed(d);
-			start_dsp_thread(app);
+			atomic_store(&app->csi_reset_req, 0);
+			if (start_dsp_thread(app) != 0) {
+				say("band switch DSP thread failed");
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "cannot create DSP thread");
+				pthread_mutex_unlock(&app->lock);
+				break;
+			}
 			pthread_mutex_lock(&app->lock);
 			app->stats.eff_lna = lna;
 			app->stats.eff_lpf = lpf;
@@ -1018,7 +1070,7 @@ static int run_live_session(struct app_ctx *app)
 
 			radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)ncfg.band,
 				 (uint32_t)lo, (uint32_t)(lo >> 32), NULL, &err);
-			radar_csi_reset(app->csi);
+			atomic_store_explicit(&app->csi_reset_req, 1, memory_order_release);
 			radar_doppler_reset(app->dopp);
 			cfg = ncfg;
 		}
@@ -1028,7 +1080,7 @@ static int run_live_session(struct app_ctx *app)
 
 			radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)ncfg.band,
 				 (uint32_t)lna, (uint32_t)lpf, NULL, &err);
-			radar_csi_reset(app->csi);
+			atomic_store_explicit(&app->csi_reset_req, 1, memory_order_release);
 			pthread_mutex_lock(&app->lock);
 			app->stats.eff_lna = lna;
 			app->stats.eff_lpf = lpf;
@@ -1045,12 +1097,10 @@ static int run_live_session(struct app_ctx *app)
 		radar_doppler_compute(app->dopp, stream_t, &f);
 		f.wall_ms = wall_ms();
 
-		struct radar_stats st;
+		struct radar_stats st = { 0 };
 
-		pthread_mutex_lock(&app->lock);
-		st = app->stats;
-		pthread_mutex_unlock(&app->lock);
 		radar_csi_take_stats(app->csi, &st);
+		int eff_lna_upd = -1, eff_lpf_upd = -1;
 
 		/* Anti-hunt AGC every 1.0 s (10 ticks): step down fast on ADC saturation, only step up
 		 * with >6 dB headroom (<2200) for >=8 s, and reset Doppler on LNA phase change. */
@@ -1074,16 +1124,25 @@ static int run_live_session(struct app_ctx *app)
 
 				radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cfg.band,
 					 (uint32_t)lna, (uint32_t)lpf, NULL, &err);
-				radar_csi_reset(app->csi);
+				atomic_store_explicit(&app->csi_reset_req, 1, memory_order_release);
 				radar_doppler_reset(app->dopp);
-				st.eff_lna = lna;
-				st.eff_lpf = lpf;
+				eff_lna_upd = lna;
+				eff_lpf_upd = lpf;
 			}
 		}
 
 		pthread_mutex_lock(&app->lock);
 		app->last_frame = f;
-		app->stats = st;
+		app->stats.triggers = st.triggers;
+		app->stats.ltf_ok = st.ltf_ok;
+		app->stats.mac_decoded = st.mac_decoded;
+		app->stats.csi_obs = st.csi_obs;
+		app->stats.peak_adc = st.peak_adc;
+		app->stats.clip_looks = st.clip_looks;
+		if (eff_lna_upd >= 0) {
+			app->stats.eff_lna = eff_lna_upd;
+			app->stats.eff_lpf = eff_lpf_upd;
+		}
 		pthread_mutex_unlock(&app->lock);
 
 		radar_http_broadcast_frame(app->http, &f);
@@ -1108,6 +1167,8 @@ static int run_live_session(struct app_ctx *app)
 
 static int parse_args(int argc, char **argv, struct options *o)
 {
+	int ch_set = 0;
+
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -1123,10 +1184,11 @@ static int parse_args(int argc, char **argv, struct options *o)
 			else if (!strcmp(v, "5g") || !strcmp(v, "1")) o->cfg.band = 1;
 			else if (!strcmp(v, "6g") || !strcmp(v, "2")) o->cfg.band = 2;
 			else { say("invalid --band: %s", v); return -1; }
-			o->cfg.channel = radar_default_channel(o->cfg.band);
+			if (!ch_set)
+				o->cfg.channel = radar_default_channel(o->cfg.band);
 			i++;
 		} else if (!strcmp(a, "--channel") && v) {
-			o->cfg.channel = atoi(v); i++;
+			o->cfg.channel = atoi(v); ch_set = 1; i++;
 		} else if (!strcmp(a, "--dual-rx")) {
 			o->cfg.dual_rx = 1;
 		} else if (!strcmp(a, "--single-rx")) {
@@ -1173,6 +1235,10 @@ static int parse_args(int argc, char **argv, struct options *o)
 			say("unknown option: %s", a);
 			return -1;
 		}
+	}
+	if (!radar_channel_valid(o->cfg.band, o->cfg.channel)) {
+		say("invalid --channel %d for band %d", o->cfg.channel, o->cfg.band);
+		return -1;
 	}
 	o->cfg.freq_mhz = radar_channel_freq_mhz(o->cfg.band, o->cfg.channel);
 	return 0;

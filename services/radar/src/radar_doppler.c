@@ -88,6 +88,10 @@ struct radar_doppler {
 	struct radar_config cfg;
 	struct radar_source srcs[SRC_TABLE_CAP];
 	struct radar_source work;	/* Lock-free scratch snapshot for NUFFT */
+	float er[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float ei[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float R[NUFFT_MAX_M][VITALS_DIM];
+	float Rhp[NUFFT_MAX_M][VITALS_DIM];
 	int next_id;
 	int last_auto_id;
 	float motion_hist[RADAR_HIST_LEN];
@@ -414,10 +418,11 @@ static int gather_window(const struct radar_source *s, double t0, double now_s,
 }
 
 /* Direct Irregular-Time Complex DFT (NUFFT) + Hampel outlier rejection + condo-hardened motion detector. */
-static void analyze_source(struct radar_doppler *d, struct radar_source *s, double now_s,
+static void analyze_source(struct radar_doppler *d, const struct radar_config *cfg,
+			   struct radar_source *s, double now_s,
 			   float dopp_db_out[RADAR_DOPPLER_BINS], int want_spectrum)
 {
-	double span_hz = clamp_d((double)d->cfg.doppler_span_hz, 5.0, 100.0);
+	double span_hz = clamp_d((double)cfg->doppler_span_hz, 5.0, 100.0);
 	double fs_slow = 2.0 * span_hz;
 	double win_s = (double)RADAR_DOPPLER_BINS / fs_slow;	/* e.g. 2.56 s @ +-25 Hz, 1.28 s @ +-50 Hz */
 
@@ -543,8 +548,8 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 
 	/* 3. Direct Irregular-Time Complex DFT (NUFFT) across all 128 signed Doppler bins.
 	 *    Basis E[m][b] = wt[m] * exp(-j 2*pi * f_b * (t_m - now_s)) computed once via recurrence! */
-	static float er[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
-	static float ei[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
+	float (*er)[RADAR_DOPPLER_BINS] = d->er;
+	float (*ei)[RADAR_DOPPLER_BINS] = d->ei;
 	double df = fs_slow / (double)RADAR_DOPPLER_BINS;
 	double f0 = -span_hz;
 
@@ -677,7 +682,7 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 	float floor_eff = clamp_f(fmaxf(s->quiet_floor, awgn_floor), 0.035f, 0.45f);
 	float excess = fmaxf(eff_mod - floor_eff * 1.60f, 0.0f);
 
-	float sens = clamp_f(d->cfg.sensitivity, 0.25f, 4.0f);
+	float sens = clamp_f(cfg->sensitivity, 0.25f, 4.0f);
 	float raw_score = 100.0f * (1.0f - expf(-excess * 5.0f * sens));
 
 	/* 3-tick confirmation hysteresis (0.3 s sustained) before leaving STILL. */
@@ -719,7 +724,7 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 				delta = clamp_d(0.5 * (a - c) / den, -0.5, 0.5);
 		}
 		double f_peak = ((double)(peak_b - dc_bin) + delta) * df;
-		double lambda_m = C_LIGHT_MPS / (d->cfg.freq_mhz * 1e6);
+		double lambda_m = C_LIGHT_MPS / (cfg->freq_mhz * 1e6);
 
 		s->peak_doppler_hz = (float)f_peak;
 		s->peak_vel_ms = (float)(0.5 * f_peak * lambda_m);
@@ -751,8 +756,8 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 			double bspan = bt1 - bt0;
 
 			if (bspan >= 7.0) {
-				static float R[NUFFT_MAX_M][VITALS_DIM];
-				static float Rhp[NUFFT_MAX_M][VITALS_DIM];
+				float (*R)[VITALS_DIM] = d->R;
+				float (*Rhp)[VITALS_DIM] = d->Rhp;
 				double ts[NUFFT_MAX_M];
 				float bw[NUFFT_MAX_M], v_pc[VITALS_DIM], proj[NUFFT_MAX_M];
 				double bw_sum = 0.0, t_mean = 0.0;
@@ -855,7 +860,10 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 						b_best = b;
 					}
 				}
-				float br_med = median_f(br_psd, BR_BINS);
+				float br_sort[BR_BINS];
+
+				memcpy(br_sort, br_psd, sizeof(br_psd));
+				float br_med = median_f(br_sort, BR_BINS);
 				float bg_med = median_f(bg_psd, BG_BINS);
 				float br_prom = b_peak / (br_med + 1e-12f);
 				float br_bg = b_peak / (bg_med + 1e-12f);
@@ -934,7 +942,10 @@ static void analyze_source(struct radar_doppler *d, struct radar_source *s, doub
 							h_best = b;
 						}
 					}
-					float hr_med = median_f(hr_psd, HR_BINS);
+					float hr_sort[HR_BINS];
+
+					memcpy(hr_sort, hr_psd, sizeof(hr_psd));
+					float hr_med = median_f(hr_sort, HR_BINS);
 					float hbg_med = median_f(hr_bg_psd, BG_BINS);
 					float hr_prom = h_peak / (hr_med + 1e-12f);
 					float hr_bg = h_peak / (hbg_med + 1e-12f);
@@ -1128,9 +1139,10 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		}
 	}
 
-	/* Copy ONLY the active source snapshot under lock, release lock, and run NUFFT lock-free
-	 * so dsp_thread_main NEVER stalls waiting on radar_doppler_push(). */
+	/* Copy ONLY the active source snapshot and config under lock, release lock, and run NUFFT
+	 * lock-free so dsp_thread_main NEVER stalls waiting on radar_doppler_push(). */
 	int have_work = 0;
+	struct radar_config snap_cfg = d->cfg;
 
 	if (best_idx >= 0) {
 		d->work = d->srcs[best_idx];
@@ -1139,7 +1151,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	pthread_mutex_unlock(&d->lock);
 
 	if (have_work)
-		analyze_source(d, &d->work, now_s, out->doppler_db, 1);
+		analyze_source(d, &snap_cfg, &d->work, now_s, out->doppler_db, 1);
 
 	pthread_mutex_lock(&d->lock);
 	struct radar_source *best = NULL;

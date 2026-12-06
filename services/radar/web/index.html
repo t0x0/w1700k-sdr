@@ -16,6 +16,8 @@ body{background:var(--bg);color:var(--fg);font:13px/1.4 ui-sans-serif,system-ui,
 header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:10px}
 .title{display:flex;align-items:center;gap:10px}
 .title h1{font-size:16px;font-weight:700;letter-spacing:.3px}
+.hub-link{color:var(--accent);text-decoration:none;font-size:12px;font-weight:600;padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--panel2)}
+.hub-link:hover{border-color:var(--accent)}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
 .pill.ok{color:#86efac;border-color:#166534;background:#052e16}
 .pill.warn{color:#fde68a;border-color:#92400e;background:#451a03}
@@ -55,6 +57,7 @@ tr.src-row.active{background:#0f2942}
 <body>
 <header>
   <div class="title">
+    <a id="hub-link" class="hub-link" href="/">&#8592; Hub</a>
     <h1>W1700K Wi-Fi / OFDM Micro-Doppler Radar</h1>
     <span id="connPill" class="pill">Connecting...</span>
     <span id="rxPill" class="pill mono">--</span>
@@ -85,7 +88,7 @@ tr.src-row.active{background:#0f2942}
         <option value="2">Amplitude Only</option>
       </select>
     </label>
-    <label>Sens <input id="sensRng" type="range" min="0.25" max="3.0" step="0.25" value="1.0" style="width:76px"><span id="sensVal" class="mono">1.0×</span></label>
+    <label>Sens <input id="sensRng" type="range" min="0.25" max="4.0" step="0.25" value="1.0" style="width:76px"><span id="sensVal" class="mono">1.0×</span></label>
     <button id="btnAutoSrc">Auto TX</button>
     <button id="btnReset">Reset Floor</button>
   </div>
@@ -166,6 +169,12 @@ tr.src-row.active{background:#0f2942}
 </section>
 
 <script>
+document.getElementById('hub-link').href = location.protocol + '//' + location.hostname + '/';
+function esc(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+let lastDrawnSeq = -1;
 const CHANS = {
   0: [1,2,3,4,5,6,7,8,9,10,11,12,13],
   1: [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165],
@@ -197,7 +206,7 @@ async function sendControl(obj){
   }catch(e){console.error(e);}
 }
 
-bandSel.onchange = ()=>{ const b=+bandSel.value; const c=CHANS[b][b===0?5:0]; fillChannels(b,c); sendControl({band:b,channel:c}); };
+bandSel.onchange = ()=>{ const b=+bandSel.value; const c=(b===0?6:(b===1?36:37)); fillChannels(b,c); sendControl({band:b,channel:c}); };
 chSel.onchange = ()=> sendControl({band:+bandSel.value, channel:+chSel.value});
 spanSel.onchange = ()=> sendControl({doppler_span_hz:+spanSel.value});
 modeSel.onchange = ()=> sendControl({csi_mode:+modeSel.value});
@@ -348,7 +357,10 @@ function applyFrame(f){
   document.getElementById('srcLbl').textContent = f.source_label + (f.locked_source_id >= 0 ? ' 🔒' : '');
   document.getElementById('srcMeta').textContent = `${f.source_fps.toFixed(1)} Hz • SNR ${f.source_snr_db.toFixed(1)} dB • ${f.source_rssi_dbfs.toFixed(1)} dBFS`;
 
-  drawSpectrumAndWaterfall(f.doppler_db, f.doppler_span_hz, f.max_vel_ms);
+  if(f.seq !== lastDrawnSeq){
+    lastDrawnSeq = f.seq;
+    drawSpectrumAndWaterfall(f.doppler_db, f.doppler_span_hz, f.max_vel_ms);
+  }
   drawHistory(f.motion_hist);
   if(f.csi_amp) drawCSI(f.csi_amp, f.csi_phase_deg);
 
@@ -358,14 +370,15 @@ function applyFrame(f){
     const tr = document.createElement('tr');
     tr.className = 'src-row' + (s.id === f.active_source_id ? ' active' : '');
     tr.onclick = ()=> sendControl({target_source_id: s.id});
-    tr.innerHTML = `<td class="mono">${s.label}${s.id===f.locked_source_id?' 🔒':''}</td>`+
+    const stSafe = esc(s.state || 'STILL');
+    tr.innerHTML = `<td class="mono">${esc(s.label)}${s.id===f.locked_source_id?' 🔒':''}</td>`+
       `<td class="mono">${s.fps.toFixed(1)} Hz</td>`+
       `<td class="mono">${s.frames}</td>`+
       `<td class="mono">${s.snr_db.toFixed(1)} dB</td>`+
       `<td class="mono">${s.rssi_dbfs.toFixed(1)}</td>`+
       `<td class="mono">${s.cfo_hz>=0?'+':''}${(s.cfo_hz/1000).toFixed(1)} kHz</td>`+
       `<td class="mono">${s.motion_score.toFixed(1)}</td>`+
-      `<td><span class="st-badge st-${s.state}">${s.state}</span></td>`+
+      `<td><span class="st-badge st-${stSafe}">${stSafe}</span></td>`+
       `<td class="mono">${s.peak_doppler_hz>=0?'+':''}${s.peak_doppler_hz.toFixed(1)} Hz</td>`+
       `<td class="mono">${s.phase_deg.toFixed(0)}°</td>`;
     tb.appendChild(tr);
@@ -378,12 +391,16 @@ function applyStatus(st){
   cp.textContent = st.state || 'running';
   cp.className = 'pill ' + (st.state==='running'||st.state==='demo'?'ok':'warn');
   if(st.config){
-    if(+bandSel.value !== st.config.band){ bandSel.value = st.config.band; fillChannels(st.config.band, st.config.channel); }
-    else chSel.value = st.config.channel;
-    spanSel.value = Math.round(st.config.doppler_span_hz);
-    modeSel.value = st.config.csi_mode;
-    sensRng.value = st.config.sensitivity;
-    sensVal.textContent = st.config.sensitivity.toFixed(2)+'×';
+    if(document.activeElement !== bandSel && document.activeElement !== chSel){
+      if(+bandSel.value !== st.config.band){ bandSel.value = st.config.band; fillChannels(st.config.band, st.config.channel); }
+      else chSel.value = st.config.channel;
+    }
+    if(document.activeElement !== spanSel) spanSel.value = Math.round(st.config.doppler_span_hz);
+    if(document.activeElement !== modeSel) modeSel.value = st.config.csi_mode;
+    if(document.activeElement !== sensRng){
+      sensRng.value = st.config.sensitivity;
+      sensVal.textContent = st.config.sensitivity.toFixed(2)+'×';
+    }
   }
   if(st.stats){
     document.getElementById('statsLine').textContent =

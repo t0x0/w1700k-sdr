@@ -375,13 +375,17 @@ static void write_status_and_state(struct app_state *app)
 		if (n > 0)
 			write_file_atomic(app->o.status_path, buf);
 	}
-	if (app->o.state_path && !app->o.demo) {
+	if (app->o.state_path && app->o.state_path[0] && !app->o.demo) {
 		char sbuf[512];
+		uint32_t bands_mask;
 
+		pthread_mutex_lock(&app->lock);
+		bands_mask = app->cfg.bands_mask;
+		pthread_mutex_unlock(&app->lock);
 		snprintf(sbuf, sizeof(sbuf),
 			 "{\"session\":\"spectrum\",\"owner\":\"w1700k-spectrum\",\"pid\":%ld,"
 			 "\"port\":%d,\"bands_mask\":%u}\n",
-			 (long)getpid(), spec_http_bound_port(app->http), app->cfg.bands_mask);
+			 (long)getpid(), spec_http_bound_port(app->http), bands_mask);
 		write_file_atomic(app->o.state_path, sbuf);
 	}
 }
@@ -481,13 +485,16 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 	char str[32];
 
 	pthread_mutex_lock(&app->lock);
+	struct spec_config nc = app->cfg;
+	int gain_dirty = 0;
+
 	if (json_get_int(body, "bands_mask", &val)) {
 		if (val < 1 || val > (int)SPEC_BAND_MASK_ALL) {
 			pthread_mutex_unlock(&app->lock);
 			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"bands_mask must be 1..7\"}\n");
 			return -1;
 		}
-		app->cfg.bands_mask = (uint32_t)val;
+		nc.bands_mask = (uint32_t)val;
 	}
 	if (json_get_int(body, "perf", &val)) {
 		if (val < SPEC_PERF_MIN || val > SPEC_PERF_MAX) {
@@ -497,9 +504,9 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 		}
 		const struct spec_perf_profile *prof = spec_perf_profile(val);
 
-		app->cfg.perf = prof->level;
-		app->cfg.rate_hz = prof->default_rate_hz;
-		app->cfg.avg_blocks = prof->default_avg;
+		nc.perf = prof->level;
+		nc.rate_hz = prof->default_rate_hz;
+		nc.avg_blocks = prof->default_avg;
 	}
 	if (json_get_int(body, "rate_hz", &val)) {
 		if (val < 0 || val > 60) {
@@ -507,7 +514,7 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"rate_hz must be 0 (max) or 1..60\"}\n");
 			return -1;
 		}
-		app->cfg.rate_hz = val;
+		nc.rate_hz = val;
 	}
 	if (json_get_int(body, "avg_blocks", &val)) {
 		if (val != 1 && val != 2 && val != 4) {
@@ -515,10 +522,10 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"avg_blocks must be 1, 2, or 4\"}\n");
 			return -1;
 		}
-		app->cfg.avg_blocks = val;
+		nc.avg_blocks = val;
 	}
 	if (json_get_bool(body, "paused", &val))
-		app->cfg.paused = val;
+		nc.paused = val;
 	if (json_get_str(body, "gain", str, sizeof(str))) {
 		struct spec_gain ng;
 
@@ -527,9 +534,12 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be agc or LNA,LPF (0..4,0..9)\"}\n");
 			return -1;
 		}
-		app->cfg.gain = ng;
-		app->gain_dirty = 1;
+		nc.gain = ng;
+		gain_dirty = 1;
 	}
+	app->cfg = nc;
+	if (gain_dirty)
+		app->gain_dirty = 1;
 	struct spec_config cfg = app->cfg;
 	pthread_mutex_unlock(&app->lock);
 
@@ -1270,12 +1280,12 @@ int main(int argc, char **argv)
 		pthread_join(app.sweep_thr, NULL);
 	pipe_free(app.pipe);
 	snprintf(app.state_str, sizeof(app.state_str), "stopped");
-	if (app.o.status_path[0]) {
+	if (app.o.status_path && app.o.status_path[0]) {
 		char sbuf[4096];
 		if (build_status_json(&app, sbuf, sizeof(sbuf)) > 0)
 			write_file_atomic(app.o.status_path, sbuf);
 	}
-	if (app.o.state_path[0])
+	if (app.o.state_path && app.o.state_path[0] && !app.o.demo)
 		unlink(app.o.state_path);
 	if (app.dev.fd >= 0)
 		close(app.dev.fd);

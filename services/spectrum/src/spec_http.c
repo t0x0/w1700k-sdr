@@ -224,16 +224,14 @@ static void queue_static_resp(struct http_client *c, int code, const char *statu
 
 static void sse_append_locked(struct http_client *c, const char *data, size_t len, uint64_t now)
 {
-	if (!c->sse_buf || !len)
+	if (!c->sse_buf || !len || len > HTTP_SSE_BUF_CAP)
 		return;
-	/* If client is backed up, drop queued old frames so waterfall stays live. */
+	/* If client is backed up, drop the new frame rather than truncating an in-flight event. */
 	if (c->sse_len + len > HTTP_SSE_BUF_CAP)
-		c->sse_len = 0;
-	if (len <= HTTP_SSE_BUF_CAP) {
-		memcpy(c->sse_buf + c->sse_len, data, len);
-		c->sse_len += len;
-		c->last_tx_ms = now;
-	}
+		return;
+	memcpy(c->sse_buf + c->sse_len, data, len);
+	c->sse_len += len;
+	c->last_tx_ms = now;
 }
 
 static size_t encode_b64(const uint8_t *in, size_t n, char *out, size_t cap)
@@ -548,7 +546,7 @@ int spec_http_poll(struct spec_http *s, int timeout_ms)
 				char sink[64];
 				ssize_t n = recv(c->fd, sink, sizeof(sink), 0);
 
-				if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 					close_client_locked(s, idx);
 					continue;
 				}

@@ -110,6 +110,17 @@ struct radar_csi {
 
 /* ---- Wi-Fi channel frequency helpers ---------------------------------------------------------- */
 
+int radar_channel_valid(int band, int channel)
+{
+	if (band == 0)
+		return channel >= 1 && channel <= 14;
+	if (band == 1)
+		return channel >= 32 && channel <= 177;
+	if (band == 2)
+		return channel >= 1 && channel <= 233;
+	return 0;
+}
+
 double radar_channel_freq_mhz(int band, int channel)
 {
 	if (band == 0) {

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -335,6 +336,7 @@ class RadarTests(unittest.TestCase):
             with urllib.request.urlopen(url + '/', timeout=2) as r:
                 html = r.read().decode()
                 self.assertIn('Micro-Doppler', html)
+                self.assertIn('hub-link', html)
             req = urllib.request.Request(
                 url + '/api/control',
                 data=json.dumps({'band': 0, 'channel': 6, 'doppler_span_hz': 50}).encode(),
@@ -347,9 +349,49 @@ class RadarTests(unittest.TestCase):
                 self.assertEqual(st2['config']['channel'], 6)
                 self.assertAlmostEqual(st2['config']['freq_mhz'], 2437.0)
                 self.assertAlmostEqual(st2['config']['doppler_span_hz'], 50.0)
+            # Out-of-band channel must be rejected with HTTP 400 and leave config unchanged
+            bad_req = urllib.request.Request(
+                url + '/api/control',
+                data=json.dumps({'band': 0, 'channel': 149}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req, timeout=2)
+            self.assertEqual(ctx.exception.code, 400)
+            with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
+                st3 = json.loads(r.read().decode())
+                self.assertEqual(st3['config']['channel'], 6)
+            # SSE stream delivers framed JSON updates and cleans up client count on disconnect
+            got_frame = None
+            with urllib.request.urlopen(url + '/events', timeout=4) as r:
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    line = r.readline().decode(errors='replace').strip()
+                    if line.startswith('data: '):
+                        got_frame = json.loads(line[6:])
+                        break
+            self.assertIsNotNone(got_frame)
+            self.assertIn('seq', got_frame)
+            for _ in range(30):
+                with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
+                    st4 = json.loads(r.read().decode())
+                if st4['clients'] == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st4['clients'], 0)
         finally:
             proc.terminate()
-            proc.wait(timeout=5)
+            rc = proc.wait(timeout=5)
+        self.assertEqual(rc, 0)
+
+    def test_cli_rejects_invalid_channel_for_band(self):
+        res = subprocess.run(
+            [str(BIN), '--band', '2g4', '--channel', '149', '--demo'],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('invalid --channel', res.stderr)
 
 
 if __name__ == '__main__':

@@ -92,6 +92,7 @@ TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
 OVERLAY_CONFS = (
     'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
     'hub.conf', 'radar.conf', 'sdr.conf', 'sigwatch.conf', 'spectrum.conf',
+    'thermal.conf',
 )
 TX_OVERLAY_CONFS = ('tx.conf',)
 TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'

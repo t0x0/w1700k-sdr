@@ -22,6 +22,8 @@ h1{margin:0;font-size:16px;color:var(--acc);letter-spacing:.02em}
 .ok{border-color:var(--ok);color:var(--ok)}.warn{border-color:var(--warn);color:var(--warn)}.bad{border-color:var(--bad);color:var(--bad)}.dim{color:var(--dim)}
 .health-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 18px;background:#11161d;border-bottom:1px solid var(--bd)}
 .health-strip.empty{display:none}
+.fan-ctrl{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:12px;border:1px solid var(--bd);font-size:11.5px;background:#0d1117;color:var(--dim)}
+.fan-ctrl select{background:#0d1117;color:var(--fg);border:0;font-size:11.5px;padding:1px 2px;cursor:pointer;outline:none}
 .nic-list{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}
 .nic-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:12px;border:1px solid var(--bd);font-size:11.5px;background:#0d1117}
 .nic-pill .nic-name{font-weight:700}
@@ -103,6 +105,15 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
 </header>
 <div id="health-strip" class="health-strip empty" aria-label="Hardware health">
   <span id="hub-therm" class="pill dim" style="display:none"></span>
+  <span id="hub-fan-ctrl" class="fan-ctrl" style="display:none" title="Thermal PWM fan profile (Auto / Quiet / Max)">
+    <span>Fan</span>
+    <select id="sel-fan-profile" aria-label="Fan profile">
+      <option value="auto">Auto</option>
+      <option value="quiet">Quiet</option>
+      <option value="max">Max</option>
+    </select>
+  </span>
+  <span id="hub-eco" class="pill dim" style="display:none"></span>
   <span id="hub-net" class="nic-list" style="display:none" aria-label="Network interfaces"></span>
   <span id="hub-mem" class="pill dim" style="display:none"></span>
   <span id="hub-work" class="pill dim" style="display:none"></span>
@@ -657,23 +668,68 @@ function renderInterfaces(sys) {
   return false;
 }
 
+let thermalBusy = false;
+
+async function setFanProfile(profile) {
+  const sel = $('sel-fan-profile');
+  thermalBusy = true;
+  if (sel) sel.disabled = true;
+  try {
+    const r = await fetch('/api/thermal', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile}),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    toast('Fan profile set to ' + String(j.fan_profile || profile).toUpperCase() + ' (' + j.pwm_pct + '% PWM)', false);
+  } catch (e) {
+    toast('Fan profile failed: ' + e.message, true);
+  } finally {
+    thermalBusy = false;
+    if (sel) sel.disabled = false;
+    await poll();
+  }
+}
+
 function renderHealth(sys) {
   let any = false;
   const hasT = sys && typeof sys.temp_c === 'number';
   const hasF = sys && typeof sys.fan_rpm === 'number';
-  if (hasT || hasF) {
+  const hasPwm = sys && typeof sys.pwm_pct === 'number';
+  const failsafe = !!(sys && sys.thermal_failsafe === true);
+  if (hasT || hasF || failsafe) {
     const p = [];
     if (hasT) p.push(Math.round(sys.temp_c) + '\u00b0C');
     if (hasF) p.push(sys.fan_rpm + ' RPM');
+    if (failsafe) p.push('FAILSAFE 100%');
+    else if (hasPwm) p.push(sys.pwm_pct + '%');
     let cls = 'ok';
     if ((hasT && sys.temp_c > 85) || (hasF && sys.fan_rpm === 0)) cls = 'bad';
-    else if (hasT && sys.temp_c > 75) cls = 'warn';
-    const tip = (hasT ? 'nct7802 temp: ' + sys.temp_c.toFixed(1) + '\u00b0C' : '')
-      + (hasT && hasF ? ' \u00b7 ' : '')
-      + (hasF ? (sys.fan_rpm === 0 ? 'Fan stalled (0 RPM)' : 'Fan: ' + sys.fan_rpm + ' RPM') : '');
-    any = setPill($('hub-therm'), p.join(' \u00b7 '), cls, tip) || any;
+    else if ((hasT && sys.temp_c >= 75) || failsafe) cls = 'warn';
+    const parts = [];
+    if (hasT) parts.push('nct7802 temp: ' + sys.temp_c.toFixed(1) + '\u00b0C');
+    if (hasF) parts.push(sys.fan_rpm === 0 ? 'Fan stalled (0 RPM)' : 'Fan: ' + sys.fan_rpm + ' RPM');
+    if (hasPwm) parts.push('PWM: ' + sys.pwm_pct + '%' + (failsafe ? ' (fail-safe)' : ''));
+    any = setPill($('hub-therm'), p.join(' \u00b7 '), cls, parts.join(' \u00b7 ')) || any;
   } else {
     setPill($('hub-therm'), '', 'dim', '');
+  }
+
+  const fanCtrl = $('hub-fan-ctrl');
+  const fanSel = $('sel-fan-profile');
+  if (sys && typeof sys.fan_profile === 'string' && fanCtrl && fanSel) {
+    fanCtrl.style.display = '';
+    if (!thermalBusy && fanSel.value !== sys.fan_profile) fanSel.value = sys.fan_profile;
+    any = true;
+  } else if (fanCtrl) {
+    fanCtrl.style.display = 'none';
+  }
+
+  if (sys && sys.radio_eco_sleep === true) {
+    any = setPill($('hub-eco'), 'Radio: Eco-Sleep', 'ok', 'MT7996 in eco-idle reset (auto-wakes on next service start)') || any;
+  } else {
+    setPill($('hub-eco'), '', 'dim', '');
   }
 
   any = renderInterfaces(sys) || any;
@@ -1478,6 +1534,7 @@ $('diag-modal').addEventListener('click', e => { if (e.target === $('diag-modal'
 $('btn-refresh').addEventListener('click', poll);
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
 $('btn-ota-confirm').addEventListener('click', confirmOta);
+$('sel-fan-profile').addEventListener('change', e => setFanProfile(e.target.value));
 $('btn-cfg-close').addEventListener('click', closeConfigDrawer);
 $('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
 document.addEventListener('keydown', e => {

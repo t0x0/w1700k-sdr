@@ -45,6 +45,7 @@
 #include "diag.h"
 #include "health.h"
 #include "logs.h"
+#include "thermal.h"
 
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
@@ -113,6 +114,11 @@ struct hub_cfg {
 	uint64_t ota_poll_pending_ms;
 	const char *diag_root;
 	const char *logs_dir;
+	const char *thermal_etc_conf;
+	const char *thermal_run_conf;
+	const char *reset_bin;
+	const char *radio_dev;
+	uint64_t health_interval_ms;
 	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
 };
@@ -227,6 +233,7 @@ struct hub_server {
 	struct action_job job;
 	struct cpu_meter cpu;
 	struct sys_health health;
+	struct thermal_state thermal;
 	struct ota_probe ota_probe;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
@@ -1271,11 +1278,50 @@ static void cpu_meter_tick(struct cpu_meter *m, uint64_t now)
 
 /* ---- 5-second hardware health & async non-blocking OTA probe --------------------------------- */
 
+static int is_radio_service_idx(int idx)
+{
+	return idx >= 0 && idx < NUM_SERVICES &&
+	       idx != SVC_SIGWATCH && idx != SVC_GPSVIEW && idx != SVC_ESB_VIDEO;
+}
+
+static int any_radio_service_active(const struct hub_server *h)
+{
+	const char *pnames[NUM_SERVICES + 2];
+	int prun[NUM_SERVICES + 2];
+	int n = 0;
+
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		if (!is_radio_service_idx(i))
+			continue;
+		if (file_exists(h->cfg.svcs[i].run_dir, "wanted"))
+			return 1;
+		pnames[n++] = h->cfg.svcs[i].daemon;
+	}
+	pnames[n++] = "mt7996-stream";
+	pnames[n++] = "mt7996-download";
+	scan_running_procs(pnames, n, prun);
+	for (int i = 0; i < n; i++) {
+		if (prun[i])
+			return 1;
+	}
+	return 0;
+}
+
 static void health_tick(struct hub_server *h, uint64_t now)
 {
+	uint64_t iv = h->cfg.health_interval_ms ? h->cfg.health_interval_ms : HEALTH_SAMPLE_MS;
+
 	if (!h->health.sampled ||
-	    (now >= h->health.last_sample_ms && now - h->health.last_sample_ms >= HEALTH_SAMPLE_MS))
+	    (now >= h->health.last_sample_ms && now - h->health.last_sample_ms >= iv)) {
 		health_sample(&h->cfg.health, &h->health, now);
+		thermal_step_fan(&h->thermal, h->cfg.health.hwmon_dir,
+				 h->health.have_temp, h->health.temp_c);
+		thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
+				 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now);
+	} else if (h->thermal.reset_active) {
+		thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
+				 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now);
+	}
 }
 
 static void ota_probe_drain(struct ota_probe *p)
@@ -1646,7 +1692,14 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_printf(&sb, ",\"uptime_s\":%llu", (unsigned long long)h->health.uptime_s);
 	else
 		sb_puts(&sb, ",\"uptime_s\":null");
-	sb_printf(&sb, ",\"ota_pending\":%s}", h->health.ota_pending ? "true" : "false");
+	sb_printf(&sb, ",\"ota_pending\":%s,\"fan_profile\":\"%s\",\"pwm_pct\":%d,"
+		  "\"thermal_failsafe\":%s,\"idle_sleep_s\":%d,\"radio_eco_sleep\":%s}",
+		  h->health.ota_pending ? "true" : "false",
+		  thermal_profile_name(h->thermal.profile),
+		  h->thermal.pwm_pct,
+		  h->thermal.thermal_failsafe ? "true" : "false",
+		  h->thermal.idle_sleep_s,
+		  h->thermal.radio_eco_sleep ? "true" : "false");
 	gps_hw_poll(h, 0);
 	if (h->gps_hw.available && h->gps_hw.valid) {
 		sb_puts(&sb, ",\"gps_hw\":{\"available\":true,\"gps\":");
@@ -2373,6 +2426,11 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 
+	if (is_start && is_radio_service_idx(idx)) {
+		h->thermal.radio_eco_sleep = 0;
+		h->thermal.idle_since_ms = 0u;
+		h->thermal.radio_loaded = 1;
+	}
 	memset(&h->job, 0, sizeof(h->job));
 	h->job.active = 1;
 	h->job.client_idx = cidx;
@@ -2659,6 +2717,11 @@ static void handle_handoff(struct hub_server *h, int cidx, const char *body)
 		return;
 	}
 
+	if (is_radio_service_idx(idx)) {
+		h->thermal.radio_eco_sleep = 0;
+		h->thermal.idle_since_ms = 0u;
+		h->thermal.radio_loaded = 1;
+	}
 	memset(&h->job, 0, sizeof(h->job));
 	h->job.active = 1;
 	h->job.client_idx = cidx;
@@ -2679,6 +2742,61 @@ static void handle_handoff(struct hub_server *h, int cidx, const char *body)
 	c->mode = CLI_WAIT_ACTION;
 	c->mode_start_ms = now_ms();
 	job_spawn_step(h);
+}
+
+static void handle_thermal(struct hub_server *h, int cidx, const char *body)
+{
+	struct http_client *c = &h->clients[cidx];
+	int have_prof = 0, have_idle = 0, new_idle = 0;
+	enum fan_profile new_prof = h->thermal.profile;
+	char err[128] = "";
+
+	if (thermal_parse_request_json(body, &have_prof, &new_prof, &have_idle, &new_idle,
+				       err, sizeof(err)) != 0) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, err[0] ? err : "invalid thermal request");
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return;
+	}
+
+	enum fan_profile p = have_prof ? new_prof : h->thermal.profile;
+	int idle = have_idle ? new_idle : h->thermal.idle_sleep_s;
+
+	if (thermal_write_run_conf(h->cfg.thermal_run_conf, p, idle) != 0) {
+		const char *werr = "{\"ok\":false,\"error\":\"failed to write thermal runtime config\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)werr, strlen(werr));
+		return;
+	}
+
+	thermal_set_config(&h->thermal, h->cfg.health.hwmon_dir, p, idle,
+			   h->health.have_temp, h->health.temp_c);
+	if (have_idle) {
+		if (idle == 0)
+			h->thermal.idle_since_ms = 0u;
+		else
+			thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
+					 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now_ms());
+	}
+
+	char resp[256];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	sb_printf(&sb, "{\"ok\":true,\"fan_profile\":\"%s\",\"pwm_pct\":%d,"
+		  "\"thermal_failsafe\":%s,\"idle_sleep_s\":%d,\"radio_eco_sleep\":%s}\n",
+		  thermal_profile_name(h->thermal.profile),
+		  h->thermal.pwm_pct,
+		  h->thermal.thermal_failsafe ? "true" : "false",
+		  h->thermal.idle_sleep_s,
+		  h->thermal.radio_eco_sleep ? "true" : "false");
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
 }
 
 /* ---- Runtime Config Drawer API (/api/config/<id>, /api/config/<id>/durable) ------------------ */
@@ -3591,6 +3709,11 @@ static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 		return;
 	}
 
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/thermal")) {
+		handle_thermal(h, cidx, hdr_end + 4);
+		return;
+	}
+
 	if (strncmp(path, "/api/config/", 12) == 0) {
 		handle_config_route(h, cidx, method, path + 12, hdr_end + 4);
 		return;
@@ -3753,7 +3876,8 @@ static int usage(void)
 		"       [--ota-script PATH] [--ota-confirmed-file PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
 		"       [--conf-dir DIR] [--overrides-script PATH] [--logs-dir DIR]\n"
 		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
-		"       [--board-file FILE] [--uptime-file FILE]\n"
+		"       [--board-file FILE] [--uptime-file FILE] [--health-ms N]\n"
+		"       [--thermal-etc PATH] [--thermal-run PATH] [--reset-bin PATH] [--radio-dev PATH]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
 		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
@@ -3840,6 +3964,25 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->diag_root = v;
 		} else if (!strcmp(a, "--logs-dir")) {
 			c->logs_dir = v;
+		} else if (!strcmp(a, "--thermal-etc")) {
+			c->thermal_etc_conf = v;
+		} else if (!strcmp(a, "--thermal-run")) {
+			c->thermal_run_conf = v;
+		} else if (!strcmp(a, "--reset-bin")) {
+			c->reset_bin = v;
+		} else if (!strcmp(a, "--radio-dev")) {
+			c->radio_dev = v;
+		} else if (!strcmp(a, "--health-ms")) {
+			char *end = NULL;
+
+			errno = 0;
+			long ms = strtol(v, &end, 10);
+
+			if (end == v || *end != '\0' || errno == ERANGE || ms < 100 || ms > 60000l) {
+				say("--health-ms: expected integer in [100, 60000]");
+				return -1;
+			}
+			c->health_interval_ms = (uint64_t)ms;
 		} else if (!strcmp(a, "--sniffer-script")) {
 			c->svcs[SVC_SNIFFER].script = v;
 		} else if (!strcmp(a, "--sniffer-run")) {
@@ -3958,6 +4101,11 @@ int main(int argc, char **argv)
 		.conf_dir = "/etc/w1700k",
 		.overrides_script = "/usr/sbin/w1700k-overrides",
 		.logs_dir = LOGS_DEFAULT_DIR,
+		.thermal_etc_conf = THERMAL_ETC_CONF_DEFAULT,
+		.thermal_run_conf = THERMAL_RUN_CONF_DEFAULT,
+		.reset_bin = THERMAL_RESET_BIN_DEFAULT,
+		.radio_dev = THERMAL_RADIO_DEV_DEFAULT,
+		.health_interval_ms = HEALTH_SAMPLE_MS,
 		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
 		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
 		.svcs = {
@@ -4119,8 +4267,13 @@ int main(int argc, char **argv)
 
 	uint64_t last_bind_ms = now_ms();
 
+	thermal_init(&h->thermal);
+	thermal_load_conf(&h->thermal, h->cfg.thermal_etc_conf, h->cfg.thermal_run_conf);
 	cpu_meter_sample(&h->cpu, last_bind_ms);
 	health_sample(&h->cfg.health, &h->health, last_bind_ms);
+	thermal_step_fan(&h->thermal, h->cfg.health.hwmon_dir, h->health.have_temp, h->health.temp_c);
+	thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
+			 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, last_bind_ms);
 	ota_probe_tick(h, last_bind_ms);
 
 	while (!stopping) {
@@ -4164,6 +4317,7 @@ int main(int argc, char **argv)
 
 	job_abort(h);
 	ota_probe_abort(h);
+	thermal_shutdown(&h->thermal, h->cfg.health.hwmon_dir);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
 		if (h->clients[i].fd >= 0)
 			close_client(h, i);

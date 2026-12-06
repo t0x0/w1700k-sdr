@@ -59,7 +59,7 @@ static void test_allowlist_and_traversal(void)
 
 	assert(logs_build_json("/tmp", "../etc/passwd", 1, 50, 1000, buf, sizeof(buf)) == -1);
 	assert(logs_build_json("/tmp", "tx", 0, 50, 1000, buf, sizeof(buf)) == -1);
-	assert(logs_build_json("/tmp", "sniffer", 0, 50, 1000, buf, 64) == -1);
+	assert(logs_build_json("/tmp", "sniffer", 0, 50, 1000, buf, 300) == -1);
 }
 
 static void test_crash_loop_window(const char *dir)
@@ -192,6 +192,24 @@ static void test_tail_rotation_redaction_and_bounds(const char *dir)
 	n = logs_build_json(dir, "sdr", 0, 10, 2000, out, 131072);
 	assert(n > 0);
 	assert(strstr(out, "\"before after\"") != NULL);
+
+	/* Tight cap + heavy JSON escaping expansion MUST keep newest lines & drop oldest */
+	snprintf(p2, sizeof(p2), "%s/droneid.log", dir);
+	f = fopen(p2, "wb");
+	assert(f != NULL);
+	for (int i = 0; i < 20; i++)
+		fprintf(f, "esc-%02d \"\"\"\\\\\\\\\"\"\" tail-check\n", i);
+	assert(fclose(f) == 0);
+
+	char tight[640];
+
+	n = logs_build_json(dir, "droneid", 0, 200, 2000, tight, sizeof(tight));
+	assert(n > 0 && (size_t)n < sizeof(tight));
+	assert(strstr(tight, "\"truncated\":true") != NULL);
+	assert(strstr(tight, "esc-19") != NULL);
+	assert(strstr(tight, "esc-18") != NULL);
+	assert(strstr(tight, "esc-00") == NULL);
+	assert(strstr(tight, "esc-01") == NULL);
 
 	free(out);
 }

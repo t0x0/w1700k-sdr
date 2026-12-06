@@ -102,6 +102,26 @@ static void lsb_jstr(struct lsb *s, const char *str)
 	lsb_putc(s, '"');
 }
 
+static size_t json_str_encoded_len(const char *str)
+{
+	size_t n = 2;
+
+	for (const unsigned char *p = (const unsigned char *)(str ? str : ""); *p; p++) {
+		if (*p == '"' || *p == '\\' || *p == '\n' || *p == '\r' || *p == '\t')
+			n += 2;
+		else if (*p < 0x20 || *p == 0x7f)
+			n += 6;
+		else
+			n += 1;
+	}
+	return n;
+}
+
+struct log_span {
+	size_t off;
+	size_t len;
+};
+
 int logs_valid_service_id(const char *svc_id, int tx_enabled)
 {
 	static const char *const allowed[] = {
@@ -290,7 +310,7 @@ static void read_bounded_file(const char *path, char *dst, size_t max_read,
 int logs_build_json(const char *logs_dir, const char *svc_id, int tx_enabled,
 		    int tail_lines, int64_t now_epoch, char *out, size_t cap)
 {
-	if (!logs_dir || !*logs_dir || !out || cap < 256)
+	if (!logs_dir || !*logs_dir || !out || cap < 384u)
 		return -1;
 	if (!logs_valid_service_id(svc_id, tx_enabled))
 		return -1;
@@ -304,7 +324,7 @@ int logs_build_json(const char *logs_dir, const char *svc_id, int tx_enabled,
 	logs_read_restarts(logs_dir, svc_id, now_epoch, &ri);
 
 	size_t raw_cap = LOGS_MAX_FILE_READ * 2u + 2u;
-	size_t lines_cap = cap - 256u;
+	size_t lines_cap = cap - 384u;
 
 	if (lines_cap > LOGS_MAX_LINES_JSON)
 		lines_cap = LOGS_MAX_LINES_JSON;
@@ -313,12 +333,14 @@ int logs_build_json(const char *logs_dir, const char *svc_id, int tx_enabled,
 	char *line_raw = malloc(LOGS_MAX_LINE_RAW);
 	char *line_red = malloc(LOGS_MAX_LINE_RED);
 	char *lines_buf = malloc(lines_cap);
+	struct log_span *spans = malloc((size_t)tail_lines * sizeof(*spans));
 
-	if (!raw || !line_raw || !line_red || !lines_buf) {
+	if (!raw || !line_raw || !line_red || !lines_buf || !spans) {
 		free(raw);
 		free(line_raw);
 		free(line_red);
 		free(lines_buf);
+		free(spans);
 		return -1;
 	}
 
@@ -385,45 +407,76 @@ int logs_build_json(const char *logs_dir, const char *svc_id, int tx_enabled,
 		}
 	}
 
-	struct lsb lb;
-	int line_count = 0;
+	/* Collect line spans, then budget backwards from the newest line so tight buffers
+	 * or escaping expansion always keep the newest crash lines and drop the oldest. */
+	int nspans = 0;
 
-	lsb_init(&lb, lines_buf, lines_cap);
 	if (raw_len > start) {
 		size_t pos = start;
 
-		while (pos <= raw_len && line_count < tail_lines) {
+		while (pos <= raw_len && nspans < tail_lines) {
 			char *nl = memchr(raw + pos, '\n', raw_len - pos);
 			size_t end = nl ? (size_t)(nl - raw) : raw_len;
 			size_t llen = end - pos;
 
 			if (llen > 0 && raw[pos + llen - 1] == '\r')
 				llen--;
-			if (llen >= LOGS_MAX_LINE_RAW) {
-				llen = LOGS_MAX_LINE_RAW - 1u;
-				truncated = 1;
-			}
-			memcpy(line_raw, raw + pos, llen);
-			line_raw[llen] = '\0';
-			diag_redact_text(line_raw, line_red, LOGS_MAX_LINE_RED);
-
-			size_t saved_len = lb.len;
-
-			if (line_count > 0)
-				lsb_putc(&lb, ',');
-			lsb_jstr(&lb, line_red);
-			if (lb.ovf) {
-				lb.len = saved_len;
-				lb.buf[lb.len] = '\0';
-				lb.ovf = 0;
-				truncated = 1;
-				break;
-			}
-			line_count++;
+			spans[nspans].off = pos;
+			spans[nspans].len = llen;
+			nspans++;
 			if (!nl)
 				break;
 			pos = end + 1;
 		}
+	}
+
+	int first_keep = nspans;
+	int kept = 0;
+	size_t used = 0;
+
+	for (int i = nspans; i > 0; i--) {
+		size_t llen = spans[i - 1].len;
+
+		if (llen >= LOGS_MAX_LINE_RAW)
+			llen = LOGS_MAX_LINE_RAW - 1u;
+		memcpy(line_raw, raw + spans[i - 1].off, llen);
+		line_raw[llen] = '\0';
+		diag_redact_text(line_raw, line_red, LOGS_MAX_LINE_RED);
+
+		size_t need = json_str_encoded_len(line_red) + (kept > 0 ? 1u : 0u);
+
+		if (used + need >= lines_cap) {
+			truncated = 1;
+			break;
+		}
+		used += need;
+		first_keep = i - 1;
+		kept++;
+	}
+
+	struct lsb lb;
+	int line_count = 0;
+
+	lsb_init(&lb, lines_buf, lines_cap);
+	for (int i = first_keep; i < nspans; i++) {
+		size_t llen = spans[i].len;
+
+		if (llen >= LOGS_MAX_LINE_RAW) {
+			llen = LOGS_MAX_LINE_RAW - 1u;
+			truncated = 1;
+		}
+		memcpy(line_raw, raw + spans[i].off, llen);
+		line_raw[llen] = '\0';
+		diag_redact_text(line_raw, line_red, LOGS_MAX_LINE_RED);
+
+		if (line_count > 0)
+			lsb_putc(&lb, ',');
+		lsb_jstr(&lb, line_red);
+		if (lb.ovf) {
+			truncated = 1;
+			break;
+		}
+		line_count++;
 	}
 
 	struct lsb o;
@@ -452,6 +505,7 @@ int logs_build_json(const char *logs_dir, const char *svc_id, int tx_enabled,
 	free(line_raw);
 	free(line_red);
 	free(lines_buf);
+	free(spans);
 
 	return o.ovf ? -1 : (int)o.len;
 }

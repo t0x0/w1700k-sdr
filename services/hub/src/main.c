@@ -41,6 +41,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "health.h"
+
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
 
@@ -55,6 +57,11 @@ extern const size_t hub_web_index_html_len;
 #define SCRIPT_TIMEOUT_MS 35000
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
+#define HEALTH_SAMPLE_MS 5000
+#define OTA_PROBE_TIMEOUT_MS 15000
+#define OTA_POLL_IDLE_MS 300000
+#define OTA_POLL_PENDING_MS 30000
+#define OTA_POLL_RETRY_MS 10000
 #define MAX_CPUS 16
 #define NUM_SERVICES 11
 
@@ -91,6 +98,11 @@ struct hub_cfg {
 	const char *port_file;
 	const char *gps_script;
 	const char *efr32_script;
+	const char *ota_script;
+	const char *durable_lock;
+	uint64_t ota_poll_idle_ms;
+	uint64_t ota_poll_pending_ms;
+	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
 };
 
@@ -118,8 +130,9 @@ struct action_job {
 	int is_all;
 	int is_gps;
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
+	int is_ota;		/* 1 when running system-update confirm */
 	int svc_idx;		/* single service index, or current index in all-stop */
-	const char *cmd;	/* "start", "stop", "on", or "off" */
+	const char *cmd;	/* "start", "stop", "on", "off", or "confirm" */
 	const char *arg2;	/* optional second arg (e.g. "--keep" for w1700k-gps) */
 	pid_t pid;
 	int pipe_fd;
@@ -129,6 +142,17 @@ struct action_job {
 	size_t step_used;
 	char agg_out[1024];
 	size_t agg_used;
+};
+
+/* Non-blocking background `system-update status` probe driven by poll(). */
+struct ota_probe {
+	int active;
+	pid_t pid;
+	int pipe_fd;
+	uint64_t deadline_ms;
+	uint64_t next_probe_ms;
+	char out[1024];
+	size_t used;
 };
 
 struct gps_hw_state {
@@ -166,6 +190,8 @@ struct hub_server {
 	struct http_client clients[HTTP_CLIENTS_MAX];
 	struct action_job job;
 	struct cpu_meter cpu;
+	struct sys_health health;
+	struct ota_probe ota_probe;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
 	uint64_t requests;
@@ -530,7 +556,7 @@ static void scan_running_procs(const char *const *names, int count, int *out_run
 
 		if (!end || *end != '\0' || pid <= 0 || (pid_t)pid == self)
 			continue;
-		char path[PATH_MAX], comm[64] = "", cmd[256] = "";
+		char path[64], comm[64] = "", cmd[256] = "";
 		const char *cmd_base = NULL;
 		size_t comm_len = 0;
 		FILE *f;
@@ -791,13 +817,18 @@ static void job_finish(struct hub_server *h)
 	int cidx = j->client_idx;
 
 	j->active = 0;
+	if (j->is_ota) {
+		if (j->any_fail == 0)
+			h->health.ota_pending = 0;
+		h->ota_probe.next_probe_ms = 0;
+	}
 	if (cidx < 0 || cidx >= HTTP_CLIENTS_MAX || h->clients[cidx].fd < 0)
 		return;
 
-	char resp[8192];
+	char resp[4096];
 	struct sb sb;
 	int rc = j->any_fail;
-	const char *svc_name = j->is_gps ? "gps" : (j->is_efr32 ? "efr32" : (j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id));
+	const char *svc_name = j->is_ota ? "ota" : (j->is_gps ? "gps" : (j->is_efr32 ? "efr32" : (j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id)));
 	const char *out_text = j->is_all ? j->agg_out : j->step_out;
 
 	if (j->is_gps)
@@ -840,7 +871,8 @@ static int job_spawn_step(struct hub_server *h)
 		return 0;
 	}
 
-	const char *script = j->is_gps ? h->cfg.gps_script : (j->is_efr32 ? h->cfg.efr32_script : h->cfg.svcs[j->svc_idx].script);
+	const char *script = j->is_ota ? h->cfg.ota_script :
+		(j->is_gps ? h->cfg.gps_script : (j->is_efr32 ? h->cfg.efr32_script : h->cfg.svcs[j->svc_idx].script));
 
 	if (!script || access(script, X_OK) != 0) {
 		snprintf(j->step_out, sizeof(j->step_out), "%s: %s", script ? script : "(null)", strerror(errno));
@@ -1127,6 +1159,167 @@ static void cpu_meter_tick(struct cpu_meter *m, uint64_t now)
 		cpu_meter_sample(m, now);
 }
 
+/* ---- 5-second hardware health & async non-blocking OTA probe --------------------------------- */
+
+static void health_tick(struct hub_server *h, uint64_t now)
+{
+	if (!h->health.sampled ||
+	    (now >= h->health.last_sample_ms && now - h->health.last_sample_ms >= HEALTH_SAMPLE_MS))
+		health_sample(&h->cfg.health, &h->health, now);
+}
+
+static void ota_probe_drain(struct ota_probe *p)
+{
+	if (p->pipe_fd < 0)
+		return;
+	for (;;) {
+		char tmp[256];
+		ssize_t n = read(p->pipe_fd, tmp, sizeof(tmp));
+
+		if (n > 0) {
+			size_t room = sizeof(p->out) - 1 - p->used;
+			size_t take = (size_t)n < room ? (size_t)n : room;
+
+			if (take > 0) {
+				memcpy(p->out + p->used, tmp, take);
+				p->used += take;
+				p->out[p->used] = '\0';
+			}
+		} else if (n == 0) {
+			close(p->pipe_fd);
+			p->pipe_fd = -1;
+			break;
+		} else {
+			if (errno == EINTR)
+				continue;
+			break;	/* EAGAIN */
+		}
+	}
+}
+
+static void ota_probe_abort(struct hub_server *h)
+{
+	struct ota_probe *p = &h->ota_probe;
+
+	if (!p->active)
+		return;
+	if (p->pid > 0) {
+		kill(-p->pid, SIGKILL);
+		int st = 0;
+
+		while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR)
+			;
+		p->pid = -1;
+	}
+	if (p->pipe_fd >= 0) {
+		close(p->pipe_fd);
+		p->pipe_fd = -1;
+	}
+	p->active = 0;
+}
+
+static void ota_probe_tick(struct hub_server *h, uint64_t now)
+{
+	struct ota_probe *p = &h->ota_probe;
+
+	if (p->active) {
+		ota_probe_drain(p);
+		int status = 0;
+		pid_t w = waitpid(p->pid, &status, WNOHANG);
+
+		if (w == p->pid) {
+			ota_probe_drain(p);
+			if (p->pipe_fd >= 0) {
+				close(p->pipe_fd);
+				p->pipe_fd = -1;
+			}
+			p->pid = -1;
+			p->active = 0;
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+				h->health.ota_pending = health_parse_ota_status(p->out);
+				h->health.ota_known = 1;
+				p->next_probe_ms = now + (h->health.ota_pending ?
+							  h->cfg.ota_poll_pending_ms :
+							  h->cfg.ota_poll_idle_ms);
+			} else {
+				p->next_probe_ms = now + OTA_POLL_RETRY_MS;
+			}
+		} else if (now >= p->deadline_ms) {
+			ota_probe_abort(h);
+			p->next_probe_ms = now + OTA_POLL_RETRY_MS;
+		}
+		return;
+	}
+
+	if (!h->cfg.ota_script || access(h->cfg.ota_script, X_OK) != 0) {
+		h->health.ota_pending = 0;
+		h->health.ota_known = 0;
+		p->next_probe_ms = now + h->cfg.ota_poll_idle_ms;
+		return;
+	}
+	if (h->job.active || now < p->next_probe_ms)
+		return;
+	if (h->cfg.durable_lock && h->cfg.durable_lock[0] &&
+	    access(h->cfg.durable_lock, F_OK) == 0) {
+		p->next_probe_ms = now + 2000u;
+		return;
+	}
+
+	int pfd[2];
+
+	if (pipe2(pfd, O_CLOEXEC) != 0) {
+		p->next_probe_ms = now + OTA_POLL_RETRY_MS;
+		return;
+	}
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		p->next_probe_ms = now + OTA_POLL_RETRY_MS;
+		return;
+	}
+	if (pid == 0) {
+		setpgid(0, 0);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGHUP, SIG_DFL);
+		int dn = open("/dev/null", O_RDONLY);
+
+		if (dn >= 0) {
+			if (dn != STDIN_FILENO) {
+				dup2(dn, STDIN_FILENO);
+				close(dn);
+			}
+		}
+		if (pfd[1] != STDOUT_FILENO)
+			dup2(pfd[1], STDOUT_FILENO);
+		if (pfd[1] != STDERR_FILENO)
+			dup2(pfd[1], STDERR_FILENO);
+		if (pfd[0] > 2)
+			close(pfd[0]);
+		if (pfd[1] > 2)
+			close(pfd[1]);
+		char *argv[3] = { (char *)h->cfg.ota_script, "status", NULL };
+
+		execv(h->cfg.ota_script, argv);
+		_exit(127);
+	}
+	(void)setpgid(pid, pid);
+	close(pfd[1]);
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+
+	if (fl >= 0)
+		fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+	p->active = 1;
+	p->pid = pid;
+	p->pipe_fd = pfd[0];
+	p->used = 0;
+	p->out[0] = '\0';
+	p->deadline_ms = now + OTA_PROBE_TIMEOUT_MS;
+}
+
 /* ---- JSON status assembly -------------------------------------------------------------------- */
 
 static int build_services_json(struct hub_server *h, char *buf, size_t cap)
@@ -1163,15 +1356,15 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		/* Optional --with-tx service is omitted from RX-only images where w1700k-tx is absent. */
 		if (i == SVC_TX && (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
-		char status_path[PATH_MAX];
+		char fpath[PATH_MAX];
 		int running = (i == SVC_SDR) ? (sdrd_proc || stream_proc) : prun[i];
 		int held = file_exists(sc->run_dir, "hold");
 		int wanted = file_exists(sc->run_dir, "wanted");
 		int has_status = 0;
 		char state[32] = "not running";
 
-		snprintf(status_path, sizeof(status_path), "%s/status.json", sc->run_dir);
-		if (running && read_json_object_file(status_path, svc_json, SVC_JSON_MAX))
+		snprintf(fpath, sizeof(fpath), "%s/status.json", sc->run_dir);
+		if (running && read_json_object_file(fpath, svc_json, SVC_JSON_MAX))
 			has_status = 1;
 
 		if (running) {
@@ -1209,10 +1402,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (i == SVC_TX) {
 			char ov_mode[16] = "loopback";
 			int ov_band = 0;
-			char ov_path[PATH_MAX];
 
-			snprintf(ov_path, sizeof(ov_path), "%s/override.conf", sc->run_dir);
-			FILE *ovf = fopen(ov_path, "r");
+			snprintf(fpath, sizeof(fpath), "%s/override.conf", sc->run_dir);
+			FILE *ovf = fopen(fpath, "r");
 
 			if (ovf) {
 				char line[128];
@@ -1249,8 +1441,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_put_json_str(&sb, active_id);
 	else
 		sb_puts(&sb, "null");
+	sb_puts(&sb, ",\"system\":{");
 	if (h->cpu.ready) {
-		sb_printf(&sb, ",\"system\":{\"cpu_pct\":%.1f,\"ncpus\":%d,\"cores\":[",
+		sb_printf(&sb, "\"cpu_pct\":%.1f,\"ncpus\":%d,\"cores\":[",
 			  h->cpu.total_pct, h->cpu.ncpus);
 		for (int i = 0; i < h->cpu.ncpus; i++) {
 			if (i > 0)
@@ -1260,10 +1453,44 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_puts(&sb, "]");
 		if (h->cpu.have_load)
 			sb_printf(&sb, ",\"load1\":%.2f", h->cpu.load1);
-		sb_printf(&sb, ",\"sample_s\":%d}", CPU_SAMPLE_MS / 1000);
 	} else {
-		sb_puts(&sb, ",\"system\":null");
+		sb_puts(&sb, "\"cpu_pct\":null,\"ncpus\":0,\"cores\":[]");
 	}
+	sb_printf(&sb, ",\"sample_s\":%d", CPU_SAMPLE_MS / 1000);
+	if (h->health.have_temp)
+		sb_printf(&sb, ",\"temp_c\":%.1f", h->health.temp_c);
+	else
+		sb_puts(&sb, ",\"temp_c\":null");
+	if (h->health.have_fan)
+		sb_printf(&sb, ",\"fan_rpm\":%d", h->health.fan_rpm);
+	else
+		sb_puts(&sb, ",\"fan_rpm\":null");
+	if (h->health.have_mem)
+		sb_printf(&sb, ",\"mem_avail_mb\":%llu", (unsigned long long)h->health.mem_avail_mb);
+	else
+		sb_puts(&sb, ",\"mem_avail_mb\":null");
+	if (h->health.have_work)
+		sb_printf(&sb, ",\"work_free_mb\":%llu", (unsigned long long)h->health.work_free_mb);
+	else
+		sb_puts(&sb, ",\"work_free_mb\":null");
+	if (h->health.have_eth1_mbps)
+		sb_printf(&sb, ",\"eth1_mbps\":%d", h->health.eth1_mbps);
+	else
+		sb_puts(&sb, ",\"eth1_mbps\":null");
+	if (h->health.have_eth1_mtu)
+		sb_printf(&sb, ",\"eth1_mtu\":%d", h->health.eth1_mtu);
+	else
+		sb_puts(&sb, ",\"eth1_mtu\":null");
+	sb_puts(&sb, ",\"board\":");
+	if (h->health.have_board)
+		sb_put_json_str(&sb, h->health.board);
+	else
+		sb_puts(&sb, "null");
+	if (h->health.have_uptime)
+		sb_printf(&sb, ",\"uptime_s\":%llu", (unsigned long long)h->health.uptime_s);
+	else
+		sb_puts(&sb, ",\"uptime_s\":null");
+	sb_printf(&sb, ",\"ota_pending\":%s}", h->health.ota_pending ? "true" : "false");
 	gps_hw_poll(h, 0);
 	if (h->gps_hw.available && h->gps_hw.valid) {
 		sb_puts(&sb, ",\"gps_hw\":{\"available\":true,\"gps\":");
@@ -1656,6 +1883,46 @@ static int parse_headers(const char *req, const char *hdr_end, size_t *out_len)
 	return 0;
 }
 
+static void handle_ota_confirm(struct hub_server *h, int cidx)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (h->job.active) {
+		const char *err = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (!h->cfg.ota_script || access(h->cfg.ota_script, X_OK) != 0) {
+		const char *err = "{\"ok\":false,\"error\":\"system-update is not available\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (h->ota_probe.active) {
+		const char *err = "{\"ok\":false,\"error\":\"OTA status check is in progress, retry shortly\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (!h->health.ota_pending) {
+		const char *err = "{\"ok\":false,\"error\":\"no unconfirmed OTA update is pending\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	memset(&h->job, 0, sizeof(h->job));
+	h->job.active = 1;
+	h->job.client_idx = cidx;
+	h->job.is_ota = 1;
+	h->job.cmd = "confirm";
+	h->job.pid = -1;
+	h->job.pipe_fd = -1;
+	c->mode = CLI_WAIT_ACTION;
+	c->mode_start_ms = now_ms();
+	job_spawn_step(h);
+}
+
 static void handle_action(struct hub_server *h, int cidx, const char *body)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -1672,6 +1939,16 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		const char *err = "{\"ok\":false,\"error\":\"expected JSON with service and action\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (strcmp(svc, "ota") == 0) {
+		if (strcmp(action, "confirm") != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"only action=confirm is valid for service=ota\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		handle_ota_confirm(h, cidx);
 		return;
 	}
 	if (strcmp(svc, "gps") == 0) {
@@ -1914,6 +2191,11 @@ static void handle_request(struct hub_server *h, int cidx)
 		return;
 	}
 
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/ota/confirm")) {
+		handle_ota_confirm(h, cidx);
+		return;
+	}
+
 	const char *nf = "{\"error\":\"not found\"}\n";
 
 	set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
@@ -2031,10 +2313,26 @@ static int parse_port(const char *opt, const char *v, int *out)
 	return 0;
 }
 
+static int valid_iface_name(const char *s)
+{
+	if (!s || !*s || strcmp(s, ".") == 0 || strcmp(s, "..") == 0)
+		return 0;
+	for (const char *p = s; *p; p++) {
+		unsigned char ch = (unsigned char)*p;
+
+		if (!isalnum(ch) && ch != '-' && ch != '_' && ch != '.')
+			return 0;
+	}
+	return 1;
+}
+
 static int usage(void)
 {
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
+		"       [--ota-script PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
+		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
+		"       [--board-file FILE] [--uptime-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
 		"       [--sigwatch-script PATH] [--sigwatch-run DIR] [--sigwatch-port N]\n"
 		"       [--gps-script PATH] [--efr32-script PATH] [--gpsview-script PATH] [--gpsview-run DIR] [--gpsview-port N] [--gpsview-raw-port N]\n"
@@ -2077,6 +2375,40 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->gps_script = v;
 		} else if (!strcmp(a, "--efr32-script")) {
 			c->efr32_script = v;
+		} else if (!strcmp(a, "--ota-script")) {
+			c->ota_script = v;
+		} else if (!strcmp(a, "--durable-lock")) {
+			c->durable_lock = v;
+		} else if (!strcmp(a, "--ota-poll-ms")) {
+			char *end = NULL;
+
+			errno = 0;
+			long ms = strtol(v, &end, 10);
+
+			if (end == v || *end != '\0' || errno == ERANGE || ms < 100 || ms > 86400000l) {
+				say("--ota-poll-ms: expected integer in [100, 86400000]");
+				return -1;
+			}
+			c->ota_poll_idle_ms = (uint64_t)ms;
+			c->ota_poll_pending_ms = (uint64_t)ms;
+		} else if (!strcmp(a, "--hwmon-dir")) {
+			c->health.hwmon_dir = v;
+		} else if (!strcmp(a, "--meminfo-file")) {
+			c->health.meminfo_file = v;
+		} else if (!strcmp(a, "--work-dir")) {
+			c->health.work_dir = v;
+		} else if (!strcmp(a, "--net-dir")) {
+			c->health.net_dir = v;
+		} else if (!strcmp(a, "--net-iface")) {
+			if (!valid_iface_name(v)) {
+				say("--net-iface: invalid interface name '%s'", v);
+				return -1;
+			}
+			c->health.net_iface = v;
+		} else if (!strcmp(a, "--board-file")) {
+			c->health.board_file = v;
+		} else if (!strcmp(a, "--uptime-file")) {
+			c->health.uptime_file = v;
 		} else if (!strcmp(a, "--sniffer-script")) {
 			c->svcs[SVC_SNIFFER].script = v;
 		} else if (!strcmp(a, "--sniffer-run")) {
@@ -2173,19 +2505,26 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 
 int main(int argc, char **argv)
 {
-	struct hub_server h;
+	struct hub_server *h = calloc(1, sizeof(*h));
 
-	memset(&h, 0, sizeof(h));
-	h.listener = -1;
-	h.job.pid = -1;
-	h.job.pipe_fd = -1;
-	h.job.client_idx = -1;
-	h.cfg = (struct hub_cfg){
+	if (!h)
+		return 1;
+	h->listener = -1;
+	h->job.pid = -1;
+	h->job.pipe_fd = -1;
+	h->job.client_idx = -1;
+	h->ota_probe.pid = -1;
+	h->ota_probe.pipe_fd = -1;
+	h->cfg = (struct hub_cfg){
 		.listen = "10.77.0.1",
 		.port = 80,
 		.state_file = "/tmp/w1700k-state.json",
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
+		.ota_script = "/usr/sbin/system-update",
+		.durable_lock = "/run/durable.lock",
+		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
+		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
 		.svcs = {
 			[SVC_SNIFFER] = {
 				.id = "sniffer",
@@ -2300,23 +2639,29 @@ int main(int argc, char **argv)
 		},
 	};
 
-	if (parse_args(argc, argv, &h.cfg))
+	health_paths_defaults(&h->cfg.health);
+	if (parse_args(argc, argv, &h->cfg)) {
+		free(h);
 		return usage();
+	}
 
-	h.addr.sin_family = AF_INET;
-	h.addr.sin_port = htons((uint16_t)h.cfg.port);
-	if (inet_pton(AF_INET, h.cfg.listen, &h.addr.sin_addr) != 1)
+	h->addr.sin_family = AF_INET;
+	h->addr.sin_port = htons((uint16_t)h->cfg.port);
+	if (inet_pton(AF_INET, h->cfg.listen, &h->addr.sin_addr) != 1) {
+		free(h);
 		return usage();
-	h.bound_port = h.cfg.port;
+	}
+	h->bound_port = h->cfg.port;
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
-		h.clients[i].fd = -1;
-	h.radio_buf = malloc(16384);
-	h.svc_buf = malloc(SVC_JSON_MAX);
-	h.resp_buf = malloc(RESP_BUF_MAX);
-	if (!h.radio_buf || !h.svc_buf || !h.resp_buf) {
-		free(h.radio_buf);
-		free(h.svc_buf);
-		free(h.resp_buf);
+		h->clients[i].fd = -1;
+	h->radio_buf = malloc(16384);
+	h->svc_buf = malloc(SVC_JSON_MAX);
+	h->resp_buf = malloc(RESP_BUF_MAX);
+	if (!h->radio_buf || !h->svc_buf || !h->resp_buf) {
+		free(h->radio_buf);
+		free(h->svc_buf);
+		free(h->resp_buf);
+		free(h);
 		return 1;
 	}
 
@@ -2327,58 +2672,66 @@ int main(int argc, char **argv)
 	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
-	listen_on(&h);
-	if (h.listener < 0)
-		write_hub_status(&h);
+	listen_on(h);
+	if (h->listener < 0)
+		write_hub_status(h);
 
 	uint64_t last_bind_ms = now_ms();
 
-	cpu_meter_sample(&h.cpu, last_bind_ms);
+	cpu_meter_sample(&h->cpu, last_bind_ms);
+	health_sample(&h->cfg.health, &h->health, last_bind_ms);
+	ota_probe_tick(h, last_bind_ms);
 
 	while (!stopping) {
-		struct pollfd fds[HTTP_CLIENTS_MAX + 2];
+		struct pollfd fds[HTTP_CLIENTS_MAX + 3];
 		int n = 0;
 		uint64_t now = now_ms();
 
-		cpu_meter_tick(&h.cpu, now);
+		cpu_meter_tick(&h->cpu, now);
+		health_tick(h, now);
+		ota_probe_tick(h, now);
 
-		if (h.listener < 0 && now - last_bind_ms >= REBIND_MS) {
-			listen_on(&h);
+		if (h->listener < 0 && now - last_bind_ms >= REBIND_MS) {
+			listen_on(h);
 			last_bind_ms = now;
 		}
-		if (h.job.active)
-			job_step(&h, now);
-		if (h.listener >= 0)
-			fds[n++] = (struct pollfd){ .fd = h.listener, .events = POLLIN };
-		if (h.job.active && h.job.pipe_fd >= 0)
-			fds[n++] = (struct pollfd){ .fd = h.job.pipe_fd, .events = POLLIN };
+		if (h->job.active)
+			job_step(h, now);
+		if (h->listener >= 0)
+			fds[n++] = (struct pollfd){ .fd = h->listener, .events = POLLIN };
+		if (h->job.active && h->job.pipe_fd >= 0)
+			fds[n++] = (struct pollfd){ .fd = h->job.pipe_fd, .events = POLLIN };
+		if (h->ota_probe.active && h->ota_probe.pipe_fd >= 0)
+			fds[n++] = (struct pollfd){ .fd = h->ota_probe.pipe_fd, .events = POLLIN };
 		for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
-			struct http_client *c = &h.clients[i];
+			struct http_client *c = &h->clients[i];
 
 			if (c->fd < 0)
 				continue;
-			short ev = step_client(&h, i, now);
+			short ev = step_client(h, i, now);
 
 			if (c->fd >= 0 && ev)
 				fds[n++] = (struct pollfd){ .fd = c->fd, .events = ev };
 		}
 		poll(fds, (nfds_t)n, TICK_MS);
-		if (h.listener >= 0)
-			accept_clients(&h);
+		if (h->listener >= 0)
+			accept_clients(h);
 	}
 
-	job_abort(&h);
+	job_abort(h);
+	ota_probe_abort(h);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
-		if (h.clients[i].fd >= 0)
-			close_client(&h, i);
-	if (h.listener >= 0)
-		close(h.listener);
-	if (h.cfg.status_file)
-		unlink(h.cfg.status_file);
-	if (h.cfg.port_file)
-		unlink(h.cfg.port_file);
-	free(h.radio_buf);
-	free(h.svc_buf);
-	free(h.resp_buf);
+		if (h->clients[i].fd >= 0)
+			close_client(h, i);
+	if (h->listener >= 0)
+		close(h->listener);
+	if (h->cfg.status_file)
+		unlink(h->cfg.status_file);
+	if (h->cfg.port_file)
+		unlink(h->cfg.port_file);
+	free(h->radio_buf);
+	free(h->svc_buf);
+	free(h->resp_buf);
+	free(h);
 	return 0;
 }

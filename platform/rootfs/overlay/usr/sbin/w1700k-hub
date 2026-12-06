@@ -76,6 +76,7 @@ settings() {
 		listen=$(conf_get "$NETWORK" EXPORT_ADDRESS 10.77.0.1/24)
 	fi
 	listen=${listen%/*}
+	export_if=$(conf_get "$NETWORK" EXPORT_IF eth1)
 	sniffer_port=$(conf_get "$SNIFFER_CONF" SNIFFER_PORT 57012)
 	sigwatch_port=$(conf_get "$SIGWATCH_CONF" SIGWATCH_PORT 57018)
 	gpsview_port=$(conf_get "$GPSVIEW_CONF" GPSVIEW_PORT 57019)
@@ -95,7 +96,7 @@ settings() {
 arguments() {
 	settings
 	printf '%s\n' --listen "$listen" --port "$HUB_PORT" \
-		--state "$STATE" --status "$RUN/status.json" \
+		--state "$STATE" --status "$RUN/status.json" --net-iface "$export_if" \
 		--sniffer-script "$SNIFFER" --sniffer-run "$SNIFFER_RUN" --sniffer-port "$sniffer_port" \
 		--sigwatch-script "$SIGWATCH" --sigwatch-run "$SIGWATCH_RUN" --sigwatch-port "$sigwatch_port" \
 		--gpsview-script "$GPSVIEW" --gpsview-run "$GPSVIEW_RUN" --gpsview-port "$gpsview_port" --gpsview-raw-port "$gpsview_raw_port" \

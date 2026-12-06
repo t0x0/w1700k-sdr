@@ -20,8 +20,11 @@ h1{margin:0;font-size:16px;color:var(--acc);letter-spacing:.02em}
 .cpu-cores i em{position:absolute;bottom:0;left:0;right:0;background:var(--ok);display:block;transition:height .4s ease}
 .cpu-cores i.warn em{background:var(--warn)}.cpu-cores i.bad em{background:var(--bad)}
 .ok{border-color:var(--ok);color:var(--ok)}.warn{border-color:var(--warn);color:var(--warn)}.bad{border-color:var(--bad);color:var(--bad)}.dim{color:var(--dim)}
+.health-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 18px;background:#11161d;border-bottom:1px solid var(--bd)}
+.health-strip.empty{display:none}
 main{display:grid;gap:14px;padding:16px 18px;max-width:1360px;margin:0 auto}
 .banner{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 14px}
+.banner.ota-warn{border-color:var(--warn);background:#221c10}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 @media(max-width:860px){.grid{grid-template-columns:1fr}}
 .card{display:flex;flex-direction:column;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:14px}
@@ -76,8 +79,22 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <button id="btn-stop-all" class="danger">Stop All (Free Radio)</button>
   </div>
 </header>
+<div id="health-strip" class="health-strip empty" aria-label="Hardware health">
+  <span id="hub-therm" class="pill dim" style="display:none"></span>
+  <span id="hub-net" class="pill dim" style="display:none"></span>
+  <span id="hub-mem" class="pill dim" style="display:none"></span>
+  <span id="hub-work" class="pill dim" style="display:none"></span>
+  <span id="hub-sysinfo" class="pill dim" style="display:none"></span>
+</div>
 <main>
   <div id="toast" class="toast"></div>
+  <div id="ota-banner" class="banner ota-warn" style="display:none">
+    <div>
+      <strong class="warn">Unconfirmed OTA update running</strong>
+      <span class="dim" style="margin-left:8px">Confirm this image to settle on it; rebooting before confirmation rolls back to the previous rootfs.</span>
+    </div>
+    <button id="btn-ota-confirm" type="button" class="primary">Confirm OTA</button>
+  </div>
   <div class="banner">
     <div>
       <strong id="banner-title">Radio status</strong>
@@ -392,6 +409,125 @@ function renderDisabled(flag) {
     else if (b.dataset.baseDisabled !== '1') b.disabled = false;
   });
   $('btn-stop-all').disabled = flag;
+  const otaBtn = $('btn-ota-confirm');
+  if (otaBtn) otaBtn.disabled = flag || $('ota-banner').style.display === 'none';
+}
+
+async function confirmOta() {
+  if (busyAction) return;
+  busyAction = true;
+  renderDisabled(true);
+  try {
+    const r = await fetch('/api/ota/confirm', {method: 'POST'});
+    const raw = await r.text();
+    let d = null;
+    try { d = JSON.parse(raw); } catch (_) {}
+    if (d && d.ok) {
+      showToast('OTA confirmed' + (d.output ? ': ' + d.output : ''), true);
+    } else if (d) {
+      showToast('OTA confirm failed: ' + (d.error || d.output || ('exit ' + d.exit_code)), false);
+    } else {
+      showToast('OTA confirm failed (HTTP ' + r.status + '): ' + (raw.trim() || r.statusText), false);
+    }
+  } catch (e) {
+    showToast('OTA confirm failed: ' + e, false);
+  } finally {
+    busyAction = false;
+    renderDisabled(false);
+    await poll();
+  }
+}
+
+function fmtLink(mbps) {
+  if (mbps === 0) return 'down';
+  if (mbps >= 1000) return (mbps % 1000 === 0 ? (mbps / 1000) : (mbps / 1000).toFixed(1)) + 'G';
+  return mbps + 'M';
+}
+
+function fmtUp(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return d + 'd ' + h + 'h';
+  if (h > 0) return h + 'h ' + m + 'm';
+  if (m > 0) return m + 'm';
+  return sec + 's';
+}
+
+function setPill(el, txt, cls, tip) {
+  if (!txt) {
+    el.style.display = 'none';
+    el.textContent = '';
+    return false;
+  }
+  el.style.display = '';
+  el.textContent = txt;
+  el.className = 'pill ' + cls;
+  el.title = tip || '';
+  return true;
+}
+
+function renderHealth(sys) {
+  let any = false;
+  const hasT = sys && typeof sys.temp_c === 'number';
+  const hasF = sys && typeof sys.fan_rpm === 'number';
+  if (hasT || hasF) {
+    const p = [];
+    if (hasT) p.push(Math.round(sys.temp_c) + '\u00b0C');
+    if (hasF) p.push(sys.fan_rpm + ' RPM');
+    let cls = 'ok';
+    if ((hasT && sys.temp_c > 85) || (hasF && sys.fan_rpm === 0)) cls = 'bad';
+    else if (hasT && sys.temp_c > 75) cls = 'warn';
+    const tip = (hasT ? 'nct7802 temp: ' + sys.temp_c.toFixed(1) + '\u00b0C' : '')
+      + (hasT && hasF ? ' \u00b7 ' : '')
+      + (hasF ? (sys.fan_rpm === 0 ? 'Fan stalled (0 RPM)' : 'Fan: ' + sys.fan_rpm + ' RPM') : '');
+    any = setPill($('hub-therm'), p.join(' \u00b7 '), cls, tip) || any;
+  } else {
+    setPill($('hub-therm'), '', 'dim', '');
+  }
+
+  const hasSpd = sys && typeof sys.eth1_mbps === 'number';
+  const hasMtu = sys && typeof sys.eth1_mtu === 'number';
+  if (hasSpd || hasMtu) {
+    const p = ['eth1'];
+    if (hasSpd) p.push(fmtLink(sys.eth1_mbps));
+    if (hasMtu) p.push('MTU ' + sys.eth1_mtu);
+    const cls = hasSpd ? (sys.eth1_mbps === 0 ? 'warn' : 'ok') : 'dim';
+    any = setPill($('hub-net'), p.join(' '), cls, 'Export link speed & MTU') || any;
+  } else {
+    setPill($('hub-net'), '', 'dim', '');
+  }
+
+  if (sys && typeof sys.mem_avail_mb === 'number') {
+    const cls = sys.mem_avail_mb < 64 ? 'bad' : sys.mem_avail_mb < 192 ? 'warn' : 'ok';
+    any = setPill($('hub-mem'), 'RAM ' + sys.mem_avail_mb + 'M free', cls, 'Available system memory') || any;
+  } else {
+    setPill($('hub-mem'), '', 'dim', '');
+  }
+
+  if (sys && typeof sys.work_free_mb === 'number') {
+    const cls = sys.work_free_mb < 32 ? 'bad' : sys.work_free_mb < 128 ? 'warn' : 'ok';
+    any = setPill($('hub-work'), '/work ' + sys.work_free_mb + 'M', cls, 'Free tmpfs on /work') || any;
+  } else {
+    setPill($('hub-work'), '', 'dim', '');
+  }
+
+  const hasB = sys && typeof sys.board === 'string' && sys.board.length > 0;
+  const hasU = sys && typeof sys.uptime_s === 'number';
+  if (hasB || hasU) {
+    const p = [];
+    if (hasB) p.push(sys.board);
+    if (hasU) p.push('up ' + fmtUp(sys.uptime_s));
+    any = setPill($('hub-sysinfo'), p.join(' \u00b7 '), 'dim', 'Board & system uptime') || any;
+  } else {
+    setPill($('hub-sysinfo'), '', 'dim', '');
+  }
+
+  $('health-strip').className = any ? 'health-strip' : 'health-strip empty';
+
+  const otaPending = !!(sys && sys.ota_pending === true);
+  $('ota-banner').style.display = otaPending ? 'flex' : 'none';
+  $('btn-ota-confirm').disabled = busyAction || !otaPending;
 }
 
 function copyText(txt, btn) {
@@ -578,6 +714,8 @@ function render(data) {
     cpuFill.style.width = '0%';
     cpuCores.innerHTML = '';
   }
+
+  renderHealth(sys);
 
   if (editingForm) {
     $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
@@ -874,6 +1012,7 @@ async function poll() {
 
 $('btn-refresh').addEventListener('click', poll);
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
+$('btn-ota-confirm').addEventListener('click', confirmOta);
 poll();
 setInterval(poll, 1500);
 </script>

@@ -629,6 +629,266 @@ class HubServerTest(unittest.TestCase):
             p.stdout.close()
             p.stderr.close()
 
+    def _spawn_custom_hub(self, extra_args):
+        pf = self.tmp / f'custom-port-{time.monotonic_ns()}'
+        p = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--state', str(self.tmp / 'custom-state.json'),
+                '--status', str(self.tmp / 'custom-status.json'),
+                '--port-file', str(pf),
+                *extra_args,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        port = 0
+        while time.monotonic() < deadline:
+            if pf.is_file() and pf.read_text().strip().isdigit():
+                port = int(pf.read_text().strip())
+                if port > 0:
+                    break
+            time.sleep(0.02)
+        if port <= 0:
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+            self.fail('custom w1700k-hubd did not bind')
+
+        def cleanup():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            p.stdout.close()
+            p.stderr.close()
+
+        self.addCleanup(cleanup)
+
+        def req(method, path, payload=None):
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                hdrs = {'Content-Type': 'application/json'} if payload is not None else {}
+                c.request(method, path, body=payload, headers=hdrs)
+                r = c.getresponse()
+                return r.status, r.read()
+            finally:
+                c.close()
+
+        return req
+
+    def test_hardware_health_telemetry_and_ota_confirm(self):
+        hwmon = self.tmp / 'hwmon'
+        (hwmon / 'hwmon0').mkdir(parents=True)
+        (hwmon / 'hwmon0' / 'name').write_text('coretemp\n')
+        (hwmon / 'hwmon0' / 'temp1_input').write_text('99000\n')
+        (hwmon / 'hwmon1').mkdir(parents=True)
+        (hwmon / 'hwmon1' / 'name').write_text('nct7802\n')
+        (hwmon / 'hwmon1' / 'temp1_input').write_text('26500\n')
+        (hwmon / 'hwmon1' / 'temp2_input').write_text('127000\n')
+        (hwmon / 'hwmon1' / 'temp2_fault').write_text('1\n')
+        (hwmon / 'hwmon1' / 'temp4_input').write_text('42500\n')
+        (hwmon / 'hwmon1' / 'fan1_input').write_text('1950\n')
+
+        netdir = self.tmp / 'net'
+        (netdir / 'eth1').mkdir(parents=True)
+        (netdir / 'eth1' / 'speed').write_text('5000\n')
+        (netdir / 'eth1' / 'mtu').write_text('9216\n')
+
+        memf = self.tmp / 'meminfo'
+        memf.write_text('MemTotal: 1984512 kB\nMemAvailable: 757760 kB\n')
+        boardf = self.tmp / 'board'
+        boardf.write_bytes(b'w1700k\x00')
+        upf = self.tmp / 'uptime'
+        upf.write_text('3642.50 12000.00\n')
+        workdir = self.tmp / 'work'
+        workdir.mkdir()
+
+        ota_state = self.tmp / 'ota-pending'
+        ota_state.write_text('1\n')
+        ota_log = self.tmp / 'ota.log'
+        ota_log.write_text('')
+        ota_sc = self.tmp / 'system-update'
+        ota_sc.write_text(
+            '#!/bin/sh\n'
+            f'echo "$*" >> "{ota_log}"\n'
+            'case "$1" in\n'
+            '  status)\n'
+            f'    if [ "$(cat "{ota_state}")" = "1" ]; then\n'
+            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\nstaged=deadbeef\\nprevious=01234567\\n"\n'
+            '    else\n'
+            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\nstaged=\\nprevious=\\n"\n'
+            '    fi ;;\n'
+            '  confirm)\n'
+            f'    echo 0 > "{ota_state}"\n'
+            '    echo "system-update: settled on root deadbeef" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac\n'
+        )
+        ota_sc.chmod(0o755)
+
+        req = self._spawn_custom_hub([
+            '--hwmon-dir', str(hwmon),
+            '--meminfo-file', str(memf),
+            '--work-dir', str(workdir),
+            '--net-dir', str(netdir),
+            '--net-iface', 'eth1',
+            '--board-file', str(boardf),
+            '--uptime-file', str(upf),
+            '--ota-script', str(ota_sc),
+            '--durable-lock', str(self.tmp / 'no-lock'),
+            '--ota-poll-ms', '200',
+        ])
+
+        # Wait briefly for async startup system-update status probe to complete
+        sys_obj = None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            code, raw = req('GET', '/api/services')
+            self.assertEqual(code, 200)
+            sys_obj = json.loads(raw)['system']
+            if sys_obj['ota_pending']:
+                break
+            time.sleep(0.05)
+
+        self.assertIsInstance(sys_obj, dict)
+        self.assertAlmostEqual(sys_obj['temp_c'], 42.5, places=1)
+        self.assertEqual(sys_obj['fan_rpm'], 1950)
+        self.assertEqual(sys_obj['mem_avail_mb'], 740)
+        self.assertIsInstance(sys_obj['work_free_mb'], int)
+        self.assertGreaterEqual(sys_obj['work_free_mb'], 0)
+        self.assertEqual(sys_obj['eth1_mbps'], 5000)
+        self.assertEqual(sys_obj['eth1_mtu'], 9216)
+        self.assertEqual(sys_obj['board'], 'w1700k')
+        self.assertEqual(sys_obj['uptime_s'], 3642)
+        self.assertTrue(sys_obj['ota_pending'])
+
+        # Verify SPA includes zero-CDN health strip & OTA confirm banner
+        code, html = req('GET', '/')
+        self.assertEqual(code, 200)
+        for token in (b'id="health-strip"', b'id="hub-therm"', b'id="hub-net"',
+                      b'id="hub-mem"', b'id="hub-work"', b'id="hub-sysinfo"',
+                      b'id="ota-banner"', b'id="btn-ota-confirm"', b'/api/ota/confirm'):
+            self.assertIn(token, html)
+        self.assertNotIn(b'cdn.', html)
+        self.assertNotIn(b'https://', html)
+
+        # Disallowed action for service=ota is rejected with 400
+        code, _ = req('POST', '/api/action', json.dumps({'service': 'ota', 'action': 'cancel'}).encode())
+        self.assertEqual(code, 400)
+
+        # POST /api/ota/confirm settles the pending OTA and clears ota_pending
+        code, raw = req('POST', '/api/ota/confirm')
+        self.assertEqual(code, 200, raw)
+        resp = json.loads(raw)
+        self.assertTrue(resp['ok'])
+        self.assertEqual((resp['service'], resp['action'], resp['exit_code']), ('ota', 'confirm', 0))
+        self.assertIn('settled on root deadbeef', resp['output'])
+
+        code, raw = req('GET', '/api/services')
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)['system']['ota_pending'])
+
+        # Repeating confirm when ota_pending == False is guarded with 409 Conflict
+        confirm_calls_before = ota_log.read_text().splitlines().count('confirm')
+        code, raw = req('POST', '/api/ota/confirm')
+        self.assertEqual(code, 409, raw)
+        self.assertFalse(json.loads(raw)['ok'])
+        code2, raw2 = req('POST', '/api/action', json.dumps({'service': 'ota', 'action': 'confirm'}).encode())
+        self.assertEqual(code2, 409, raw2)
+        self.assertEqual(ota_log.read_text().splitlines().count('confirm'), confirm_calls_before)
+
+    def test_hardware_health_absent_sensors_stalled_fan_and_async_ota(self):
+        # 1) All sensors & OTA script absent -> graceful null / false
+        req_absent = self._spawn_custom_hub([
+            '--hwmon-dir', str(self.tmp / 'missing-hwmon'),
+            '--meminfo-file', str(self.tmp / 'missing-mem'),
+            '--work-dir', str(self.tmp / 'missing-work'),
+            '--net-dir', str(self.tmp / 'missing-net'),
+            '--board-file', str(self.tmp / 'missing-board'),
+            '--uptime-file', str(self.tmp / 'missing-uptime'),
+            '--ota-script', str(self.tmp / 'missing-ota'),
+        ])
+        code, raw = req_absent('GET', '/api/services')
+        self.assertEqual(code, 200)
+        sys_obj = json.loads(raw)['system']
+        for k in ('temp_c', 'fan_rpm', 'mem_avail_mb', 'work_free_mb',
+                  'eth1_mbps', 'eth1_mtu', 'board', 'uptime_s'):
+            self.assertIsNone(sys_obj[k], k)
+        self.assertFalse(sys_obj['ota_pending'])
+        code, _ = req_absent('POST', '/api/ota/confirm')
+        self.assertEqual(code, 400)
+
+        # 2) Stalled fan (0 RPM != None), sanitized XSS board, slow async OTA probe non-blocking,
+        #    and confirm via POST /api/action {service: "ota", action: "confirm"}
+        hwmon = self.tmp / 'hwmon-stall'
+        (hwmon / 'hwmon0').mkdir(parents=True)
+        (hwmon / 'hwmon0' / 'name').write_text('nct7802\n')
+        (hwmon / 'hwmon0' / 'temp1_input').write_text('86200\n')
+        (hwmon / 'hwmon0' / 'fan1_input').write_text('0\n')
+        bad_board = self.tmp / 'bad-board'
+        bad_board.write_text('<script>alert(1)</script>\n')
+        slow_ota = self.tmp / 'slow-system-update'
+        slow_state = self.tmp / 'slow-ota-pending'
+        slow_state.write_text('1\n')
+        slow_ota.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            '  status)\n'
+            '    sleep 0.4\n'
+            f'    if [ "$(cat "{slow_state}")" = "1" ]; then\n'
+            '      printf "running=cafebabe\\nstaged=cafebabe\\n"\n'
+            '    else\n'
+            '      printf "running=cafebabe\\nstaged=\\n"\n'
+            '    fi ;;\n'
+            '  confirm)\n'
+            f'    echo 0 > "{slow_state}"\n'
+            '    echo "confirmed via action" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac\n'
+        )
+        slow_ota.chmod(0o755)
+
+        req2 = self._spawn_custom_hub([
+            '--hwmon-dir', str(hwmon),
+            '--board-file', str(bad_board),
+            '--ota-script', str(slow_ota),
+            '--durable-lock', str(self.tmp / 'no-lock-2'),
+            '--ota-poll-ms', '5000',
+        ])
+        # Immediately while slow `system-update status` is sleeping 0.4s, GET /api/services MUST NOT block
+        t0 = time.monotonic()
+        code, raw = req2('GET', '/api/services')
+        dt = time.monotonic() - t0
+        self.assertEqual(code, 200)
+        self.assertLess(dt, 0.25, 'GET /api/services must not block on slow system-update status probe')
+        sys2 = json.loads(raw)['system']
+        self.assertAlmostEqual(sys2['temp_c'], 86.2, places=1)
+        self.assertEqual(sys2['fan_rpm'], 0)
+        self.assertIsNone(sys2['board'])
+
+        # Wait for async OTA probe to finish -> ota_pending becomes True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            _, raw = req2('GET', '/api/services')
+            if json.loads(raw)['system']['ota_pending']:
+                break
+            time.sleep(0.05)
+        self.assertTrue(json.loads(raw)['system']['ota_pending'])
+
+        # Confirm via /api/action
+        code, raw = req2('POST', '/api/action', json.dumps({'service': 'ota', 'action': 'confirm'}).encode())
+        self.assertEqual(code, 200, raw)
+        resp = json.loads(raw)
+        self.assertTrue(resp['ok'])
+        self.assertIn('confirmed via action', resp['output'])
+        _, raw = req2('GET', '/api/services')
+        self.assertFalse(json.loads(raw)['system']['ota_pending'])
+
 
 class HubUnitAndSourceTest(unittest.TestCase):
     def setUp(self):
@@ -643,9 +903,27 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertNotRegex(text, r'\bpopen\s*\(', path.name)
 
         if HUB_BIN.is_file():
-            for bad in [['--listen', 'not-an-ip'], ['--port', '70000'], ['--unknown', '1']]:
+            for bad in [['--listen', 'not-an-ip'], ['--port', '70000'], ['--unknown', '1'],
+                        ['--net-iface', '../etc'], ['--ota-poll-ms', '5']]:
                 res = run_hub_cli(*bad)
                 self.assertEqual(res.returncode, 2, bad)
+
+    @unittest.skipUnless(shutil.which('gcc'), 'needs gcc')
+    def test_c_health_unit_checks(self):
+        out_bin = self.tmp / 'health_check'
+        compile_res = subprocess.run(
+            [
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                str(ROOT / 'services/hub/tests/health_check.c'),
+                str(HUB_SRC / 'health.c'),
+                '-o', str(out_bin), '-lm',
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+        run_res = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertIn('all tests passed', run_res.stdout)
 
     @unittest.skipUnless(SDRD_BIN.is_file(), f'build {SDRD_BIN} first (uv run services/hub/build.py host)')
     def test_sdrd_dry_run_packing_and_argv(self):
@@ -721,6 +999,7 @@ class HubUnitAndSourceTest(unittest.TestCase):
         for flag, expected in (
             ('--listen', '10.77.0.1'),
             ('--port', '8080'),
+            ('--net-iface', 'eth1'),
             ('--sniffer-port', '58012'),
             ('--elrs-port', '58013'),
             ('--esb-pcap-port', '58014'),

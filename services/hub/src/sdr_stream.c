@@ -511,19 +511,26 @@ static void dev_nap(void *ctx, int ms)
 
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
+	uint8_t *file = malloc(16384);
+
+	if (!file)
+		return -1;
 	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	size_t n = f ? fread(file, 1, 16384, f) : 0;
 
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
-		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
+	int rc = 0;
+
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+		rc = -1;
+	for (size_t i = RADIO_EEPROM_BYTES; rc == 0 && i < n; i++)
 		if (file[i] != 0x00 && file[i] != 0xff)
-			return -1;
-	memcpy(image, file, RADIO_EEPROM_BYTES);
-	return 0;
+			rc = -1;
+	if (rc == 0)
+		memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
+	return rc;
 }
 
 static int run_load(const char *load_bin)
@@ -868,9 +875,10 @@ static int run_session(const struct sdr_opts *o)
 		return 1;
 	}
 
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
 
-	if (read_eeprom(o->eeprom_path, eeprom) != 0) {
+	if (!eeprom || read_eeprom(o->eeprom_path, eeprom) != 0) {
+		free(eeprom);
 		say("cannot read calibration EEPROM %s", o->eeprom_path);
 		write_status(o, "error", packing, "", link_mbps, mtu, "cannot read calibration EEPROM");
 		return 1;
@@ -880,6 +888,7 @@ static int run_session(const struct sdr_opts *o)
 	struct w1700k_sdr_info info = { 0 };
 
 	if (fd < 0 || ioctl(fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
+		free(eeprom);
 		say("%s: %s", o->device, strerror(errno));
 		if (fd >= 0)
 			close(fd);
@@ -890,8 +899,10 @@ static int run_session(const struct sdr_opts *o)
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &fd };
 	struct radio_err rerr = { "" };
 	int locked[3] = { 0, 0, 0 };
+	int bu_rc = bring_up_all_bands(&io, o, eeprom, locked, &rerr);
 
-	if (bring_up_all_bands(&io, o, eeprom, locked, &rerr) != 0) {
+	free(eeprom);
+	if (bu_rc != 0) {
 		say("radio bring-up failed: %s", rerr.text);
 		close(fd);
 		write_status(o, "error", packing, "", link_mbps, mtu, rerr.text);

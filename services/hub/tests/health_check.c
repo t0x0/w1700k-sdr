@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+#define _GNU_SOURCE
+#include "../src/health.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void write_text(const char *path, const char *text)
+{
+	FILE *f = fopen(path, "wb");
+
+	assert(f != NULL);
+	if (text) {
+		size_t n = strlen(text);
+
+		assert(fwrite(text, 1, n, f) == n);
+	}
+	assert(fclose(f) == 0);
+}
+
+static void test_board_parser(void)
+{
+	char out[32];
+
+	assert(health_parse_board("w1700k\0extra", 12, out, sizeof(out)) == 1);
+	assert(strcmp(out, "w1700k") == 0);
+
+	assert(health_parse_board("  xr1710g \r\n", 12, out, sizeof(out)) == 1);
+	assert(strcmp(out, "xr1710g") == 0);
+
+	assert(health_parse_board("w1700k-v2.1_a\n", 14, out, sizeof(out)) == 1);
+	assert(strcmp(out, "w1700k-v2.1_a") == 0);
+
+	assert(health_parse_board("<script>alert(1)</script>", 25, out, sizeof(out)) == 0);
+	assert(out[0] == '\0');
+
+	assert(health_parse_board("w1700k;rm -rf /", 15, out, sizeof(out)) == 1);
+	assert(strcmp(out, "w1700k") == 0);
+
+	assert(health_parse_board("   \n", 4, out, sizeof(out)) == 0);
+	assert(health_parse_board("", 0, out, sizeof(out)) == 0);
+}
+
+static void test_meminfo_parser(void)
+{
+	uint64_t mb = 0;
+
+	const char *m1 =
+		"MemTotal:        1984512 kB\n"
+		"MemFree:          312000 kB\n"
+		"MemAvailable:     757760 kB\n"
+		"Buffers:           10240 kB\n";
+
+	assert(health_parse_meminfo(m1, &mb) == 1);
+	assert(mb == 740);
+
+	/* Fallback when MemAvailable is absent */
+	const char *m2 =
+		"MemTotal:        1984512 kB\n"
+		"MemFree:          204800 kB\n"
+		"Buffers:           51200 kB\n"
+		"Cached:           153600 kB\n";
+
+	assert(health_parse_meminfo(m2, &mb) == 1);
+	assert(mb == 400);
+
+	assert(health_parse_meminfo("Garbage: xyz\n", &mb) == 0);
+}
+
+static void test_uptime_parser(void)
+{
+	uint64_t up = 0;
+
+	assert(health_parse_uptime("3642.89 14200.12\n", &up) == 1);
+	assert(up == 3642);
+
+	assert(health_parse_uptime("0.05 0.01\n", &up) == 1);
+	assert(up == 0);
+
+	assert(health_parse_uptime("-10.5 0.0\n", &up) == 0);
+	assert(health_parse_uptime("abc\n", &up) == 0);
+}
+
+static void test_ota_status_parser(void)
+{
+	const char *clean =
+		"running=aaaa1111\n"
+		"boot=installed\n"
+		"loader=applies\n"
+		"staged=\n"
+		"previous=\n"
+		"second_loader=\n"
+		"loader_staged=\n"
+		"loader_booted=\n";
+
+	assert(health_parse_ota_status(clean) == 0);
+
+	const char *pending_root =
+		"running=bbbb2222\n"
+		"boot=installed\n"
+		"loader=applies\n"
+		"staged=bbbb2222\n"
+		"previous=aaaa1111\n"
+		"second_loader=\n"
+		"loader_staged=\n"
+		"loader_booted=\n";
+
+	assert(health_parse_ota_status(pending_root) == 1);
+
+	const char *staged_not_rebooted =
+		"running=aaaa1111\n"
+		"staged=bbbb2222\n"
+		"loader_staged=\n";
+
+	assert(health_parse_ota_status(staged_not_rebooted) == 0);
+
+	const char *pending_loader =
+		"running=aaaa1111\n"
+		"staged=\n"
+		"second_loader=cccc3333\n"
+		"loader_staged=cccc3333\n"
+		"loader_booted=cccc3333\n";
+
+	assert(health_parse_ota_status(pending_loader) == 1);
+
+	const char *staged_loader_not_booted =
+		"running=aaaa1111\n"
+		"staged=\n"
+		"second_loader=cccc3333\n"
+		"loader_staged=cccc3333\n"
+		"loader_booted=\n";
+
+	assert(health_parse_ota_status(staged_loader_not_booted) == 0);
+
+	const char *both_pending =
+		"running=bbbb2222\n"
+		"staged=bbbb2222\n"
+		"second_loader=cccc3333\n"
+		"loader_staged=cccc3333\n"
+		"loader_booted=cccc3333\n";
+
+	assert(health_parse_ota_status(both_pending) == 1);
+
+	assert(health_parse_ota_status("") == 0);
+	assert(health_parse_ota_status(NULL) == 0);
+}
+
+static void test_thresholds(void)
+{
+	assert(health_temp_level(0, 99.0) == HEALTH_OK);
+	assert(health_temp_level(1, 42.0) == HEALTH_OK);
+	assert(health_temp_level(1, 75.0) == HEALTH_OK);
+	assert(health_temp_level(1, 75.1) == HEALTH_WARN);
+	assert(health_temp_level(1, 85.0) == HEALTH_WARN);
+	assert(health_temp_level(1, 85.1) == HEALTH_CRIT);
+
+	assert(health_fan_level(0, 0) == HEALTH_OK);
+	assert(health_fan_level(1, 1950) == HEALTH_OK);
+	assert(health_fan_level(1, 0) == HEALTH_CRIT);
+}
+
+static void test_mocked_sysfs_and_sample(void)
+{
+	char tmpl[] = "/tmp/w1700k-health-test-XXXXXX";
+	char *root = mkdtemp(tmpl);
+
+	assert(root != NULL);
+
+	char p[512];
+	char hwdir[256], h0[320], h1[320], netdir[256], eth1[320], eth2[320];
+	char memf[256], boardf[256], upf[256];
+
+	snprintf(hwdir, sizeof(hwdir), "%s/hwmon", root);
+	snprintf(h0, sizeof(h0), "%s/hwmon0", hwdir);
+	snprintf(h1, sizeof(h1), "%s/hwmon1", hwdir);
+	snprintf(netdir, sizeof(netdir), "%s/net", root);
+	snprintf(eth1, sizeof(eth1), "%s/eth1", netdir);
+	snprintf(eth2, sizeof(eth2), "%s/eth2", netdir);
+	snprintf(memf, sizeof(memf), "%s/meminfo", root);
+	snprintf(boardf, sizeof(boardf), "%s/board", root);
+	snprintf(upf, sizeof(upf), "%s/uptime", root);
+
+	assert(mkdir(hwdir, 0755) == 0);
+	assert(mkdir(h0, 0755) == 0);
+	assert(mkdir(h1, 0755) == 0);
+	assert(mkdir(netdir, 0755) == 0);
+	assert(mkdir(eth1, 0755) == 0);
+	assert(mkdir(eth2, 0755) == 0);
+
+	/* hwmon0 is a decoy sensor (must be ignored) */
+	snprintf(p, sizeof(p), "%s/name", h0);
+	write_text(p, "coretemp\n");
+	snprintf(p, sizeof(p), "%s/temp1_input", h0);
+	write_text(p, "99000\n");
+
+	/* hwmon1 is nct7802: temp1=26.5C, temp2 faulted (127C ignored), temp4=42.5C, fan1=1950 */
+	snprintf(p, sizeof(p), "%s/name", h1);
+	write_text(p, "nct7802\n");
+	snprintf(p, sizeof(p), "%s/temp1_input", h1);
+	write_text(p, "26500\n");
+	snprintf(p, sizeof(p), "%s/temp1_fault", h1);
+	write_text(p, "0\n");
+	snprintf(p, sizeof(p), "%s/temp2_input", h1);
+	write_text(p, "127000\n");
+	snprintf(p, sizeof(p), "%s/temp2_fault", h1);
+	write_text(p, "1\n");
+	snprintf(p, sizeof(p), "%s/temp4_input", h1);
+	write_text(p, "42500\n");
+	snprintf(p, sizeof(p), "%s/fan1_input", h1);
+	write_text(p, "1950\n");
+
+	/* eth1 up at 5G MTU 9216; eth2 down */
+	snprintf(p, sizeof(p), "%s/speed", eth1);
+	write_text(p, "5000\n");
+	snprintf(p, sizeof(p), "%s/mtu", eth1);
+	write_text(p, "9216\n");
+	snprintf(p, sizeof(p), "%s/speed", eth2);
+	write_text(p, "-1\n");
+	snprintf(p, sizeof(p), "%s/mtu", eth2);
+	write_text(p, "1500\n");
+	snprintf(p, sizeof(p), "%s/carrier", eth2);
+	write_text(p, "0\n");
+
+	write_text(memf, "MemTotal: 1984512 kB\nMemAvailable: 757760 kB\n");
+	write_text(boardf, "w1700k\n");
+	write_text(upf, "7215.42 25000.00\n");
+
+	struct health_paths paths = {
+		.hwmon_dir = hwdir,
+		.meminfo_file = memf,
+		.work_dir = root,
+		.net_dir = netdir,
+		.net_iface = "eth1",
+		.board_file = boardf,
+		.uptime_file = upf,
+	};
+	struct sys_health h;
+
+	memset(&h, 0, sizeof(h));
+	health_sample(&paths, &h, 12345);
+	assert(h.sampled == 1);
+	assert(h.last_sample_ms == 12345);
+	assert(h.have_temp == 1 && fabs(h.temp_c - 42.5) < 0.01);
+	assert(h.have_fan == 1 && h.fan_rpm == 1950);
+	assert(h.have_mem == 1 && h.mem_avail_mb == 740);
+	assert(h.have_work == 1);
+	assert(h.have_eth1_mbps == 1 && h.eth1_mbps == 5000);
+	assert(h.have_eth1_mtu == 1 && h.eth1_mtu == 9216);
+	assert(h.have_board == 1 && strcmp(h.board, "w1700k") == 0);
+	assert(h.have_uptime == 1 && h.uptime_s == 7215);
+
+	/* Stalled fan (0 RPM) and down interface */
+	snprintf(p, sizeof(p), "%s/fan1_input", h1);
+	write_text(p, "0\n");
+	paths.net_iface = "eth2";
+	health_sample(&paths, &h, 20000);
+	assert(h.have_fan == 1 && h.fan_rpm == 0);
+	assert(health_fan_level(h.have_fan, h.fan_rpm) == HEALTH_CRIT);
+	assert(h.have_eth1_mbps == 1 && h.eth1_mbps == 0);
+	assert(h.have_eth1_mtu == 1 && h.eth1_mtu == 1500);
+
+	/* Path traversal rejected */
+	int hm = 1, m = 99, hmtu = 1, mtu = 99;
+
+	health_sample_net(netdir, "../etc", &hm, &m, &hmtu, &mtu);
+	assert(hm == 0 && hmtu == 0);
+
+	/* Absent paths produce graceful have_* == 0 */
+	struct health_paths missing = {
+		.hwmon_dir = "/nonexistent/hwmon",
+		.meminfo_file = "/nonexistent/meminfo",
+		.work_dir = "/nonexistent/work",
+		.net_dir = "/nonexistent/net",
+		.net_iface = "eth1",
+		.board_file = "/nonexistent/board",
+		.uptime_file = "/nonexistent/uptime",
+	};
+
+	health_sample(&missing, &h, 30000);
+	assert(h.have_temp == 0 && h.have_fan == 0 && h.have_mem == 0 && h.have_work == 0);
+	assert(h.have_eth1_mbps == 0 && h.have_eth1_mtu == 0 && h.have_board == 0 && h.have_uptime == 0);
+
+	/* Cleanup temp files */
+	snprintf(p, sizeof(p), "%s/name", h0); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp1_input", h0); unlink(p);
+	rmdir(h0);
+	snprintf(p, sizeof(p), "%s/name", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp1_input", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp1_fault", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp2_input", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp2_fault", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/temp4_input", h1); unlink(p);
+	snprintf(p, sizeof(p), "%s/fan1_input", h1); unlink(p);
+	rmdir(h1);
+	rmdir(hwdir);
+	snprintf(p, sizeof(p), "%s/speed", eth1); unlink(p);
+	snprintf(p, sizeof(p), "%s/mtu", eth1); unlink(p);
+	rmdir(eth1);
+	snprintf(p, sizeof(p), "%s/speed", eth2); unlink(p);
+	snprintf(p, sizeof(p), "%s/mtu", eth2); unlink(p);
+	snprintf(p, sizeof(p), "%s/carrier", eth2); unlink(p);
+	rmdir(eth2);
+	rmdir(netdir);
+	unlink(memf);
+	unlink(boardf);
+	unlink(upf);
+	rmdir(root);
+}
+
+int main(void)
+{
+	test_board_parser();
+	test_meminfo_parser();
+	test_uptime_parser();
+	test_ota_status_parser();
+	test_thresholds();
+	test_mocked_sysfs_and_sample();
+	puts("health_check: all tests passed");
+	return 0;
+}

@@ -16,7 +16,7 @@ For full technical details, see [services.md](services.md), [host-tools.md](host
 - **Host**
   - [`uv`](https://docs.astral.sh/uv/) (Python 3.10+) — runs both `build.py` and the cross-platform installer `init/install.py` on **Linux, macOS, and Windows** (PEP 723 handles `pyserial` automatically)
   - OpenSSH key pair (`~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, or `id_rsa.pub`)
-  - On native Linux: `gcc`, `g++`, `clang` (≥ 17), `lld`, `make`, `git`, `patch`, `perl`, `rsync`, `bc`, `cpio`, `unzip`, `xxd`, `go` (for `esb-video`), optional `upx` (compresses `w1700k-esb-videod` for OTA rootfs margin), `libfftw3-dev`, `zlib1g-dev`, `libssl-dev`, GNU coreutils `install`, and optionally `libsoapysdr-dev` for SoapySDR / GNU Radio
+  - On native Linux: `gcc`, `g++`, `clang` (≥ 17), `lld`, `make`, `git`, `patch`, `perl`, `rsync`, `bc`, `cpio`, `unzip`, `xxd`, `libfftw3-dev`, `zlib1g-dev`, `libssl-dev`, GNU coreutils `install`, and optionally `libsoapysdr-dev` for SoapySDR / GNU Radio
   - On macOS/Windows (or to avoid installing native Buildroot deps): Docker or Podman (`build.py` and `init/install.py` automatically use `platform/docker/Dockerfile` when local Linux/SquashFS tools aren't present; on macOS you can also `brew install squashfs` for native rootfs provisioning)
 
 ---

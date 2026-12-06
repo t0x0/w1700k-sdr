@@ -66,11 +66,6 @@ jobs:
         run: |
           set -o pipefail
           python3 build.py --native check 2>&1 | tee check.log
-
-      - name: Run Go service tests
-        if: hashFiles('services/esb-video/go.mod') != ''
-        working-directory: services/esb-video
-        run: go test -v ./...
       # GitHub lists jobs and steps, not tests. This puts the tests on the run's summary page: the
       # count, a line a module, the skipped ones with their reasons, the failed ones with what
       # they said; and each failed test as an annotation, which a pull request's checks show.

@@ -1,0 +1,1071 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESB 2.4 GHz Video TX Monitor</title>
+<style>
+:root {
+  --bg: #080d16;
+  --surface: #0f1724;
+  --surface-2: #152033;
+  --border: #1e2d45;
+  --text: #e2e8f0;
+  --muted: #8b9bb4;
+  --emerald: #10b981;
+  --emerald-bg: rgba(16, 185, 129, 0.14);
+  --cyan: #38bdf8;
+  --cyan-bg: rgba(56, 189, 248, 0.14);
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.16);
+  --danger: #ef4444;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-size: 14px; line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: var(--mono); }
+.dim { color: var(--muted); }
+.shell {
+  max-width: 1520px; margin: 0 auto; padding: 16px 20px 40px;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: wrap; gap: 12px; padding: 14px 18px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand-dot {
+  width: 11px; height: 11px; border-radius: 50%;
+  background: var(--amber); box-shadow: 0 0 10px rgba(245, 158, 11, 0.7);
+}
+.brand-dot.live { background: var(--emerald); box-shadow: 0 0 12px rgba(16, 185, 129, 0.85); }
+.topbar h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+.subtitle {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin-top: 2px; font-size: 12px; color: var(--muted);
+}
+.sep { opacity: 0.45; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.toggle-control {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+  padding: 6px 10px; border-radius: 6px; background: var(--surface-2);
+  border: 1px solid var(--border); cursor: pointer;
+}
+.btn {
+  appearance: none; background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px;
+  font-size: 12px; font-weight: 500; cursor: pointer;
+  transition: background 0.15s, border-color 0.15s; text-decoration: none;
+}
+.btn:hover { background: #1d2b44; border-color: #334a6e; }
+.btn-active { background: var(--amber-bg); border-color: var(--amber); color: #fcd34d; }
+.btn-danger:hover { background: rgba(239, 68, 68, 0.16); border-color: var(--danger); color: #fca5a5; }
+.btn-sm { padding: 4px 9px; font-size: 11px; }
+.pill { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; }
+.pill-live { background: var(--emerald-bg); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+.pill-warn { background: var(--amber-bg); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.kpi-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px 16px;
+}
+.kpi-emerald { border-left: 3px solid var(--emerald); }
+.kpi-cyan { border-left: 3px solid var(--cyan); }
+.kpi-muted { border-left: 3px solid #475569; }
+.kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.kpi-value { font-size: 26px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+.kpi-value .unit, .rate-big .unit { font-size: 13px; font-weight: 500; color: var(--muted); }
+.kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.panel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 16px 18px;
+}
+.panel-header {
+  display: flex; justify-content: space-between; align-items: flex-start;
+  flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+}
+.panel-header h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.panel-hint { font-size: 12px; color: var(--muted); }
+.device-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 14px; }
+.device-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px;
+  padding: 14px 16px; cursor: pointer; transition: border-color 0.15s, transform 0.1s;
+}
+.device-card:hover { border-color: #38bdf8; }
+.device-card.selected { border-color: var(--emerald); box-shadow: 0 0 0 1px var(--emerald); }
+.device-card.non-video { opacity: 0.72; }
+.device-top {
+  display: flex; justify-content: space-between; align-items: flex-start;
+  gap: 12px; margin-bottom: 12px;
+}
+.device-addr { font-size: 16px; font-weight: 700; color: #f8fafc; }
+.device-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; font-size: 12px; }
+.device-rate { text-align: right; }
+.rate-big { font-size: 18px; font-weight: 700; color: #34d399; }
+.rate-sub { font-size: 11px; color: var(--muted); }
+.device-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+.metric { display: flex; flex-direction: column; }
+.m-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.m-val { font-size: 12px; font-weight: 600; }
+.signal-bar-wrap { height: 5px; background: #0b1220; border-radius: 99px; overflow: hidden; margin-bottom: 10px; }
+.signal-bar { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); border-radius: 99px; }
+.peers-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.peer-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+  border-radius: 6px; background: rgba(15, 23, 36, 0.85); border: 1px solid var(--border); font-size: 11px;
+}
+.peer-name { font-weight: 600; color: var(--cyan); }
+.peer-dir { color: #34d399; }
+.device-footer {
+  display: flex; flex-direction: column; gap: 6px; padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.pipes-list, .reasons-list { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11px; }
+.pipe-tag { background: #0b1220; border: 1px solid var(--border); padding: 1px 6px; border-radius: 4px; color: #cbd5e1; }
+.reason-tag { background: rgba(16, 185, 129, 0.1); color: #6ee7b7; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
+.badge {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.badge-emerald { background: var(--emerald-bg); color: #34d399; }
+.badge-cyan { background: var(--cyan-bg); color: #7dd3fc; }
+.badge-amber { background: var(--amber-bg); color: #fbbf24; }
+.badge-muted { background: rgba(148, 163, 184, 0.12); color: #94a3b8; }
+.badge-slate { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+.charts-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
+@media (max-width: 960px) {
+  .charts-grid, .device-grid, .video-wall { grid-template-columns: 1fr; }
+}
+.spectrum-bars {
+  display: flex; align-items: flex-end; gap: 6px; height: 112px;
+  overflow-x: auto; padding-bottom: 2px;
+}
+.spec-col {
+  appearance: none; background: transparent; border: 1px solid transparent;
+  border-radius: 6px; padding: 4px 5px; min-width: 38px; flex: 1;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  cursor: pointer; color: var(--text);
+}
+.spec-col:hover, .spec-col.active { background: var(--surface-2); border-color: var(--cyan); }
+.spec-count { font-size: 10px; color: var(--muted); }
+.spec-track {
+  width: 100%; max-width: 24px; height: 64px; background: #0b1220;
+  border-radius: 4px; display: flex; align-items: flex-end; overflow: hidden;
+}
+.spec-fill { width: 100%; background: linear-gradient(180deg, #38bdf8, #10b981); border-radius: 3px 3px 0 0; transition: height 0.25s ease; }
+.spec-ch { font-size: 11px; font-weight: 600; }
+.sparkline {
+  width: 100%; height: 100px; background: #0b1220;
+  border: 1px solid var(--border); border-radius: 6px; display: block;
+}
+.chart-empty, .empty-state { text-align: center; padding: 28px 16px; color: var(--muted); }
+.empty-title { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 4px; }
+.filter-inputs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.input {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;
+}
+.input:focus { border-color: var(--cyan); }
+.input-sm { width: 72px; }
+.input-xs { padding: 3px 7px; font-size: 11px; }
+.table-wrap {
+  overflow-x: auto; max-height: 480px; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.pkt-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pkt-table thead th {
+  position: sticky; top: 0; background: #0b1220; color: var(--muted);
+  text-align: left; font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.04em; padding: 8px 10px; border-bottom: 1px solid var(--border); z-index: 1;
+}
+.pkt-table tbody td { padding: 6px 10px; border-bottom: 1px solid rgba(30, 45, 69, 0.55); white-space: nowrap; }
+.pkt-table tbody tr { cursor: pointer; }
+.pkt-table tbody tr:hover { background: rgba(56, 189, 248, 0.08); }
+.pkt-table tbody tr.selected-row { background: rgba(16, 185, 129, 0.14); }
+.ch-pill {
+  display: inline-block; min-width: 24px; text-align: center;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 4px; padding: 1px 4px; margin-right: 4px;
+}
+.addr-cell { color: #f8fafc; font-weight: 600; }
+.rssi-strong { color: #34d399; }
+.rssi-weak { color: #7dd3fc; }
+.hex-cell { color: #94a3b8; max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+.table-empty { text-align: center; padding: 28px !important; color: var(--muted); }
+.drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(2, 6, 23, 0.65);
+  display: flex; justify-content: flex-end; z-index: 50;
+}
+.drawer-backdrop.hidden { display: none; }
+.drawer {
+  width: min(560px, 96vw); height: 100%; background: var(--surface);
+  border-left: 1px solid var(--border); padding: 20px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 18px;
+}
+.drawer-header {
+  display: flex; justify-content: space-between; align-items: flex-start;
+  padding-bottom: 12px; border-bottom: 1px solid var(--border);
+}
+.drawer-header h3 { margin: 0 0 4px; font-size: 16px; }
+.drawer-section h4 {
+  margin: 0 0 8px; font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--muted);
+}
+.decoded-box {
+  display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.kv-grid {
+  display: flex; flex-direction: column; gap: 6px; background: #0b1220;
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px;
+}
+.kv-grid > div { display: flex; justify-content: space-between; gap: 12px; }
+.kv-grid .k { color: var(--muted); }
+.hexdump {
+  background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; font-size: 12px; overflow-x: auto;
+}
+.hexdump-row { display: grid; grid-template-columns: 44px 1fr 140px; gap: 12px; padding: 2px 0; }
+.hd-off { color: var(--muted); }
+.hd-hex { color: #7dd3fc; }
+.hd-asc { color: #34d399; }
+.video-wall { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }
+.video-tile {
+  background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
+  overflow: hidden; display: flex; flex-direction: column;
+}
+.video-tile-header {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+  gap: 8px; padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+}
+.vt-title { display: flex; align-items: center; gap: 8px; }
+.vt-dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; }
+.vt-dot.active { background: var(--emerald); box-shadow: 0 0 10px rgba(16, 185, 129, 0.85); }
+.vt-addr { font-weight: 700; color: #f8fafc; }
+.vt-stats { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.video-stage {
+  position: relative; background: #02060d; min-height: 280px;
+  display: flex; align-items: center; justify-content: center;
+}
+.video-img { width: 100%; height: auto; display: block; object-fit: contain; max-height: 540px; background: #000; }
+.video-hud {
+  position: absolute; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 10px;
+  padding: 4px 10px; border-radius: 6px; background: rgba(2, 6, 23, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.2); font-size: 11px; color: #e2e8f0;
+}
+.video-placeholder { text-align: center; padding: 48px 20px; }
+.video-tile-footer {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+  gap: 10px; padding: 9px 14px; background: var(--surface); border-top: 1px solid var(--border);
+}
+.vt-controls, .vt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.vt-label { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <a class="btn btn-sm" id="hubLink" href="/">&#8592; Hub</a>
+      <div class="brand-dot" id="brandDot"></div>
+      <div>
+        <h1>ESB 2.4 GHz Video TX Monitor</h1>
+        <div class="subtitle">
+          Upstream: <span class="mono" id="srcAddr">connecting...</span>
+          <span id="srcDltWrap" style="display:none"><span class="sep">&bull;</span> <span id="srcDlt"></span></span>
+          <span class="pill pill-warn" id="srcPill">CONNECTING</span>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <label class="toggle-control" title="Show non-video devices (e.g. HID mice/keyboards) that are normally filtered out">
+        <input type="checkbox" id="chkAll">
+        <span>Show filtered devices</span>
+      </label>
+      <button class="btn" id="btnPause">&#9208; Pause Packets</button>
+      <button class="btn" id="btnClear">Clear Feed</button>
+      <button class="btn btn-danger" id="btnReset">Reset Stats</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi-card kpi-emerald">
+      <div class="kpi-label">Video TX Devices</div>
+      <div class="kpi-value" id="kpiDevs">0</div>
+      <div class="kpi-sub">Matched nRF24 / Si24R1 VTX filter</div>
+    </div>
+    <div class="kpi-card kpi-cyan">
+      <div class="kpi-label">Matched Stream Rate</div>
+      <div class="kpi-value"><span id="kpiPps">0</span> <span class="unit">pkt/s</span></div>
+      <div class="kpi-sub"><span id="kpiKbps">0.0</span> KB/s payload throughput</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Matched Packets</div>
+      <div class="kpi-value" id="kpiMatched">0</div>
+      <div class="kpi-sub"><span id="kpiBytes">0 B</span> captured</div>
+    </div>
+    <div class="kpi-card kpi-muted">
+      <div class="kpi-label">Filtered Out</div>
+      <div class="kpi-value" id="kpiFiltered">0</div>
+      <div class="kpi-sub" id="kpiFilterSub">0 HID &bull; 0 other &bull; 0 noise</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header">
+      <div>
+        <h2 id="videoWallTitle">Live Video Feeds (0)</h2>
+        <span class="panel-hint">Automatically decodes and renders live 4:2:0 JPEG streams from every detected 2.4 GHz video transmitter</span>
+      </div>
+    </div>
+    <div id="videoWallEmpty" class="empty-state">
+      <div class="empty-title">Waiting for 2.4 GHz video transmitters...</div>
+      <div class="empty-desc">Video tiles appear automatically as soon as any nRF24 / Si24R1 / BK2425 video transmitter is detected on the stream.</div>
+    </div>
+    <div id="videoWall" class="video-wall" style="display:none"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header">
+      <div>
+        <h2 id="devSectionTitle">Detected Video Transmitters</h2>
+        <span class="panel-hint">Click a device to isolate its packets below. Multi-pipe sequential addresses (/38) are automatically coalesced.</span>
+      </div>
+      <button class="btn btn-sm" id="btnClearDev" style="display:none">Clear Device Selection</button>
+    </div>
+    <div id="devGridEmpty" class="empty-state">
+      <div class="empty-title">Listening for 2.4 GHz ESB video transmitters...</div>
+      <div class="empty-desc">Filtering for sustained NO_ACK / ShockBurst devices with near-MTU payloads (&ge; 24 B) and FHSS / high-rate streaming profiles.</div>
+    </div>
+    <div id="devGrid" class="device-grid" style="display:none"></div>
+  </section>
+
+  <section class="charts-grid">
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>2.4 GHz FHSS Channel Activity</h2>
+          <span class="panel-hint">Click a channel bar to filter the live packet stream</span>
+        </div>
+        <button class="btn btn-sm" id="btnClearCh" style="display:none"></button>
+      </div>
+      <div id="chChartEmpty" class="chart-empty">No video TX channel activity yet</div>
+      <div id="chBars" class="spectrum-bars" style="display:none"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Matched Packet Rate (60s)</h2>
+          <span class="panel-hint">Video transmitter packets/sec over time</span>
+        </div>
+        <span class="mono dim" id="sparkPeak">Peak: 0 pkt/s</span>
+      </div>
+      <div id="sparkEmpty" class="chart-empty">Collecting throughput history...</div>
+      <svg id="sparkSvg" class="sparkline" viewBox="0 0 400 84" preserveAspectRatio="none" style="display:none">
+        <defs>
+          <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#10b981" stop-opacity="0.38"/>
+            <stop offset="100%" stop-color="#10b981" stop-opacity="0.02"/>
+          </linearGradient>
+        </defs>
+        <path id="sparkArea" fill="url(#sparkGrad)"/>
+        <path id="sparkLine" fill="none" stroke="#10b981" stroke-width="2"/>
+      </svg>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header packet-toolbar">
+      <div>
+        <h2>Live Filtered Packet Feed</h2>
+        <span class="panel-hint" id="pktCountHint">Showing 0 packets (click any row to inspect header &amp; hex dump)</span>
+      </div>
+      <div class="filter-inputs">
+        <select class="input" id="selKind">
+          <option value="">All Frame Types</option>
+          <option value="video_start">JPEG Start (5A5A5A5A)</option>
+          <option value="video_rst">JPEG Slice (RST0..7)</option>
+          <option value="video_eoi">JPEG End (FFD9)</option>
+          <option value="video_burst">JPEG Data Chunk</option>
+          <option value="audio_burst">Audio Sync (A5A5A5A5)</option>
+          <option value="fhss_sync">FHSS Sync (0x0f A5A5)</option>
+          <option value="fhss_data">FHSS Media Data (1e/2d)</option>
+          <option value="fhss_pad">FHSS Padding (5A)</option>
+          <option value="raw">Raw Payload</option>
+        </select>
+        <input type="text" class="input input-sm mono" id="inpCh" placeholder="Ch #">
+        <input type="text" class="input mono" id="inpSearch" placeholder="Search addr, hex, summary...">
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="pkt-table">
+        <thead>
+          <tr>
+            <th>Stream Time</th><th>Ch (MHz)</th><th>Address</th><th>Mode</th>
+            <th>PID</th><th>RSSI / SNR</th><th>Len</th><th>Decoded Summary</th><th>Payload Hex</th>
+          </tr>
+        </thead>
+        <tbody id="pktBody">
+          <tr><td colspan="9" class="table-empty">No matching packets in buffer yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class="drawer-backdrop hidden" id="drawerBackdrop">
+  <aside class="drawer" id="drawerPanel">
+    <div class="drawer-header">
+      <div>
+        <h3 id="drwTitle">Packet Inspector</h3>
+        <div class="mono dim" id="drwSub"></div>
+      </div>
+      <button class="btn btn-sm" id="btnCloseDrawer">Close &#10005;</button>
+    </div>
+    <div class="drawer-section">
+      <h4>Decoded Protocol Summary</h4>
+      <div class="decoded-box" id="drwDecoded"></div>
+    </div>
+    <div class="drawer-section">
+      <h4>ESB Capture Header (18 B PCAP DLT_USER0)</h4>
+      <div class="kv-grid mono" id="drwKv"></div>
+    </div>
+    <div class="drawer-section">
+      <h4>Payload Hex &amp; ASCII Dump</h4>
+      <div id="drwHex"></div>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const MAX_PACKETS = 300;
+  const PRESETS = [
+    { id: '480x272', label: '480\u00d7272 (Native 30\u00d717)', w: 480, h: 272, dri: 30 },
+    { id: '640x480', label: '640\u00d7480 (VGA 40\u00d730)', w: 640, h: 480, dri: 40 },
+    { id: '640x360', label: '640\u00d7368 (40\u00d723)', w: 640, h: 368, dri: 40 },
+    { id: '800x480', label: '800\u00d7480 (WVGA)', w: 800, h: 480, dri: 50 },
+    { id: '320x240', label: '320\u00d7240 (QVGA)', w: 320, h: 240, dri: 20 }
+  ];
+  const QUALITIES = [35, 45, 55, 65, 75, 85];
+
+  const state = {
+    snapshot: null,
+    packets: [],
+    paused: false,
+    includeAll: false,
+    sseConnected: false,
+    selectedDev: '',
+    chFilter: '',
+    kindFilter: '',
+    search: '',
+    inspected: null,
+    preset: {},
+    quality: {},
+    nonce: {},
+    es: null,
+    reconTimer: null,
+    tiles: new Map()
+  };
+
+  const $ = (id) => document.getElementById(id);
+  $('hubLink').href = `${location.protocol}//${location.hostname}/`;
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function fmtInt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function fmt1(n) { return Number(n || 0).toFixed(1); }
+  function fmt0(n) { return Math.round(Number(n || 0)).toString(); }
+  function fmtBytes(b) {
+    b = Number(b || 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1048576) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / 1048576).toFixed(2)} MB`;
+  }
+  function fmtHex8(v) { return '0x' + Number(v || 0).toString(16).padStart(2, '0'); }
+  function fmtHex16(v) { return '0x' + Number(v || 0).toString(16).padStart(4, '0'); }
+  function fmtHexGrouped(h) {
+    if (!h) return '\u2014';
+    const t = h.length > 64 ? h.slice(0, 64) : h;
+    return t.replace(/(.{2})/g, '$1 ').trim();
+  }
+  function rssiPct(r) {
+    const c = Math.max(-95, Math.min(-30, Number(r || -95)));
+    return Math.round(((c + 95) / 65) * 95 + 5);
+  }
+  function catLabel(c) {
+    if (c === 'video_tx') return 'VIDEO TX';
+    if (c === 'hid') return 'HID / PERIPHERAL';
+    if (c === 'noise') return 'NOISE';
+    return 'OTHER ESB';
+  }
+  function kindCls(k) {
+    if (k === 'video_start' || k === 'video_eoi' || k === 'fhss_sync') return 'badge-emerald';
+    if (k === 'video_rst' || k === 'video_burst') return 'badge-amber';
+    if (k === 'fhss_data' || k === 'audio_burst') return 'badge-cyan';
+    if (k === 'fhss_pad') return 'badge-muted';
+    return 'badge-slate';
+  }
+  function getPreset(id) {
+    const pid = state.preset[id] || '480x272';
+    return PRESETS.find((p) => p.id === pid) || PRESETS[0];
+  }
+  function getQuality(id) { return state.quality[id] || 55; }
+  function mjpgUrl(id) {
+    const p = getPreset(id);
+    const q = new URLSearchParams({
+      device_id: id, w: String(p.w), h: String(p.h),
+      dri: String(p.dri), q: String(getQuality(id)), n: String(state.nonce[id] || 0)
+    });
+    return `api/video/mjpg?${q.toString()}`;
+  }
+  function snapUrl(id) {
+    const p = getPreset(id);
+    const q = new URLSearchParams({
+      device_id: id, w: String(p.w), h: String(p.h),
+      dri: String(p.dri), q: String(getQuality(id))
+    });
+    return `api/video/frame.jpg?${q.toString()}`;
+  }
+
+  function renderHeader() {
+    const src = state.snapshot && state.snapshot.source;
+    $('brandDot').classList.toggle('live', !!(state.sseConnected && src && src.connected));
+    $('srcAddr').textContent = (src && src.address) || 'connecting...';
+    if (src && src.link_type) {
+      $('srcDltWrap').style.display = '';
+      $('srcDlt').textContent = `PCAP DLT ${src.link_type}`;
+    } else {
+      $('srcDltWrap').style.display = 'none';
+    }
+    const pill = $('srcPill');
+    if (src && src.connected) {
+      pill.className = 'pill pill-live';
+      pill.textContent = 'CONNECTED';
+    } else {
+      pill.className = 'pill pill-warn';
+      pill.textContent = (src && src.last_error) || 'CONNECTING';
+    }
+  }
+
+  function renderKPIs() {
+    const st = (state.snapshot && state.snapshot.stats) || {};
+    const devs = (state.snapshot && state.snapshot.devices) || [];
+    const vdevs = devs.filter((d) => d.is_video_tx);
+    const pps = vdevs.reduce((a, d) => a + Number(d.packets_per_sec || 0), 0);
+    const kbps = vdevs.reduce((a, d) => a + Number(d.bytes_per_sec || 0), 0) / 1024;
+    $('kpiDevs').textContent = String(st.video_tx_devices || 0);
+    $('kpiPps').textContent = pps.toFixed(1).replace(/\.0$/, '');
+    $('kpiKbps').textContent = kbps.toFixed(1);
+    $('kpiMatched').textContent = fmtInt(st.matched_packets);
+    $('kpiBytes').textContent = fmtBytes(st.matched_bytes);
+    $('kpiFiltered').textContent = fmtInt(st.filtered_packets);
+    $('kpiFilterSub').textContent =
+      `${st.filtered_hid_devices || 0} HID \u2022 ${st.filtered_other_devices || 0} other \u2022 ${st.filtered_noise_devices || 0} noise`;
+  }
+
+  function createVideoTile(dev) {
+    const el = document.createElement('div');
+    el.className = 'video-tile';
+    const pOpts = PRESETS.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
+    const qOpts = QUALITIES.map((q) => `<option value="${q}">${q}</option>`).join('');
+    el.innerHTML =
+      `<div class="video-tile-header">` +
+        `<div class="vt-title"><span class="vt-dot"></span><span class="mono vt-addr"></span><span class="badge badge-cyan vt-mode"></span></div>` +
+        `<div class="vt-stats mono"></div>` +
+      `</div>` +
+      `<div class="video-stage">` +
+        `<img class="video-img" style="display:none" alt="">` +
+        `<div class="video-hud mono" style="display:none"></div>` +
+        `<div class="video-placeholder"><div class="empty-title">Control link active \u2014 awaiting ShockBurst JPEG frames</div><div class="empty-desc mono vt-ph-desc"></div></div>` +
+      `</div>` +
+      `<div class="video-tile-footer">` +
+        `<div class="vt-controls">` +
+          `<label class="vt-label"><span>Geometry</span><select class="input input-xs vt-preset">${pOpts}</select></label>` +
+          `<label class="vt-label"><span>DQT Q</span><select class="input input-xs mono vt-qual">${qOpts}</select></label>` +
+        `</div>` +
+        `<div class="vt-actions">` +
+          `<button class="btn btn-sm vt-recon">\u21bb Reconnect</button>` +
+          `<a class="btn btn-sm vt-snap" target="_blank" style="display:none">\u2b07 Snapshot</a>` +
+        `</div>` +
+      `</div>`;
+    const selP = el.querySelector('.vt-preset');
+    const selQ = el.querySelector('.vt-qual');
+    selP.value = getPreset(dev.id).id;
+    selQ.value = String(getQuality(dev.id));
+    selP.addEventListener('change', () => {
+      state.preset[dev.id] = selP.value;
+      state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
+      renderVideoWall();
+    });
+    selQ.addEventListener('change', () => {
+      state.quality[dev.id] = Number(selQ.value);
+      state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
+      renderVideoWall();
+    });
+    el.querySelector('.vt-recon').addEventListener('click', () => {
+      state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
+      renderVideoWall();
+    });
+    return { el, curSrc: '' };
+  }
+
+  function renderVideoWall() {
+    const devs = ((state.snapshot && state.snapshot.devices) || []).filter((d) => d.is_video_tx);
+    const vmap = (state.snapshot && state.snapshot.video) || {};
+    $('videoWallTitle').textContent = `Live Video Feeds (${devs.length})`;
+    const wall = $('videoWall');
+    const empty = $('videoWallEmpty');
+    if (devs.length === 0) {
+      empty.style.display = '';
+      wall.style.display = 'none';
+      for (const t of state.tiles.values()) {
+        const img = t.el.querySelector('.video-img');
+        if (img) img.removeAttribute('src');
+        t.el.remove();
+      }
+      state.tiles.clear();
+      return;
+    }
+    empty.style.display = 'none';
+    wall.style.display = '';
+    const keep = new Set(devs.map((d) => d.id));
+    for (const [id, t] of state.tiles.entries()) {
+      if (!keep.has(id)) {
+        const img = t.el.querySelector('.video-img');
+        if (img) img.removeAttribute('src');
+        t.el.remove();
+        state.tiles.delete(id);
+      }
+    }
+    for (const dev of devs) {
+      let tile = state.tiles.get(dev.id);
+      if (!tile) {
+        tile = createVideoTile(dev);
+        state.tiles.set(dev.id, tile);
+        wall.appendChild(tile.el);
+      }
+      const vs = vmap[dev.id] || null;
+      const hasFrames = !!(vs && vs.frames_decoded > 0);
+      const el = tile.el;
+      el.querySelector('.vt-dot').classList.toggle('active', hasFrames);
+      el.querySelector('.vt-addr').textContent = dev.display_addr;
+      el.querySelector('.vt-mode').textContent = dev.active_mode;
+
+      const statsEl = el.querySelector('.vt-stats');
+      if (hasFrames) {
+        let html = `<span class="badge badge-emerald">${fmt1(vs.fps)} FPS</span>` +
+                   `<span class="dim">${fmtInt(vs.frames_decoded)} frames</span>`;
+        if (vs.packet_loss_pct > 5) {
+          html += `<span class="badge badge-amber" title="Estimated sequence packet loss from upstream capture">${fmt0(vs.packet_loss_pct)}% loss</span>`;
+        }
+        statsEl.innerHTML = html;
+      } else {
+        statsEl.innerHTML = `<span class="badge badge-slate">Waiting for JPEG frames...</span>`;
+      }
+
+      const img = el.querySelector('.video-img');
+      const hud = el.querySelector('.video-hud');
+      const ph = el.querySelector('.video-placeholder');
+      const snap = el.querySelector('.vt-snap');
+      if (hasFrames) {
+        const wantSrc = mjpgUrl(dev.id);
+        if (tile.curSrc !== wantSrc) {
+          tile.curSrc = wantSrc;
+          img.src = wantSrc;
+        }
+        img.alt = `Live video feed from ${dev.display_addr}`;
+        img.style.display = '';
+        hud.style.display = '';
+        ph.style.display = 'none';
+        let hudHtml = `<span>Ch ${esc(dev.current_channel)} (${esc(dev.current_freq_mhz)} MHz)</span>` +
+                      `<span>RSSI ${esc(dev.avg_rssi)} dBm (SNR +${esc(dev.avg_snr)} dB)</span>`;
+        if (vs.quality_byte) hudHtml += `<span>Q=${esc(fmtHex8(vs.quality_byte))}</span>`;
+        hudHtml += `<span>${esc(fmtBytes(vs.last_frame_bytes))}</span>`;
+        hud.innerHTML = hudHtml;
+        snap.style.display = '';
+        snap.href = snapUrl(dev.id);
+        snap.download = `esb-${dev.display_addr}.jpg`;
+      } else {
+        if (tile.curSrc) {
+          tile.curSrc = '';
+          img.removeAttribute('src');
+        }
+        img.style.display = 'none';
+        hud.style.display = 'none';
+        ph.style.display = '';
+        el.querySelector('.vt-ph-desc').textContent =
+          `${dev.display_addr} \u00b7 ${fmt0(dev.packets_per_sec)} pkt/s \u00b7 Ch ${dev.current_channel}`;
+        snap.style.display = 'none';
+      }
+    }
+  }
+
+  function renderDevices() {
+    const devs = (state.snapshot && state.snapshot.devices) || [];
+    $('devSectionTitle').textContent = state.includeAll ? 'All Tracked ESB Devices' : 'Detected Video Transmitters';
+    $('btnClearDev').style.display = state.selectedDev ? '' : 'none';
+    const grid = $('devGrid');
+    const empty = $('devGridEmpty');
+    if (devs.length === 0) {
+      empty.style.display = '';
+      grid.style.display = 'none';
+      grid.innerHTML = '';
+      return;
+    }
+    empty.style.display = 'none';
+    grid.style.display = '';
+    grid.innerHTML = devs.map((d) => {
+      const selCls = state.selectedDev === d.id ? ' selected' : '';
+      const nvCls = !d.is_video_tx ? ' non-video' : '';
+      const catCls = d.is_video_tx ? 'badge-emerald' : 'badge-slate';
+      const conf = d.is_video_tx ? ` \u00b7 ${esc(d.confidence)}%` : '';
+      const peersHtml = (d.peers && d.peers.length > 0)
+        ? `<div class="peers-row">${d.peers.map((p) =>
+            `<div class="peer-chip"><span class="peer-name">${esc(p.label)}</span>` +
+            `<span class="mono">${esc(p.avg_rssi)} dBm</span>` +
+            `<span class="dim mono">(${fmtInt(p.packet_count)} pkts)</span>` +
+            `${(p.dir_types && p.dir_types.length) ? `<span class="mono peer-dir">Dir ${esc(p.dir_types.join(', '))}</span>` : ''}</div>`
+          ).join('')}</div>`
+        : '';
+      const pipesHtml = (d.addresses && d.addresses.length > 1)
+        ? `<div class="pipes-list"><span class="dim">Pipes:</span>${d.addresses.map((a) => `<span class="pipe-tag mono">${esc(a)}</span>`).join('')}</div>`
+        : '';
+      const reasonsHtml = `<div class="reasons-list">${(d.reasons || []).map((r) => `<span class="reason-tag">${esc(r)}</span>`).join('')}</div>`;
+      return `<article class="device-card${selCls}${nvCls}" data-dev="${esc(d.id)}">` +
+        `<div class="device-top"><div>` +
+          `<div class="device-addr mono">${esc(d.display_addr)}</div>` +
+          `<div class="device-meta">` +
+            `<span class="badge ${catCls}">${esc(catLabel(d.category))}${conf}</span>` +
+            `<span class="badge badge-cyan">${esc(d.active_mode)}</span>` +
+            `<span class="mono dim">Ch ${esc(d.current_channel)} (${esc(d.current_freq_mhz)} MHz)</span>` +
+          `</div></div>` +
+          `<div class="device-rate">` +
+            `<div class="rate-big mono">${fmt1(d.packets_per_sec).replace(/\.0$/, '')} <span class="unit">pkt/s</span></div>` +
+            `<div class="rate-sub mono">${fmt1((d.bytes_per_sec || 0) / 1024)} KB/s \u00b7 peak ${fmt0(d.peak_pps)}</div>` +
+          `</div></div>` +
+        `<div class="device-metrics">` +
+          `<div class="metric"><span class="m-label">Packets</span><span class="m-val mono">${fmtInt(d.total_packets)}</span></div>` +
+          `<div class="metric"><span class="m-label">Avg / Max Payload</span><span class="m-val mono">${esc(d.avg_payload_len)} / ${esc(d.max_payload_len)} B</span></div>` +
+          `<div class="metric"><span class="m-label">NO_ACK / SB</span><span class="m-val mono">${esc(d.no_ack_or_sb_pct)}%</span></div>` +
+          `<div class="metric"><span class="m-label">Channels</span><span class="m-val mono">${(d.channels || []).length} ch</span></div>` +
+          `<div class="metric"><span class="m-label">RSSI (Avg / Range)</span><span class="m-val mono">${esc(d.avg_rssi)} dBm (${esc(d.min_rssi)}..${esc(d.max_rssi)})</span></div>` +
+          `<div class="metric"><span class="m-label">SNR / Noise</span><span class="m-val mono">+${esc(d.avg_snr)} dB (${esc(d.avg_noise)} dBm)</span></div>` +
+        `</div>` +
+        `<div class="signal-bar-wrap"><div class="signal-bar" style="width:${rssiPct(d.avg_rssi)}%"></div></div>` +
+        peersHtml +
+        `<div class="device-footer">${pipesHtml}${reasonsHtml}</div>` +
+      `</article>`;
+    }).join('');
+  }
+
+  function renderCharts() {
+    const st = (state.snapshot && state.snapshot.stats) || {};
+    const act = st.channel_activity || {};
+    const entries = Object.entries(act)
+      .map(([c, n]) => ({ ch: Number(c), cnt: Number(n) }))
+      .filter((e) => !Number.isNaN(e.ch) && e.cnt > 0)
+      .sort((a, b) => a.ch - b.ch);
+    const clrCh = $('btnClearCh');
+    if (state.chFilter) {
+      clrCh.style.display = '';
+      clrCh.textContent = `Ch ${state.chFilter} \u2715`;
+    } else {
+      clrCh.style.display = 'none';
+    }
+    if (entries.length === 0) {
+      $('chChartEmpty').style.display = '';
+      $('chBars').style.display = 'none';
+    } else {
+      $('chChartEmpty').style.display = 'none';
+      $('chBars').style.display = '';
+      const mx = entries.reduce((m, e) => (e.cnt > m ? e.cnt : m), 1);
+      $('chBars').innerHTML = entries.map((e) => {
+        const hp = Math.max(8, Math.round((e.cnt / mx) * 100));
+        const active = state.chFilter === String(e.ch) ? ' active' : '';
+        return `<button class="spec-col${active}" data-ch="${e.ch}" title="Channel ${e.ch} (${2400 + e.ch} MHz): ${e.cnt} packets">` +
+          `<span class="spec-count mono">${e.cnt}</span>` +
+          `<div class="spec-track"><div class="spec-fill" style="height:${hp}%"></div></div>` +
+          `<span class="spec-ch mono">${e.ch}</span></button>`;
+      }).join('');
+    }
+
+    const hist = st.history || [];
+    const peak = hist.reduce((m, p) => (p.matched_pps > m ? p.matched_pps : m), 0);
+    $('sparkPeak').textContent = `Peak: ${fmt0(peak)} pkt/s`;
+    if (hist.length < 2) {
+      $('sparkEmpty').style.display = '';
+      $('sparkSvg').style.display = 'none';
+    } else {
+      $('sparkEmpty').style.display = 'none';
+      $('sparkSvg').style.display = '';
+      const maxPps = Math.max(10, ...hist.map((p) => p.matched_pps));
+      const step = 400 / (hist.length - 1);
+      const line = hist.map((pt, i) => {
+        const x = (i * step).toFixed(1);
+        const y = (84 - (pt.matched_pps / maxPps) * 74 - 4).toFixed(1);
+        return `${i === 0 ? 'M' : 'L'}${x},${y}`;
+      }).join(' ');
+      $('sparkLine').setAttribute('d', line);
+      $('sparkArea').setAttribute('d', `${line} L400,84 L0,84 Z`);
+    }
+  }
+
+  function filteredPackets() {
+    const devId = state.selectedDev;
+    const chStr = state.chFilter.trim();
+    const kind = state.kindFilter;
+    const q = state.search.trim().toLowerCase();
+    return state.packets.filter((p) => {
+      if (devId && p.device_id !== devId) return false;
+      if (chStr && String(p.channel) !== chStr) return false;
+      if (kind && (!p.decoded || p.decoded.kind !== kind)) return false;
+      if (q) {
+        const a = (p.address || '').toLowerCase();
+        const h = (p.payload_hex || '').toLowerCase();
+        const s = ((p.decoded && p.decoded.summary) || '').toLowerCase();
+        if (!a.includes(q) && !h.includes(q) && !s.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderPackets() {
+    const list = filteredPackets();
+    $('pktCountHint').textContent = `Showing ${list.length} packets (click any row to inspect header & hex dump)`;
+    const tbody = $('pktBody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="table-empty">No matching packets in buffer yet.</td></tr>';
+      return;
+    }
+    const inspId = state.inspected ? state.inspected.id : -1;
+    tbody.innerHTML = list.map((p) => {
+      const mCls = !p.is_esb ? 'badge-amber' : (p.no_ack ? 'badge-cyan' : 'badge-slate');
+      const rCls = p.rssi >= -55 ? 'rssi-strong' : 'rssi-weak';
+      const sCls = p.id === inspId ? ' class="selected-row"' : '';
+      const dk = (p.decoded && p.decoded.kind) || 'raw';
+      const ds = (p.decoded && p.decoded.summary) || '';
+      return `<tr data-pid="${esc(p.id)}"${sCls}>` +
+        `<td class="mono dim">${Number(p.timestamp || 0).toFixed(4)}</td>` +
+        `<td class="mono"><span class="ch-pill">${esc(p.channel)}</span><span class="dim">${esc(p.freq_mhz)}</span></td>` +
+        `<td class="mono addr-cell">${esc(p.address)}</td>` +
+        `<td><span class="badge ${mCls}">${esc(p.mode)}</span></td>` +
+        `<td class="mono">${esc(p.pid)}</td>` +
+        `<td class="mono"><span class="${rCls}">${esc(p.rssi)} dBm</span><span class="dim"> (+${esc(p.snr)})</span></td>` +
+        `<td class="mono">${esc(p.payload_len)} B</td>` +
+        `<td><span class="badge ${kindCls(dk)}">${esc(ds)}</span></td>` +
+        `<td class="mono hex-cell">${esc(fmtHexGrouped(p.payload_hex))}</td></tr>`;
+    }).join('');
+  }
+
+  function renderDrawer() {
+    const p = state.inspected;
+    const bd = $('drawerBackdrop');
+    if (!p) {
+      bd.classList.add('hidden');
+      return;
+    }
+    bd.classList.remove('hidden');
+    $('drwTitle').textContent = `Packet #${p.id} Inspector`;
+    $('drwSub').textContent = `${p.address} \u00b7 Ch ${p.channel} (${p.freq_mhz} MHz)`;
+    const dk = (p.decoded && p.decoded.kind) || 'raw';
+    const ds = (p.decoded && p.decoded.summary) || '';
+    $('drwDecoded').innerHTML = `<span class="badge ${kindCls(dk)}">${esc(dk)}</span><span>${esc(ds)}</span>`;
+    const flagsTxt = `${fmtHex8(p.flags)} (CRC:${p.crc_ok ? 'OK' : 'BAD'} ESB:${p.is_esb ? '1' : '0'} NO_ACK:${p.no_ack ? '1' : '0'} 2M:${p.rate_2mbps ? '1' : '0'})`;
+    const rows = [
+      ['Timestamp', `${Number(p.timestamp || 0).toFixed(6)} s`],
+      ['Channel', `${p.channel} (${p.freq_mhz} MHz)`],
+      [`Address (${p.addr_len}B)`, p.address],
+      ['Device Group', p.device_id || ''],
+      ['Mode', p.mode],
+      ['Flags', flagsTxt],
+      ['PID', String(p.pid)],
+      ['RSSI / Noise / SNR', `${p.rssi} dBm / ${p.noise} dBm / +${p.snr} dB`],
+      [`CRC (${p.crc_len}B)`, fmtHex16(p.crc)],
+      ['Payload Length', `${p.payload_len} bytes`]
+    ];
+    $('drwKv').innerHTML = rows.map(([k, v]) => `<div><span class="k">${esc(k)}</span><span>${esc(v)}</span></div>`).join('');
+    const hex = p.payload_hex || '';
+    if (!hex) {
+      $('drwHex').innerHTML = '<div class="dim mono">Empty payload (0 bytes)</div>';
+    } else {
+      const bytes = [];
+      for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+      let lines = '';
+      for (let off = 0; off < bytes.length; off += 16) {
+        const sl = bytes.slice(off, off + 16);
+        const hp = sl.map((b) => b.toString(16).padStart(2, '0')).join(' ');
+        const ap = sl.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
+        lines += `<div class="hexdump-row"><span class="hd-off">${off.toString(16).padStart(4, '0')}</span>` +
+                 `<span class="hd-hex">${esc(hp)}</span><span class="hd-asc">${esc(ap)}</span></div>`;
+      }
+      $('drwHex').innerHTML = `<div class="hexdump mono">${lines}</div>`;
+    }
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderKPIs();
+    renderVideoWall();
+    renderDevices();
+    renderCharts();
+    renderPackets();
+  }
+
+  function disconnectSSE() {
+    if (state.reconTimer !== null) {
+      clearTimeout(state.reconTimer);
+      state.reconTimer = null;
+    }
+    if (state.es) {
+      state.es.close();
+      state.es = null;
+    }
+  }
+
+  function connectSSE() {
+    disconnectSSE();
+    const url = state.includeAll ? 'api/stream?all=true' : 'api/stream';
+    const es = new EventSource(url);
+    state.es = es;
+    es.onopen = () => {
+      state.sseConnected = true;
+      renderHeader();
+    };
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        state.snapshot = JSON.parse(ev.data);
+        renderAll();
+      } catch (_) {}
+    });
+    es.addEventListener('packets', (ev) => {
+      if (state.paused) return;
+      try {
+        const batch = JSON.parse(ev.data);
+        if (!Array.isArray(batch) || batch.length === 0) return;
+        const rev = batch.slice().reverse();
+        state.packets = rev.concat(state.packets).slice(0, MAX_PACKETS);
+        renderPackets();
+      } catch (_) {}
+    });
+    es.onerror = () => {
+      state.sseConnected = false;
+      renderHeader();
+      es.close();
+      state.es = null;
+      if (state.reconTimer === null) {
+        state.reconTimer = setTimeout(() => {
+          state.reconTimer = null;
+          connectSSE();
+        }, 1500);
+      }
+    };
+  }
+
+  /* Controls */
+  $('chkAll').addEventListener('change', (e) => {
+    state.includeAll = !!e.target.checked;
+    state.selectedDev = '';
+    state.packets = [];
+    connectSSE();
+    renderAll();
+  });
+  $('btnPause').addEventListener('click', () => {
+    state.paused = !state.paused;
+    const btn = $('btnPause');
+    btn.classList.toggle('btn-active', state.paused);
+    btn.textContent = state.paused ? '\u25b6 Resume Feed' : '\u23f8 Pause Packets';
+  });
+  $('btnClear').addEventListener('click', () => {
+    state.packets = [];
+    renderPackets();
+  });
+  $('btnReset').addEventListener('click', async () => {
+    try {
+      await fetch('api/reset', { method: 'POST' });
+      state.packets = [];
+      state.inspected = null;
+      renderPackets();
+      renderDrawer();
+    } catch (_) {}
+  });
+  $('btnClearDev').addEventListener('click', () => {
+    state.selectedDev = '';
+    renderDevices();
+    renderPackets();
+  });
+  $('btnClearCh').addEventListener('click', () => {
+    state.chFilter = '';
+    $('inpCh').value = '';
+    renderCharts();
+    renderPackets();
+  });
+  $('devGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.device-card');
+    if (!card) return;
+    const id = card.getAttribute('data-dev') || '';
+    state.selectedDev = (state.selectedDev === id) ? '' : id;
+    renderDevices();
+    renderPackets();
+  });
+  $('chBars').addEventListener('click', (e) => {
+    const col = e.target.closest('.spec-col');
+    if (!col) return;
+    const ch = col.getAttribute('data-ch') || '';
+    state.chFilter = (state.chFilter === ch) ? '' : ch;
+    $('inpCh').value = state.chFilter;
+    renderCharts();
+    renderPackets();
+  });
+  $('selKind').addEventListener('change', (e) => {
+    state.kindFilter = e.target.value;
+    renderPackets();
+  });
+  $('inpCh').addEventListener('input', (e) => {
+    state.chFilter = e.target.value;
+    renderCharts();
+    renderPackets();
+  });
+  $('inpSearch').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    renderPackets();
+  });
+  $('pktBody').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-pid]');
+    if (!tr) return;
+    const pid = Number(tr.getAttribute('data-pid'));
+    const found = state.packets.find((p) => p.id === pid);
+    if (found) {
+      state.inspected = found;
+      renderPackets();
+      renderDrawer();
+    }
+  });
+  $('btnCloseDrawer').addEventListener('click', () => {
+    state.inspected = null;
+    renderPackets();
+    renderDrawer();
+  });
+  $('drawerBackdrop').addEventListener('click', (e) => {
+    if (e.target === $('drawerBackdrop')) {
+      state.inspected = null;
+      renderPackets();
+      renderDrawer();
+    }
+  });
+
+  connectSSE();
+})();
+</script>
+</body>
+</html>

@@ -22,7 +22,7 @@ This project was built with AI (Gemini Neon) on the [foundation](https://github.
 - **Counter-Surveillance — SigWatch (`http://10.77.0.1:57018/`):** Fuses tri-band 802.11 management frames with strictly passive **EFR32MG21 BLE** scanning (`/dev/ttyS1`, zero `SCAN_REQ` TX) to detect ALPR/Flock/Raven sensors, LE/Axon beacons, Ray-Ban Meta smart glasses, AirTag/FindMy/DULT trackers, ASTM F3411 Drone Remote ID, skimmers, RF attacks, and custom watchlists/allowlists with a decaying threat score.
 - **GNSS / GPS Viewer — WAAS, RTK & L1 Jamming (`http://10.77.0.1:57019/`):** Live **Airoha AG3352Q** telemetry SPA (polar skyplot, C/N0 bars, DOP/GST 1σ, static position-averaging survey), default volatile WAAS/SBAS, live **RTK RTCM3** MSM4/MSM7/Base streaming (`TCP :57020`) & browser `.rtcm3` capture download, simultaneous local clean NMEA mirror (`127.0.0.1:57021`) for all sniffers, **1 Hz L1 RF AGC** telemetry, **12-tone AIC** toggle, and an on-demand **10-sweep L1 Jamming Spectrum Scanner**.
 - **ExpressLRS 2.4 GHz Passive Tracker (`http://10.77.0.1:57013/`):** Monitors all 80 ISM channels simultaneously (LoRa `L50–L500` & FLRC `F500/F1000/D250/D500`) without a binding phrase, automatically locking FHSS seeds and decoding CRSF/MAVLink telemetry.
-- **nRF24 / ESB / XN297 Sniffer & Live Video Monitor (`:57014`, `:57015`, `:57017`):** 126-channel 2.4 GHz GFSK (250k/1M/2M) sniffer with Wireshark dissector (`esb.lua`) plus an optional Go + Angular **ESB Video Monitor** reconstructing live 4:2:0 JPEG video walls and FHSS telemetry over `unix:///tmp/esb.sock`.
+- **nRF24 / ESB / XN297 Sniffer & Live Video Monitor (`:57014`, `:57015`, `:57017`):** 126-channel 2.4 GHz GFSK (250k/1M/2M) sniffer with Wireshark dissector (`esb.lua`) plus an optional native C11 **ESB Video Monitor** reconstructing live 4:2:0 JPEG video walls and FHSS telemetry over `unix:///tmp/esb.sock`.
 - **DJI OcuSync DroneID Tracker (`http://10.77.0.1:57016/`):** Passive 2.4 GHz / 5.8 GHz auto-hopping OFDM + 3GPP LTE Turbo RemoteID decoder with live radar map and aircraft/pilot/home telemetry.
 - **On-Unit RF Spectrum & Waterfall Analyzer (`http://10.77.0.1:57022/`):** Viewer-gated, low-CPU multi-band ICAP0 snapshot sweeper across 2.4, 5, and 6 GHz with Wi-Fi channel guides, peak hold, occupancy %, and ~0% idle CPU when no browser is connected.
 - **Wi-Fi / OFDM Micro-Doppler Radar & Vitals (`http://10.77.0.1:57023/`):** Passive dual-RX coherent 52-subcarrier L-LTF CSI radar across 2.4, 5, and 6 GHz with signed micro-Doppler spectrogram, motion scoring, and quiet-room PC1 respiration / heart-rate estimation.
@@ -162,7 +162,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 .
 ├── build.py                     # Unified PEP 723 build orchestrator (native Linux or Docker/Podman)
 ├── docs/                        # Centralized project documentation (all guides & hardware notes)
-├── services/                    # On-unit user-space daemons (cross-compiled to aarch64 musl / Go)
+├── services/                    # On-unit user-space C11 daemons (cross-compiled to aarch64 musl)
 │   ├── common/                  #   Shared radio, GPS, socket server, Viterbi, kissfft & minmea
 │   ├── hub/                     #   w1700k-hubd (Control Hub + CPU meter) & w1700k-sdrd
 │   ├── sniffer/                 #   w1700k-sniffd (Tri-band 802.11 Wi-Fi sniffer)
@@ -170,7 +170,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 │   ├── gps/                     #   w1700k-gpsd (AG3352Q GNSS, WAAS/RTK RTCM3 & L1 RF Jamming SPA)
 │   ├── elrs/                    #   w1700k-elrsd (ExpressLRS 2.4 GHz LoRa/FLRC sniffer)
 │   ├── esb/                     #   w1700k-esbd (126-ch nRF24/ESB/XN297 sniffer + tools/esb.lua)
-│   ├── esb-video/               #   w1700k-esb-videod (Go + Angular ESB JPEG video monitor)
+│   ├── esb-video/               #   w1700k-esb-videod (Native C11 ESB 4:2:0 JPEG video monitor + SPA)
 │   ├── droneid/                 #   w1700k-droneidd (DJI OcuSync 2.4/5.8 GHz DroneID tracker)
 │   ├── spectrum/                #   w1700k-specd (On-unit 2.4/5/6 GHz RF Spectrum & Waterfall SPA)
 │   ├── radar/                   #   w1700k-radard (Dual-RX Wi-Fi/OFDM CSI Micro-Doppler Radar & PC1 Vitals SPA)

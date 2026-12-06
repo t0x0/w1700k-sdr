@@ -120,7 +120,9 @@ def esb():
 
 
 def esb_video():
-    if subprocess.run([sys.executable, str(ROOT / 'services/esb-video/build.py'), 'unit']).returncode:
+    env = environment()
+    env['CROSS_COMPILE'] = cross()
+    if subprocess.run([sys.executable, str(ROOT / 'services/esb-video/build.py'), 'unit'], env=env).returncode:
         raise cbuild.BuildFailed('the esb-video monitor did not build')
     return ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
 

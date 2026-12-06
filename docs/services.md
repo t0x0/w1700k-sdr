@@ -228,18 +228,18 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 ## 8. ESB Video Transmitter Monitor (`services/esb-video/`)
 
-`w1700k-esb-videod` is an optional, selectable companion service (disabled at boot, toggled from the Control Hub or `w1700k-esb-video start`) written in pure Go stdlib (`CGO_ENABLED=0`) with an embedded Angular SPA (`services/esb-video/cmd/esb-monitor/static/`). It connects locally to `w1700k-esbd` over `unix:///tmp/esb.sock` (eliminating kernel TCP overhead) and serves a live video wall and FHSS telemetry dashboard on `http://10.77.0.1:57017/`.
+`w1700k-esb-videod` is an optional, selectable companion service (disabled at boot, toggled from the Control Hub or `w1700k-esb-video start`) written in native C11 with zero external dependencies and an embedded zero-CDN HTML/JS/CSS SPA (`services/esb-video/web/index.html`). It connects locally to `w1700k-esbd` over `unix:///tmp/esb.sock` (eliminating kernel TCP overhead) and serves a live video wall and FHSS telemetry dashboard on `http://10.77.0.1:57017/`.
 
 ### Video Classification & 4:2:0 JPEG Reconstruction
 
-- **Device Grouping & Confidence Scoring (`internal/classifier/`):** Coalesces 4-pipe `/38` sequential LSB address rotations (e.g., `56:95:a9:a9:cc..cf`) and scores transmitters on near-MTU payloads (`>= 24 B`), `NO_ACK` / raw ShockBurst framing, multi-channel FHSS hopping, high sustained packet rate, and video frame signatures, filtering out low-rate HID peripherals and isolated CRC collisions.
-- **Dual-Anchor 4:2:0 JPEG Decoder (`internal/video/`):**
-  - Reconstructs `480×272` (17 MCU rows) YCbCr 4:2:0 JPEG streams from `1..254` sequenced `0x33` packets and handles the `254 -> 1` TDM audio/control slot cleanly (`shortTDMFrame`, `wrapUnverified`, `pastExpectedEnd`).
-  - Tracks dynamic per-frame DQT quantization changes and transcodes persisted clean rows on quality shifts so frames never corrupt during bitrate transitions.
-  - Uses adaptive `effMinRowBytes` and clean-row protection to prevent torn RF packets from overwriting already-decoded rows.
-  - **Idle-Viewer Fast Path:** Skips `stitchRawJPEGLocked` copies when 0 MJPEG/SSE viewers are connected, keeping a 3-frame `idlePending` ring that materializes lazily on demand in `Subscribe()` or `LatestFrame()`.
+- **Device Grouping & Confidence Scoring (`src/esbv_classifier.c`):** Coalesces 4-pipe `/38` sequential LSB address rotations (e.g., `56:95:a9:a9:cc..cf`), suppresses preamble-shift ghost aliases, detects bimodal RSSI peers, and scores transmitters on near-MTU payloads (`>= 24 B`), `NO_ACK` / raw ShockBurst framing, multi-channel FHSS hopping, high sustained packet rate, and video frame signatures, filtering out low-rate HID peripherals and isolated CRC collisions.
+- **Dual-Anchor 4:2:0 JPEG Decoder (`src/esbv_jpeg.c`, `src/esbv_video.c`):**
+  - Reconstructs `480×272` (17 MCU rows) YCbCr 4:2:0 JPEG streams from `1..254` sequenced `0x33` (and legacy 1-bit shifted `0x11`) packets and handles the `254 -> 1` TDM audio/control slot cleanly (`shortTDMFrame`, `wrapUnverified`, `pastExpectedEnd`).
+  - Tracks dynamic per-frame DQT quantization changes and performs pure-C11 DCT-domain DQT transcoding on persisted clean rows (zero `libjpeg` dependency) so frames stay seamless across bitrate transitions and custom geometry/quality presets.
+  - Uses adaptive `effMinRowBytes`, Annex K Huffman MCU validation, clean-row protection, and lossless bit-level MCU prefix splicing (`esbv_splice_mcus_420`) to prevent torn RF packets from overwriting already-decoded rows.
+  - **Idle-Viewer Fast Path:** Skips JPEG stitching when 0 MJPEG viewers are connected, keeping a 3-frame `idlePending` ring that materializes lazily on demand when a viewer subscribes or fetches a snapshot.
 
-### CLI Flags, API & Unit Build Note
+### CLI Flags, API & Footprint
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -247,12 +247,12 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 | `-listen` | `:8080` | HTTP listen address (`esb-video.conf` sets `10.77.0.1:57017`) |
 | `-status-file` | `""` | Periodic atomic JSON status file for `w1700k-hubd` |
 | `-pcap-file` | `""` | Replay a local `.pcap` capture file offline |
-| `-web-dir` | `""` | Serve Angular SPA files from disk instead of the embedded build |
+| `-web-dir` | `""` | Serve SPA files from disk instead of the embedded `web/index.html` |
 | `-min-payload`, `-min-packets`, `-min-confidence` | `24`, `5`, `50` | Heuristic classification thresholds |
 
 **HTTP Endpoints:** `GET /api/health`, `GET /api/snapshot[?all=true]`, `GET /api/devices[?all=true]`, `GET /api/packets[?device_id=...&limit=100&all=true]`, `GET /api/stream[?all=true]` (SSE), `GET /api/video/mjpg?device_id=...` (MJPEG), `GET /api/video/frame.jpg?device_id=...` (JPEG snapshot), `POST /api/reset`.
 
-> **Rootfs Size Note:** `services/esb-video/build.py unit` automatically compresses the static ARM64 Go binary with `upx --best --lzma` when `upx` is installed (~5.8 MB -> ~2.0 MB), keeping `rootfs.squashfs` around `6.27 MiB` (RX-only) or `6.47 MiB` (`--with-tx`). On W25N04KV units both fit with automatic rollback in `/durable`; on W25N04LV 256 KiB-block NAND units (`/durable` ~11.6 MiB free), use `init/flash.py --rootfs --ssh --no-rollback`.
+> **Rootfs Footprint:** As a static stripped ARM64 musl C11 binary (~222 KiB uncompressed / ~80 KiB in zstd SquashFS, down from ~6.5 MiB Go + Angular), `w1700k-esb-videod` requires no Go, Node.js, or UPX build tools and leaves ample SquashFS headroom for automatic transactional OTA rollback on both W25N04KV and W25N04LV units.
 
 ---
 

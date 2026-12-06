@@ -407,6 +407,7 @@ static void pair_queue_pop(struct gpsd_app *app)
 }
 
 static void pair_queue_tick(struct gpsd_app *app, uint64_t now);
+static void schedule_next_jam_band(struct gpsd_app *app, uint64_t now);
 
 static void pair_queue_on_ack(void *ctx, int cmd_id, int result)
 {
@@ -417,6 +418,7 @@ static void pair_queue_on_ack(void *ctx, int cmd_id, int result)
 	if (cmd_id == 392 && result != 0) {
 		app->st.jam_scanning = 0;
 		app->st.jam_err = 1;
+		schedule_next_jam_band(app, now_ms());
 	}
 	if (app->pq_count > 0 && app->pq[app->pq_head].cmd_id == cmd_id) {
 		pair_queue_pop(app);
@@ -550,8 +552,10 @@ static void schedule_next_jam_band(struct gpsd_app *app, uint64_t now)
 {
 	if (!app->st.jam_continuous || app->st.jam_band_count <= 0)
 		return;
+	uint64_t dwell = app->st.jam_dwell_ms >= 100 ? (uint64_t)app->st.jam_dwell_ms : 100ull;
+
 	app->st.jam_band_cursor = (app->st.jam_band_cursor + 1) % app->st.jam_band_count;
-	app->st.jam_next_ms = now + (uint64_t)app->st.jam_dwell_ms;
+	app->st.jam_next_ms = now + dwell;
 }
 
 static void jam_rotation_tick(struct gpsd_app *app, uint64_t now)
@@ -575,7 +579,8 @@ static void on_jam_done(void *ctx)
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
 	uint64_t now = now_ms();
 
-	pair_queue_exit_jam_scan(app, now);
+	if (!app->st.jam_err)
+		pair_queue_exit_jam_scan(app, now);
 	schedule_next_jam_band(app, now);
 }
 
@@ -1658,8 +1663,8 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				app->st.jam_continuous = jam_cont ? 1 : 0;
 				if (app->st.jam_continuous && !prev) {
 					app->st.jam_band_cursor = 0;
-					if (!app->st.jam_scanning)
-						start_jam_scan_band(app, app->st.jam_bands[0], now);
+					app->st.jam_next_ms = 0;
+					jam_rotation_tick(app, now);
 				} else if (!app->st.jam_continuous) {
 					app->st.jam_next_ms = 0;
 					if (app->st.jam_scanning) {

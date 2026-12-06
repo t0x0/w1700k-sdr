@@ -132,6 +132,7 @@ void gnss_clear_waterfall(struct gnss_state *st)
 		return;
 	memset(st->wf, 0, sizeof(st->wf));
 	st->wf_seq = 0;
+	st->dirty = 1;
 }
 
 void gnss_set_rtk_ref(struct gnss_state *st, double lat, double lon, double alt)
@@ -768,14 +769,22 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 				}
 			}
 		} else if (kind == 0) {
+			int was_scanning = st->jam_scanning;
+
 			st->jam_scanning = 0;
 			st->jam_err = 0;
 			st->jam_last_ms = now_ms;
 			recompute_jam_stats(st);
 			gnss_record_waterfall(st, now_ms);
+			if (was_scanning && st->on_jam_done)
+				st->on_jam_done(st->cb_ctx);
 		} else if (kind == 4) {
+			int was_scanning = st->jam_scanning;
+
 			st->jam_scanning = 0;
 			st->jam_err = 1;
+			if (was_scanning && st->on_jam_done)
+				st->on_jam_done(st->cb_ctx);
 		}
 	}
 	st->dirty = 1;

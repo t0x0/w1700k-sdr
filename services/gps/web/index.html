@@ -1336,7 +1336,15 @@ function render(d) {
   const bCont = $('btn-wf-cont');
   bCont.textContent = contOn ? 'Stop Continuous Rotation' : 'Start Continuous Rotation';
   bCont.className = contOn ? 'active-on' : '';
-  if ((jam.wf_seq || 0) > wfSyncedSeq) fetchWaterfall();
+  const srvWfSeq = jam.wf_seq || 0;
+  if (srvWfSeq < wfSyncedSeq) {
+    wfStore = { 0: [], 1: [], 2: [] };
+    wfSyncedSeq = srvWfSeq;
+    renderWaterfallCanvas();
+    if (srvWfSeq > 0) fetchWaterfall();
+  } else if (srvWfSeq > wfSyncedSeq) {
+    fetchWaterfall();
+  }
 
   const btnAic = $('btn-aic');
   btnAic.textContent = rf.aic === 1 ? 'AIC: ON (Disable)' : rf.aic === 0 ? 'AIC: OFF (Enable)' : 'AIC: ?';

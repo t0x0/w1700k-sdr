@@ -495,6 +495,105 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         self.assertEqual(rs3['epochs'], 0)
         self.assertFalse(rs3['ref']['custom'])
 
+    def test_continuous_rotation_nack_and_pairjam_error_no_spin_loop(self):
+        """$PAIR001,392,3 NACK, $PAIRJAM,4 error, and early $PAIRJAM,0 must dwell & advance without spinning."""
+        stop_ev = threading.Event()
+        events = []  # list of (timestamp, cmd_id, band_or_none)
+
+        def fault_responder():
+            buf = ''
+            while not stop_ev.is_set():
+                r, _, _ = select.select([self.master_fd], [], [], 0.03)
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk.decode('ascii', errors='ignore')
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    line = line.strip()
+                    if not (line.startswith('$PAIR') and '*' in line):
+                        continue
+                    body = line[1:line.index('*')]
+                    parts = body[4:].split(',')
+                    if not parts[0].isdigit():
+                        continue
+                    cid = int(parts[0])
+                    now_t = time.monotonic()
+                    if cid == 392 and len(parts) >= 2 and parts[1].isdigit():
+                        b = int(parts[1])
+                        events.append((now_t, 392, b))
+                        if b == 0:
+                            # Band 0: NACK (unsupported)
+                            os.write(self.master_fd, nmea('PAIR001,392,3'))
+                        elif b == 1:
+                            # Band 1: ACK, start header, then $PAIRJAM,4 scan error
+                            os.write(self.master_fd, nmea('PAIR001,392,0'))
+                            os.write(self.master_fd, nmea('PAIRJAM,1,1,1600000000,10,410025,2046000,2'))
+                            os.write(self.master_fd, nmea('PAIRJAM,4'))
+                        else:
+                            # Band 2: ACK, 1 sweep chunk, then early $PAIRJAM,0 termination
+                            os.write(self.master_fd, nmea('PAIR001,392,0'))
+                            os.write(self.master_fd, nmea('PAIRJAM,1,1,1559050000,10,410025,2046000,3'))
+                            bins = ','.join(['400'] * 49)
+                            os.write(self.master_fd, nmea(f'PAIRJAM,2,1,{bins}'))
+                            os.write(self.master_fd, nmea('PAIRJAM,0'))
+                    else:
+                        events.append((now_t, cid, None))
+                        os.write(self.master_fd, nmea(f'PAIR001,{cid},0'))
+
+        t_pty = threading.Thread(target=fault_responder, daemon=True)
+        t_pty.start()
+        time.sleep(0.25)
+
+        try:
+            # Wait for init PAIR queue to drain before enabling rotation
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            code, resp = self.http_req(
+                'POST', '/api/control',
+                json.dumps({'jam_continuous': True, 'jam_bands': [0, 1, 2], 'jam_dwell_ms': 450}),
+            )
+            self.assertEqual(code, 200, resp)
+
+            # Wait until all 3 bands (0 -> 1 -> 2) have been attempted + PAIR004 recovery for band 2
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                b_seq = [b for _, cid, b in events if cid == 392]
+                got_p004 = any(cid == 4 for _, cid, _ in events)
+                if len(b_seq) >= 3 and got_p004:
+                    break
+                time.sleep(0.05)
+
+            self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
+
+            p392 = [(ts, b) for ts, cid, b in events if cid == 392]
+            self.assertGreaterEqual(len(p392), 3, f'expected bands 0->1->2, got {p392}')
+            # No tight spin loop: total PAIR392 commands over ~1.5-2s must stay strictly bounded!
+            self.assertLessEqual(len(p392), 6, f'spin loop detected: {len(p392)} PAIR392 cmds')
+            # Must advance cleanly across bands 0 -> 1 -> 2
+            self.assertEqual([b for _, b in p392[:3]], [0, 1, 2])
+            # Dwell spacing between 0->1 (NACK) and 1->2 ($PAIRJAM,4) must be >= 350 ms (configured 450 ms)
+            self.assertGreaterEqual(p392[1][0] - p392[0][0], 0.35)
+            self.assertGreaterEqual(p392[2][0] - p392[1][0], 0.35)
+            # Early $PAIRJAM,0 on band 2 must trigger $PAIR004 recovery & record partial sweep
+            self.assertTrue(any(cid == 4 for _, cid, _ in events), 'missing PAIR004 after early PAIRJAM,0')
+            _, wraw = self.http_req('GET', '/api/waterfall?band=2')
+            wf2 = json.loads(wraw)
+            self.assertEqual(wf2['bands']['2']['count'], 1)
+        finally:
+            stop_ev.set()
+            t_pty.join(timeout=2.0)
+
 
 class GpsParserAsanUbsanTests(unittest.TestCase):
     def test_c_parser_waterfall_and_rtk_ring_asan_ubsan(self):

@@ -188,6 +188,115 @@ static int json_get_int(const char *json, const char *key, int *out)
 	return 1;
 }
 
+static int json_get_bool(const char *json, const char *key, int *out)
+{
+	char pat[64];
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(json, pat);
+
+	if (!p)
+		return 0;
+	p = strchr(p + strlen(pat), ':');
+	if (!p)
+		return 0;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (!strncmp(p, "true", 4)) {
+		*out = 1;
+		return 1;
+	}
+	if (!strncmp(p, "false", 5)) {
+		*out = 0;
+		return 1;
+	}
+	if (*p == '0' || *p == '1') {
+		*out = (*p == '1');
+		return 1;
+	}
+	return 0;
+}
+
+static int json_get_double(const char *json, const char *key, double *out)
+{
+	char pat[64];
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(json, pat);
+
+	if (!p)
+		return 0;
+	p = strchr(p + strlen(pat), ':');
+	if (!p)
+		return 0;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '-' && *p != '+' && !isdigit((unsigned char)*p))
+		return 0;
+	char *end = NULL;
+	double v = strtod(p, &end);
+
+	if (!end || end == p || !isfinite(v))
+		return 0;
+	*out = v;
+	return 1;
+}
+
+/* Returns 0 if key absent, 1 if valid int array parsed, -1 if malformed. */
+static int json_get_int_array(const char *json, const char *key, int *out, int max_n, int *out_n)
+{
+	char pat[64];
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(json, pat);
+
+	if (!p)
+		return 0;
+	p = strchr(p + strlen(pat), ':');
+	if (!p)
+		return -1;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '[')
+		return -1;
+	p++;
+	int n = 0;
+
+	for (;;) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (*p == ']') {
+			*out_n = n;
+			return 1;
+		}
+		if (*p != '-' && !isdigit((unsigned char)*p))
+			return -1;
+		char *end = NULL;
+		long v = strtol(p, &end, 10);
+
+		if (!end || end == p)
+			return -1;
+		if (n >= max_n)
+			return -1;
+		out[n++] = (int)v;
+		p = end;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (*p == ',') {
+			p++;
+			continue;
+		}
+		if (*p == ']') {
+			*out_n = n;
+			return 1;
+		}
+		return -1;
+	}
+}
+
 static void write_file_atomic(const char *path, const char *content)
 {
 	if (!path || !*path)
@@ -409,11 +518,65 @@ static void pair_queue_exit_jam_scan(struct gpsd_app *app, uint64_t now)
 	pair_queue_tick(app, now);
 }
 
+static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
+{
+	if (band < 0 || band >= GPSD_WF_BANDS)
+		band = 0;
+	memset(app->st.jam_bins, 0, sizeof(app->st.jam_bins));
+	app->st.jam_bin_count = 0;
+	app->st.jam_band = band;
+	app->st.jam_sweeps_done = 0;
+	app->st.jam_sweeps_total = 10;
+	app->st.jam_floor = 0;
+	app->st.jam_peak = 0;
+	app->st.jam_peak_mhz = 0.0;
+	app->st.jam_peak_db = 0.0;
+	app->st.jam_scanning = 1;
+	app->st.jam_err = 0;
+	app->st.jam_recorded = 0;
+	app->st.jam_req_ms = now;
+	app->st.jam_next_ms = 0;
+	char jcmd[32];
+
+	app->pq_head = 0;
+	app->pq_count = 0;
+	app->pq_hold_until_ms = 0;
+	snprintf(jcmd, sizeof(jcmd), "PAIR392,%d,1,0,2", band);
+	pair_queue_push(app, 392, jcmd);
+	pair_queue_tick(app, now);
+}
+
+static void schedule_next_jam_band(struct gpsd_app *app, uint64_t now)
+{
+	if (!app->st.jam_continuous || app->st.jam_band_count <= 0)
+		return;
+	app->st.jam_band_cursor = (app->st.jam_band_cursor + 1) % app->st.jam_band_count;
+	app->st.jam_next_ms = now + (uint64_t)app->st.jam_dwell_ms;
+}
+
+static void jam_rotation_tick(struct gpsd_app *app, uint64_t now)
+{
+	if (!app->st.jam_continuous || app->st.jam_scanning)
+		return;
+	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count > 0 || app->pq_hold_until_ms > now)
+		return;
+	if (app->st.jam_band_count <= 0)
+		return;
+	if (app->st.jam_next_ms == 0 || now >= app->st.jam_next_ms) {
+		int idx = app->st.jam_band_cursor % app->st.jam_band_count;
+		int band = app->st.jam_bands[idx];
+
+		start_jam_scan_band(app, band, now);
+	}
+}
+
 static void on_jam_done(void *ctx)
 {
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
+	uint64_t now = now_ms();
 
-	pair_queue_exit_jam_scan(app, now_ms());
+	pair_queue_exit_jam_scan(app, now);
+	schedule_next_jam_band(app, now);
 }
 
 static void pair_queue_query_info(struct gpsd_app *app)
@@ -575,6 +738,119 @@ static void on_rtcm_frame(void *ctx, const uint8_t *frame, size_t len)
 		    (w >= 0 && (size_t)w != len))
 			close_http_client(c);
 	}
+}
+
+static void sb_wf_sweep_json(struct sb *sb, int band, const struct wf_sweep *sw)
+{
+	sb_printf(sb,
+		  "{\"seq\":%llu,\"band\":%d,\"ts_ms\":%llu,\"start_hz\":%llu,"
+		  "\"step_hz\":%u,\"bw_hz\":%u,\"floor\":%u,\"peak\":%u,"
+		  "\"peak_mhz\":%.4f,\"peak_db\":%.2f,\"agc_valid\":%s,\"agc_avg\":%d,\"bins_db\":[",
+		  (unsigned long long)sw->seq, band, (unsigned long long)sw->ts_ms,
+		  (unsigned long long)sw->start_hz, (unsigned)sw->step_hz, (unsigned)sw->bw_hz,
+		  (unsigned)sw->floor, (unsigned)sw->peak,
+		  (double)sw->peak_mhz, (double)sw->peak_db,
+		  sw->agc_valid ? "true" : "false", sw->agc_avg);
+	for (int i = 0; i < GPSD_JAM_BINS; i++) {
+		if (i > 0)
+			sb_puts(sb, ",");
+		sb_printf(sb, "%.1f", (double)wf_q_to_db(sw->bins_q[i]));
+	}
+	sb_puts(sb, "]}");
+}
+
+static size_t build_waterfall_json(const struct gpsd_app *app, int band_filter, int limit,
+				   char *buf, size_t cap)
+{
+	const struct gnss_state *st = &app->st;
+	struct sb sb;
+
+	sb_init(&sb, buf, cap);
+	sb_printf(&sb,
+		  "{\"seq\":%llu,\"continuous\":%s,\"scanning\":%s,\"active_band\":%d,"
+		  "\"dwell_ms\":%u,\"bins_per_sweep\":%d,\"bands_cfg\":[",
+		  (unsigned long long)st->wf_seq,
+		  st->jam_continuous ? "true" : "false",
+		  st->jam_scanning ? "true" : "false",
+		  st->jam_band, (unsigned)st->jam_dwell_ms, GPSD_JAM_BINS);
+	for (int i = 0; i < st->jam_band_count && i < GPSD_WF_BANDS; i++) {
+		if (i > 0)
+			sb_puts(&sb, ",");
+		sb_printf(&sb, "%d", st->jam_bands[i]);
+	}
+	sb_puts(&sb, "],\"bands\":{");
+	int first_b = 1;
+
+	for (int b = 0; b < GPSD_WF_BANDS; b++) {
+		if (band_filter >= 0 && band_filter != b)
+			continue;
+		const struct wf_band_ring *ring = &st->wf[b];
+		int cnt = ring->count;
+
+		if (cnt > limit)
+			cnt = limit;
+		if (!first_b)
+			sb_puts(&sb, ",");
+		first_b = 0;
+		sb_printf(&sb, "\"%d\":{\"band\":%d,\"name\":", b, b);
+		sb_json_str(&sb, jam_band_name(b));
+		sb_printf(&sb, ",\"center_mhz\":%.3f,\"count\":%d,\"last_peak_db\":%.2f,\"last_peak_mhz\":%.4f,\"sweeps\":[",
+			  jam_band_center_mhz(b), cnt,
+			  (double)ring->last_peak_db, (double)ring->last_peak_mhz);
+		int start = (ring->head - cnt + GPSD_WF_DEPTH) % GPSD_WF_DEPTH;
+
+		for (int i = 0; i < cnt; i++) {
+			int idx = (start + i) % GPSD_WF_DEPTH;
+
+			if (i > 0)
+				sb_puts(&sb, ",");
+			sb_wf_sweep_json(&sb, b, &ring->rows[idx]);
+		}
+		sb_puts(&sb, "]}");
+	}
+	sb_puts(&sb, "}}\n");
+	return sb.len;
+}
+
+static void on_wf_sweep(void *ctx, int band, const struct wf_sweep *sw)
+{
+	struct gpsd_app *app = (struct gpsd_app *)ctx;
+
+	if (!app || !sw)
+		return;
+	int any_sse = 0;
+
+	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
+		if (app->http[i].fd >= 0 && app->http[i].is_sse &&
+		    app->http[i].resp_sent >= app->http[i].resp_len) {
+			any_sse = 1;
+			break;
+		}
+	}
+	if (!any_sse)
+		return;
+	char *frame = malloc(4096);
+
+	if (!frame)
+		return;
+	struct sb sb;
+
+	sb_init(&sb, frame, 4096);
+	sb_puts(&sb, "event: waterfall\ndata: ");
+	sb_wf_sweep_json(&sb, band, sw);
+	sb_puts(&sb, "\n\n");
+	for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
+		struct http_client *c = &app->http[i];
+
+		if (c->fd < 0 || !c->is_sse || c->resp_sent < c->resp_len)
+			continue;
+		ssize_t w = send(c->fd, sb.buf, sb.len, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+		if ((w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+		    (w >= 0 && (size_t)w != sb.len))
+			close_http_client(c);
+	}
+	free(frame);
 }
 
 static int count_open_fds(const int *fds, int max_n)
@@ -854,7 +1130,21 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 			sb_printf(&sb, "%u", (unsigned)st->jam_bins[i]);
 		}
 	}
-	sb_puts(&sb, "]}}");
+	sb_printf(&sb, "],\"continuous\":%s,\"dwell_ms\":%u,\"wf_seq\":%llu,\"bands\":[",
+		  st->jam_continuous ? "true" : "false",
+		  (unsigned)st->jam_dwell_ms, (unsigned long long)st->wf_seq);
+	for (int i = 0; i < st->jam_band_count && i < GPSD_WF_BANDS; i++) {
+		if (i > 0) sb_puts(&sb, ",");
+		sb_printf(&sb, "%d", st->jam_bands[i]);
+	}
+	sb_printf(&sb, "],\"wf_counts\":[%d,%d,%d],\"band_peaks_db\":[%.2f,%.2f,%.2f],"
+		  "\"band_peaks_mhz\":[%.4f,%.4f,%.4f],\"band_ages_ms\":[%lld,%lld,%lld]}}",
+		  st->wf[0].count, st->wf[1].count, st->wf[2].count,
+		  (double)st->wf[0].last_peak_db, (double)st->wf[1].last_peak_db, (double)st->wf[2].last_peak_db,
+		  (double)st->wf[0].last_peak_mhz, (double)st->wf[1].last_peak_mhz, (double)st->wf[2].last_peak_mhz,
+		  st->wf[0].last_ms ? (long long)(now - st->wf[0].last_ms) : -1ll,
+		  st->wf[1].last_ms ? (long long)(now - st->wf[1].last_ms) : -1ll,
+		  st->wf[2].last_ms ? (long long)(now - st->wf[2].last_ms) : -1ll);
 
 	/* Static survey */
 	double cos_lat = cos(st->survey_lat * (3.14159265358979323846 / 180.0));
@@ -872,6 +1162,45 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 
 		if (i > 0) sb_puts(&sb, ",");
 		sb_printf(&sb, "[%.3f,%.3f]", st->survey_pts[idx].de_m, st->survey_pts[idx].dn_m);
+	}
+	sb_puts(&sb, "]}");
+
+	/* High-resolution RTK Baseline & Drift Scope (240 epochs) */
+	struct rtk_stats rs;
+
+	gnss_compute_rtk_stats(st, &rs);
+	sb_printf(&sb,
+		  ",\"rtk_scope\":{\"epochs\":%d,\"valid\":%d,"
+		  "\"ref\":{\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.3f,\"custom\":%s},"
+		  "\"rms\":{\"n_m\":%.4f,\"e_m\":%.4f,\"u_m\":%.4f,\"h2d_m\":%.4f,\"d3_m\":%.4f},"
+		  "\"cep50_m\":%.4f,\"cep95_m\":%.4f,\"max_2d_m\":%.4f,"
+		  "\"span\":{\"n_m\":%.4f,\"e_m\":%.4f,\"u_m\":%.4f},"
+		  "\"last\":{\"dn_m\":%.4f,\"de_m\":%.4f,\"du_m\":%.4f},"
+		  "\"fix_counts\":[%d,%d,%d,%d,%d],\"transitions\":%d,\"pts\":[",
+		  rs.total_epochs, rs.valid_epochs,
+		  rs.ref_lat, rs.ref_lon, rs.ref_alt, rs.ref_custom ? "true" : "false",
+		  rs.rms_n_m, rs.rms_e_m, rs.rms_u_m, rs.rms_2d_m, rs.rms_3d_m,
+		  rs.cep50_m, rs.cep95_m, rs.max_2d_m,
+		  rs.span_n_m, rs.span_e_m, rs.span_u_m,
+		  rs.last_dn_m, rs.last_de_m, rs.last_du_m,
+		  rs.fix_counts[0], rs.fix_counts[1], rs.fix_counts[2], rs.fix_counts[3], rs.fix_counts[4],
+		  rs.transitions);
+	if (st->rtk_count > 0) {
+		int rstart_rtk = (st->rtk_head - st->rtk_count + GPSD_RTK_HIST) % GPSD_RTK_HIST;
+		double rcos = cos(rs.ref_lat * (3.14159265358979323846 / 180.0));
+		uint64_t t0 = st->rtk_hist[rstart_rtk].ts_ms;
+
+		for (int i = 0; i < st->rtk_count; i++) {
+			const struct rtk_epoch *e = &st->rtk_hist[(rstart_rtk + i) % GPSD_RTK_HIST];
+			double dt_s = (e->ts_ms >= t0) ? (double)(e->ts_ms - t0) / 1000.0 : 0.0;
+			double dn = e->have_pos ? (e->lat - rs.ref_lat) * 111319.5 : 0.0;
+			double de = e->have_pos ? (e->lon - rs.ref_lon) * 111319.5 * rcos : 0.0;
+			double du = (e->have_pos && e->have_alt) ? (e->alt_msl - rs.ref_alt) : 0.0;
+
+			if (i > 0) sb_puts(&sb, ",");
+			sb_printf(&sb, "[%.1f,%.4f,%.4f,%.4f,%u,%.2f]",
+				  dt_s, dn, de, du, (unsigned)e->fix_quality, (double)e->hdop);
+		}
 	}
 	sb_puts(&sb, "]}");
 
@@ -1073,6 +1402,49 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 		set_http_resp(c, 200, "OK", "application/json", app->json_buf, n);
 		return;
 	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/waterfall")) {
+		int band_filter = -1;
+		int limit = GPSD_WF_DEPTH;
+		const char *bp = strstr(qs, "band=");
+
+		if (bp) {
+			const char *bv = bp + 5;
+
+			if (!strncmp(bv, "all", 3) && (bv[3] == '\0' || bv[3] == '&')) {
+				band_filter = -1;
+			} else if ((bv[0] >= '0' && bv[0] <= '2') && (bv[1] == '\0' || bv[1] == '&')) {
+				band_filter = bv[0] - '0';
+			} else {
+				const char *err = "{\"ok\":false,\"error\":\"band must be all, 0, 1, or 2\"}\n";
+
+				set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+				return;
+			}
+		}
+		const char *lp = strstr(qs, "limit=");
+
+		if (lp) {
+			long l = strtol(lp + 6, NULL, 10);
+
+			if (l < 1)
+				l = 1;
+			if (l > GPSD_WF_DEPTH)
+				l = GPSD_WF_DEPTH;
+			limit = (int)l;
+		}
+		size_t wf_cap = 262144;
+		char *wf_buf = malloc(wf_cap);
+
+		if (!wf_buf) {
+			set_http_resp(c, 500, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"oom\"}\n", 27);
+			return;
+		}
+		size_t n = build_waterfall_json(app, band_filter, limit, wf_buf, wf_cap);
+
+		set_http_resp(c, 200, "OK", "application/json", wf_buf, n);
+		free(wf_buf);
+		return;
+	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/rtcm/download")) {
 		long secs = 0;
 		const char *sp = strstr(qs, "seconds=");
@@ -1140,9 +1512,53 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 		enum gps_op_mode next_mode = app->st.mode;
 
 		if (json_get_str(body, "action", action, sizeof(action))) {
-			if (!strcmp(action, "reset_survey")) {
+			if (!strcmp(action, "reset_survey") || !strcmp(action, "rtk_reset")) {
 				gnss_reset_survey(&app->st);
-				const char *ok = "{\"ok\":true,\"action\":\"reset_survey\"}\n";
+				char out[96];
+
+				snprintf(out, sizeof(out), "{\"ok\":true,\"action\":\"%s\"}\n", action);
+				set_http_resp(c, 200, "OK", "application/json", out, strlen(out));
+				return;
+			}
+			if (!strcmp(action, "rtk_set_ref")) {
+				double rlat = 0.0, rlon = 0.0, ralt = 0.0;
+				int has_lat = json_get_double(body, "lat", &rlat);
+				int has_lon = json_get_double(body, "lon", &rlon);
+				int has_alt = json_get_double(body, "alt", &ralt);
+
+				if (has_lat || has_lon) {
+					if (!has_lat || !has_lon || rlat < -90.0 || rlat > 90.0 || rlon < -180.0 || rlon > 180.0) {
+						const char *err = "{\"ok\":false,\"error\":\"lat (-90..90) and lon (-180..180) required\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					if (!has_alt)
+						ralt = app->st.have_alt ? app->st.alt_msl : 0.0;
+					gnss_set_rtk_ref(&app->st, rlat, rlon, ralt);
+				} else if (app->st.have_fix) {
+					gnss_set_rtk_ref(&app->st, app->st.lat, app->st.lon,
+							 app->st.have_alt ? app->st.alt_msl : 0.0);
+				} else if (app->st.survey_count > 0) {
+					gnss_set_rtk_ref(&app->st, app->st.survey_lat, app->st.survey_lon,
+							 app->st.survey_alt);
+				} else {
+					const char *err = "{\"ok\":false,\"error\":\"no valid fix or coordinates for reference\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				char out[192];
+
+				snprintf(out, sizeof(out),
+					 "{\"ok\":true,\"action\":\"rtk_set_ref\",\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.3f}\n",
+					 app->st.rtk_ref_lat, app->st.rtk_ref_lon, app->st.rtk_ref_alt);
+				set_http_resp(c, 200, "OK", "application/json", out, strlen(out));
+				return;
+			}
+			if (!strcmp(action, "jam_waterfall_clear") || !strcmp(action, "clear_waterfall")) {
+				gnss_clear_waterfall(&app->st);
+				const char *ok = "{\"ok\":true,\"action\":\"jam_waterfall_clear\"}\n";
 
 				set_http_resp(c, 200, "OK", "application/json", ok, strlen(ok));
 				return;
@@ -1164,26 +1580,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
 					return;
 				}
-				memset(app->st.jam_bins, 0, sizeof(app->st.jam_bins));
-				app->st.jam_bin_count = 0;
-				app->st.jam_band = band;
-				app->st.jam_sweeps_done = 0;
-				app->st.jam_sweeps_total = 10;
-				app->st.jam_floor = 0;
-				app->st.jam_peak = 0;
-				app->st.jam_peak_mhz = 0.0;
-				app->st.jam_peak_db = 0.0;
-				app->st.jam_scanning = 1;
-				app->st.jam_err = 0;
-				app->st.jam_req_ms = now;
-				char jcmd[32];
-
-				app->pq_head = 0;
-				app->pq_count = 0;
-				app->pq_hold_until_ms = 0;
-				snprintf(jcmd, sizeof(jcmd), "PAIR392,%d,1,0,2", band);
-				pair_queue_push(app, 392, jcmd);
-				pair_queue_tick(app, now);
+				start_jam_scan_band(app, band, now);
 				char out[128];
 
 				snprintf(out, sizeof(out), "{\"ok\":true,\"action\":\"jam_scan\",\"band\":%d}\n", band);
@@ -1193,6 +1590,97 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 			const char *err = "{\"ok\":false,\"error\":\"unknown action\"}\n";
 
 			set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+			return;
+		}
+		int jam_cont = -1;
+		int has_jcont = json_get_bool(body, "jam_continuous", &jam_cont);
+		int raw_bands[GPSD_WF_BANDS];
+		int n_raw_bands = 0;
+		int has_jbands = json_get_int_array(body, "jam_bands", raw_bands, GPSD_WF_BANDS, &n_raw_bands);
+		int dwell_in = 0;
+		int has_dwell = json_get_int(body, "jam_dwell_ms", &dwell_in);
+
+		if (has_jbands < 0) {
+			const char *err = "{\"ok\":false,\"error\":\"jam_bands must be an array of 1..3 band IDs (0, 1, 2)\"}\n";
+
+			set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+			return;
+		}
+		if (has_jcont || has_jbands > 0 || has_dwell) {
+			int next_bands[GPSD_WF_BANDS];
+			int next_nb = app->st.jam_band_count;
+
+			memcpy(next_bands, app->st.jam_bands, sizeof(next_bands));
+			if (has_jbands > 0) {
+				if (n_raw_bands < 1 || n_raw_bands > GPSD_WF_BANDS) {
+					const char *err = "{\"ok\":false,\"error\":\"jam_bands must have 1..3 elements\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				int dedup_n = 0;
+
+				for (int i = 0; i < n_raw_bands; i++) {
+					int b = raw_bands[i];
+
+					if (b < 0 || b >= GPSD_WF_BANDS) {
+						const char *err = "{\"ok\":false,\"error\":\"jam_bands values must be 0, 1, or 2\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					int dup = 0;
+
+					for (int j = 0; j < dedup_n; j++)
+						if (next_bands[j] == b) dup = 1;
+					if (!dup)
+						next_bands[dedup_n++] = b;
+				}
+				next_nb = dedup_n;
+			}
+			uint32_t next_dwell = app->st.jam_dwell_ms;
+
+			if (has_dwell) {
+				if (dwell_in < 100 || dwell_in > 60000) {
+					const char *err = "{\"ok\":false,\"error\":\"jam_dwell_ms must be 100..60000\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				next_dwell = (uint32_t)dwell_in;
+			}
+			memcpy(app->st.jam_bands, next_bands, sizeof(app->st.jam_bands));
+			app->st.jam_band_count = next_nb;
+			app->st.jam_dwell_ms = next_dwell;
+			if (has_jcont) {
+				int prev = app->st.jam_continuous;
+
+				app->st.jam_continuous = jam_cont ? 1 : 0;
+				if (app->st.jam_continuous && !prev) {
+					app->st.jam_band_cursor = 0;
+					if (!app->st.jam_scanning)
+						start_jam_scan_band(app, app->st.jam_bands[0], now);
+				} else if (!app->st.jam_continuous) {
+					app->st.jam_next_ms = 0;
+					if (app->st.jam_scanning) {
+						app->st.jam_scanning = 0;
+						pair_queue_exit_jam_scan(app, now);
+					}
+				}
+			}
+			app->st.dirty = 1;
+			char out[256];
+			struct sb osb;
+
+			sb_init(&osb, out, sizeof(out));
+			sb_printf(&osb, "{\"ok\":true,\"jam_continuous\":%s,\"jam_dwell_ms\":%u,\"jam_bands\":[",
+				  app->st.jam_continuous ? "true" : "false", (unsigned)app->st.jam_dwell_ms);
+			for (int i = 0; i < app->st.jam_band_count; i++) {
+				if (i > 0) sb_puts(&osb, ",");
+				sb_printf(&osb, "%d", app->st.jam_bands[i]);
+			}
+			sb_puts(&osb, "]}\n");
+			set_http_resp(c, 200, "OK", "application/json", osb.buf, osb.len);
 			return;
 		}
 		int aic_in = -1;
@@ -1315,6 +1803,7 @@ int main(int argc, char **argv)
 	app->st.on_ack = pair_queue_on_ack;
 	app->st.on_rtcm = on_rtcm_frame;
 	app->st.on_jam_done = on_jam_done;
+	app->st.on_wf_sweep = on_wf_sweep;
 	app->st.cb_ctx = app;
 
 	for (int i = 1; i < argc; i++) {
@@ -1593,9 +2082,13 @@ int main(int argc, char **argv)
 			int had_sweeps = app->st.jam_sweeps_done > 0;
 			app->st.jam_scanning = 0;
 			app->st.jam_err = !had_sweeps;
-			if (had_sweeps)
+			if (had_sweeps) {
+				gnss_record_waterfall(&app->st, now);
 				pair_queue_exit_jam_scan(app, now);
+			}
+			schedule_next_jam_band(app, now);
 		}
+		jam_rotation_tick(app, now);
 		if (now >= app->last_sse_ms + 500) {
 			app->last_sse_ms = now;
 			push_sse_all(app, now);

@@ -156,21 +156,21 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ### Features & Volatile Operating Modes
 
-- **Live Telemetry SPA (`http://10.77.0.1:57019/`):** Fix/DOP/GST 1σ quality cards, polar constellation skyplot (GPS, GLONASS, Galileo, BeiDou, QZSS, SBAS/WAAS), per-PRN C/N0 bar chart, static position-averaging survey with scatter plot, RTCM3 message counter table, and live NMEA/PAIR console.
+- **Live Telemetry SPA (`http://10.77.0.1:57019/`):** Fix/DOP/GST 1σ quality cards, polar constellation skyplot (GPS, GLONASS, Galileo, BeiDou, QZSS, SBAS/WAAS), per-PRN C/N0 bar chart, static position-averaging survey, **240-epoch Centimeter-Level RTK Baseline & Drift Oscilloscope** (cm/mm N/E scatter with CEP50/CEP95 rings, ΔN/ΔE/ΔU drift traces, RMS N/E/Up stats, pinnable custom reference via `rtk_set_ref` / `rtk_reset`, and `No Fix / 3D / WAAS / RTK Float / RTK Fix` transition strip), RTCM3 message counter table, and live NMEA/PAIR console (strictly DOM-only, zero external CDNs, compatible with both `:57019` and Hub `/svc/gpsview/`).
 - **Operating Modes (Volatile RAM only — never writes flash / never sends `$PAIR513`):**
   - `waas` *(default)* — SBAS/WAAS differential corrections ON (`$PAIR410,1` + `$PAIR400,2`), RTCM3 OFF.
   - `standard` — Standalone GNSS, SBAS/RTCM3 OFF.
   - `rtk_msm4` / `rtk_msm7` / `rtk_base` — Enables AG3352Q binary RTCM3.2 raw pseudorange, carrier-phase, Doppler, and ephemeris output (`1074`/`1084`/`1094`/`1124`, `1077`/`1087`/`1097`/`1127`, `1005`/`1019`/`1020`/`1042`/`1046`) over `:57020` and direct browser `.rtcm3` capture download (`/api/rtcm/download`). Stopping `w1700k-gpsd` automatically restores `waas` mode.
-- **RF Interference & L1 Jamming Monitor:**
+- **RF Interference & Continuous Multi-Constellation L1 RF Waterfall:**
   - Continuous **1 Hz L1 AGC gain telemetry** (`$PAIR357,1` → `$PAIRAGC`, 0–63 dB sparkline + floor/delta summary).
   - Live **12-tone Active Interference Cancellation (AIC)** toggle (`$PAIR074`/`$PAIR075`).
-  - On-demand **10-sweep L1 Jamming Spectrum Scanner** (`$PAIR392` → `$PAIRJAM`, 200 bins × 20.5 kHz across ~4.10 MHz centered on 1575.42 MHz, plotted as current + peak-hold dB spectrum with automatic `$PAIR004` hot-start navigation recovery).
+  - On-demand **10-sweep L1 Jamming Spectrum Scanner** (`$PAIR392` → `$PAIRJAM`, 200 bins × 20.5 kHz across ~4.10 MHz) **plus opt-in Continuous Multi-Band L1 Waterfall Rotation** (strictly OFF at boot; toggled via `POST /api/control {"jam_continuous": true|false, "jam_bands": [0,1,2], "jam_dwell_ms": 3000}`) cycling `$PAIR392` across GPS L1 (`1575.42 MHz`), GLONASS G1 (`~1602 MHz`), and BeiDou B1I (`1561.10 MHz`) with automatic `$PAIR004` hot-start nav/AGC recovery between sweeps, storing 64 rolling sweeps/band in RAM (zero NAND writes) exposed via `GET /api/waterfall[?band=all|0|1|2&limit=64]` and live incremental `event: waterfall` SSE frames rendered on a split 3-band / single-band scrolling canvas with peak marker and AGC overlay.
 - **Full AG3352Q hardware, pinout, 1PPS, `$PAIR`, and RTK reference:** see [ag3352.md](ag3352.md).
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/gpsview.conf`)
 
-- `GET /` — Embedded GNSS Viewer, RTK & RF Jamming SPA.
-- `GET /api/status`, `GET /events` (SSE), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `reset_survey`, `refresh_info`).
+- `GET /` — Embedded GNSS Viewer, 3-Band L1 RF Waterfall & RTK Baseline Oscilloscope SPA.
+- `GET /api/status`, `GET /api/waterfall[?band=all|0|1|2&limit=64]`, `GET /events` (SSE status + incremental `event: waterfall` sweep frames), `GET /api/rtcm/download[?seconds=N]`, `POST /api/control` (`mode`, `rate_ms`, `aic`, `jam_scan`, `jam_continuous`, `jam_bands`, `jam_dwell_ms`, `jam_waterfall_clear`, `rtk_set_ref`, `rtk_reset`, `reset_survey`, `refresh_info`).
 - Config keys (`gpsview.conf`): `GPSVIEW_ENABLE=0`, `GPSVIEW_LISTEN=""`, `GPSVIEW_PORT=57019`, `GPSVIEW_RAW_PORT=57020`, `GPSVIEW_NMEA_PORT=57021`, `GPSVIEW_DEV=/dev/ttyS2`, `GPSVIEW_BAUD=921600`, `GPSVIEW_MODE=waas`, `GPSVIEW_RATE_MS=1000`, `GPSVIEW_EXTRA=""`.
 
 ---

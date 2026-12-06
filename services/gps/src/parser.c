@@ -90,6 +90,61 @@ const char *nmea_sig_name(const char *talker, int sig_id)
 	return "L1";
 }
 
+const char *jam_band_name(int band)
+{
+	switch (band) {
+	case 1:  return "GLONASS G1";
+	case 2:  return "BeiDou B1I";
+	default: return "GPS L1";
+	}
+}
+
+double jam_band_center_mhz(int band)
+{
+	switch (band) {
+	case 1:  return 1602.00;
+	case 2:  return 1561.098;
+	default: return 1575.42;
+	}
+}
+
+uint8_t wf_db_to_q(double db)
+{
+	if (!isfinite(db))
+		return 0;
+	double scaled = (db + 6.0) * 4.0;
+
+	if (scaled < 0.0)
+		return 0;
+	if (scaled > 255.0)
+		return 255;
+	return (uint8_t)llround(scaled);
+}
+
+float wf_q_to_db(uint8_t q)
+{
+	return -6.0f + (float)q * 0.25f;
+}
+
+void gnss_clear_waterfall(struct gnss_state *st)
+{
+	if (!st)
+		return;
+	memset(st->wf, 0, sizeof(st->wf));
+	st->wf_seq = 0;
+}
+
+void gnss_set_rtk_ref(struct gnss_state *st, double lat, double lon, double alt)
+{
+	if (!st)
+		return;
+	st->rtk_ref_custom = 1;
+	st->rtk_ref_lat = lat;
+	st->rtk_ref_lon = lon;
+	st->rtk_ref_alt = alt;
+	st->dirty = 1;
+}
+
 void gnss_reset_survey(struct gnss_state *st)
 {
 	st->survey_count = 0;
@@ -100,6 +155,11 @@ void gnss_reset_survey(struct gnss_state *st)
 	st->survey_lon_min = st->survey_lon_max = 0.0;
 	st->survey_pt_head = 0;
 	st->survey_pt_count = 0;
+	st->rtk_head = 0;
+	st->rtk_count = 0;
+	st->rtk_ref_custom = 0;
+	st->rtk_ref_lat = st->rtk_ref_lon = st->rtk_ref_alt = 0.0;
+	st->dirty = 1;
 }
 
 void gnss_init(struct gnss_state *st)
@@ -114,6 +174,13 @@ void gnss_init(struct gnss_state *st)
 	st->hw_rtcm_ephem = -1;
 	st->hw_aic = -1;
 	st->last_ack.cmd_id = -1;
+	st->jam_continuous = 0;
+	st->jam_bands[0] = 0;
+	st->jam_bands[1] = 1;
+	st->jam_bands[2] = 2;
+	st->jam_band_count = 3;
+	st->jam_band_cursor = 0;
+	st->jam_dwell_ms = 3000;
 }
 
 /* ---- RTCM 3.x CRC-24Q (poly 0x1864CFB) ---- */
@@ -269,6 +336,157 @@ static void update_survey(struct gnss_state *st)
 		st->survey_pt_count++;
 }
 
+static void record_rtk_epoch(struct gnss_state *st, uint64_t now_ms, int have_pos)
+{
+	struct rtk_epoch *e = &st->rtk_hist[st->rtk_head];
+
+	memset(e, 0, sizeof(*e));
+	e->ts_ms = now_ms;
+	e->fix_quality = (uint8_t)(st->fix_quality >= 0 && st->fix_quality <= 9 ? st->fix_quality : 0);
+	e->fix_dims = (uint8_t)(st->fix_dims >= 1 && st->fix_dims <= 3 ? st->fix_dims : 1);
+	e->sats_used = (uint8_t)(st->sats_used_gga > 255 ? 255 : (st->sats_used_gga < 0 ? 0 : st->sats_used_gga));
+	e->hdop = (float)st->hdop;
+	if (have_pos) {
+		e->have_pos = 1;
+		e->lat = st->lat;
+		e->lon = st->lon;
+		e->have_alt = st->have_alt ? 1 : 0;
+		e->alt_msl = st->have_alt ? st->alt_msl : 0.0;
+	}
+	st->rtk_head = (st->rtk_head + 1) % GPSD_RTK_HIST;
+	if (st->rtk_count < GPSD_RTK_HIST)
+		st->rtk_count++;
+}
+
+static int fix_bucket(uint8_t q)
+{
+	if (q == 4) return 4; /* RTK Fix */
+	if (q == 5) return 3; /* RTK Float */
+	if (q == 2) return 2; /* WAAS / DGPS */
+	if (q == 1) return 1; /* Standalone 3D/2D */
+	return 0;             /* No Fix */
+}
+
+void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!st || st->rtk_count <= 0)
+		return;
+
+	int n = st->rtk_count;
+	int start = (st->rtk_head - n + GPSD_RTK_HIST) % GPSD_RTK_HIST;
+
+	out->total_epochs = n;
+	out->ref_custom = st->rtk_ref_custom;
+	if (st->rtk_ref_custom) {
+		out->ref_lat = st->rtk_ref_lat;
+		out->ref_lon = st->rtk_ref_lon;
+		out->ref_alt = st->rtk_ref_alt;
+	} else if (st->survey_count > 0) {
+		out->ref_lat = st->survey_lat;
+		out->ref_lon = st->survey_lon;
+		out->ref_alt = st->survey_alt;
+	} else {
+		for (int i = n - 1; i >= 0; i--) {
+			const struct rtk_epoch *e = &st->rtk_hist[(start + i) % GPSD_RTK_HIST];
+
+			if (e->have_pos) {
+				out->ref_lat = e->lat;
+				out->ref_lon = e->lon;
+				out->ref_alt = e->alt_msl;
+				break;
+			}
+		}
+	}
+
+	double cos_lat = cos(out->ref_lat * (3.14159265358979323846 / 180.0));
+	float r2d[GPSD_RTK_HIST];
+	int nv = 0, nu = 0;
+	double sum_n2 = 0.0, sum_e2 = 0.0, sum_u2 = 0.0;
+	double min_n = 0.0, max_n = 0.0, min_e = 0.0, max_e = 0.0, min_u = 0.0, max_u = 0.0;
+	int prev_b = -1;
+
+	for (int i = 0; i < n; i++) {
+		const struct rtk_epoch *e = &st->rtk_hist[(start + i) % GPSD_RTK_HIST];
+		int b = fix_bucket(e->fix_quality);
+
+		out->fix_counts[b]++;
+		if (prev_b >= 0 && b != prev_b)
+			out->transitions++;
+		prev_b = b;
+
+		if (!e->have_pos)
+			continue;
+		double dn = (e->lat - out->ref_lat) * 111319.5;
+		double de = (e->lon - out->ref_lon) * 111319.5 * cos_lat;
+		double du = e->have_alt ? (e->alt_msl - out->ref_alt) : 0.0;
+		double r = hypot(dn, de);
+
+		if (nv == 0) {
+			min_n = max_n = dn;
+			min_e = max_e = de;
+		} else {
+			if (dn < min_n) min_n = dn;
+			if (dn > max_n) max_n = dn;
+			if (de < min_e) min_e = de;
+			if (de > max_e) max_e = de;
+		}
+		if (e->have_alt) {
+			if (nu == 0) {
+				min_u = max_u = du;
+			} else {
+				if (du < min_u) min_u = du;
+				if (du > max_u) max_u = du;
+			}
+			sum_u2 += du * du;
+			nu++;
+		}
+		sum_n2 += dn * dn;
+		sum_e2 += de * de;
+		if (r > out->max_2d_m)
+			out->max_2d_m = r;
+		r2d[nv++] = (float)r;
+		out->last_dn_m = dn;
+		out->last_de_m = de;
+		out->last_du_m = du;
+	}
+	out->valid_epochs = nv;
+	if (nv <= 0)
+		return;
+
+	out->rms_n_m = sqrt(sum_n2 / (double)nv);
+	out->rms_e_m = sqrt(sum_e2 / (double)nv);
+	out->rms_u_m = nu > 0 ? sqrt(sum_u2 / (double)nu) : 0.0;
+	out->rms_2d_m = sqrt((sum_n2 + sum_e2) / (double)nv);
+	out->rms_3d_m = sqrt((sum_n2 + sum_e2 + (nu > 0 ? sum_u2 : 0.0)) / (double)nv);
+	out->span_n_m = max_n - min_n;
+	out->span_e_m = max_e - min_e;
+	out->span_u_m = nu > 0 ? (max_u - min_u) : 0.0;
+
+	/* Exact insertion sort of radial horizontal errors for CEP50 & CEP95 */
+	for (int i = 1; i < nv; i++) {
+		float key = r2d[i];
+		int j = i - 1;
+
+		while (j >= 0 && r2d[j] > key) {
+			r2d[j + 1] = r2d[j];
+			j--;
+		}
+		r2d[j + 1] = key;
+	}
+	int i50 = (nv - 1) / 2;
+	int i95 = (int)ceil(0.95 * (double)nv) - 1;
+
+	if (i95 < 0)
+		i95 = 0;
+	if (i95 >= nv)
+		i95 = nv - 1;
+	out->cep50_m = (double)r2d[i50];
+	out->cep95_m = (double)r2d[i95];
+}
+
 static int talker_to_sysid(const char *t)
 {
 	if (!strcmp(t, "GP")) return 1;
@@ -363,6 +581,51 @@ static void recompute_jam_stats(struct gnss_state *st)
 	}
 }
 
+void gnss_record_waterfall(struct gnss_state *st, uint64_t now_ms)
+{
+	if (!st || st->jam_recorded || st->jam_bin_count <= 0 || st->jam_floor == 0)
+		return;
+	int b = st->jam_band;
+
+	if (b < 0 || b >= GPSD_WF_BANDS)
+		b = 0;
+	struct wf_band_ring *ring = &st->wf[b];
+	struct wf_sweep *sw = &ring->rows[ring->head];
+
+	memset(sw, 0, sizeof(*sw));
+	sw->seq = ++st->wf_seq;
+	sw->ts_ms = now_ms;
+	sw->start_hz = st->jam_start_hz;
+	sw->step_hz = st->jam_step_hz;
+	sw->bw_hz = st->jam_bw_hz;
+	sw->floor = st->jam_floor;
+	sw->peak = st->jam_peak;
+	sw->peak_mhz = (float)st->jam_peak_mhz;
+	sw->peak_db = (float)st->jam_peak_db;
+	sw->agc_valid = st->agc_valid ? 1 : 0;
+	sw->agc_avg = st->agc_valid
+		      ? (st->agc_adc[0] + st->agc_adc[1] + st->agc_adc[2] + st->agc_adc[3]) / 4
+		      : 0;
+	double fl = (double)st->jam_floor;
+
+	for (int i = 0; i < GPSD_JAM_BINS; i++) {
+		uint16_t v = st->jam_bins[i];
+		double db = (v > 0 && fl > 0.0) ? 20.0 * log10((double)v / fl) : -6.0;
+
+		sw->bins_q[i] = wf_db_to_q(db);
+	}
+	ring->head = (ring->head + 1) % GPSD_WF_DEPTH;
+	if (ring->count < GPSD_WF_DEPTH)
+		ring->count++;
+	ring->last_ms = now_ms;
+	ring->last_peak_db = sw->peak_db;
+	ring->last_peak_mhz = sw->peak_mhz;
+	st->jam_recorded = 1;
+	st->dirty = 1;
+	if (st->on_wf_sweep)
+		st->on_wf_sweep(st->cb_ctx, b, sw);
+}
+
 static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_ms)
 {
 	st->cnt_pair++;
@@ -453,6 +716,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			st->jam_peak_db = 0.0;
 			st->jam_scanning = 1;
 			st->jam_err = 0;
+			st->jam_recorded = 0;
 			st->jam_req_ms = now_ms;
 		} else if (kind == 2 && nf >= 4) {
 			/* $PAIRJAM,2,<seq>,<b0>,<b1>,... (5 chunks/sweep, 231 bins/sweep) */
@@ -471,6 +735,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					st->jam_err = 0;
 					st->jam_last_ms = now_ms;
 					recompute_jam_stats(st);
+					gnss_record_waterfall(st, now_ms);
 					if (st->on_jam_done)
 						st->on_jam_done(st->cb_ctx);
 				} else if (chunk >= 0 && chunk < 5) {
@@ -496,6 +761,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					if (sweep == total_sw - 1 && chunk == 4) {
 						st->jam_scanning = 0;
 						st->jam_err = 0;
+						gnss_record_waterfall(st, now_ms);
 						if (st->on_jam_done)
 							st->on_jam_done(st->cb_ctx);
 					}
@@ -506,6 +772,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			st->jam_err = 0;
 			st->jam_last_ms = now_ms;
 			recompute_jam_stats(st);
+			gnss_record_waterfall(st, now_ms);
 		} else if (kind == 4) {
 			st->jam_scanning = 0;
 			st->jam_err = 1;
@@ -570,8 +837,10 @@ static void handle_nmea_line(struct gnss_state *st, const char *line, uint64_t n
 			st->have_fix = 1;
 			st->last_fix_ms = now_ms;
 			update_survey(st);
+			record_rtk_epoch(st, now_ms, 1);
 		} else if (st->fix_quality == 0) {
 			st->have_fix = 0;
+			record_rtk_epoch(st, now_ms, 0);
 		}
 		st->dirty = 1;
 	} else if (!strcmp(kind, "RMC") && nf >= 10) {

@@ -12,6 +12,9 @@
 #define GPSD_SURVEY_PTS     64
 #define GPSD_AGC_HIST       60
 #define GPSD_JAM_BINS       200
+#define GPSD_WF_BANDS       3       /* 0=GPS L1 (1575.42), 1=GLO G1 (~1602), 2=BDS B1I (1561.10) */
+#define GPSD_WF_DEPTH       64      /* Rolling sweeps per band in RAM */
+#define GPSD_RTK_HIST       240     /* High-resolution RTK baseline & drift epochs */
 
 enum gps_op_mode {
 	GPS_MODE_WAAS = 0,     /* SBAS/WAAS ON, RTCM3 OFF (default) */
@@ -53,6 +56,69 @@ struct survey_pt {
 	float de_m;
 };
 
+struct wf_sweep {
+	uint64_t seq;
+	uint64_t ts_ms;
+	uint64_t start_hz;
+	uint32_t step_hz;
+	uint32_t bw_hz;
+	uint16_t floor;
+	uint16_t peak;
+	float peak_mhz;
+	float peak_db;
+	int agc_avg;
+	int agc_valid;
+	/* Quantized dB relative to floor: db = -6.0 + q * 0.25 (-6.0..+57.75 dB) */
+	uint8_t bins_q[GPSD_JAM_BINS];
+};
+
+struct wf_band_ring {
+	struct wf_sweep rows[GPSD_WF_DEPTH];
+	int head;
+	int count;
+	uint64_t last_ms;
+	float last_peak_db;
+	float last_peak_mhz;
+};
+
+struct rtk_epoch {
+	uint64_t ts_ms;
+	double lat;
+	double lon;
+	double alt_msl;
+	uint8_t have_pos;
+	uint8_t have_alt;
+	uint8_t fix_quality;    /* 0=none, 1=GPS, 2=WAAS/DGPS, 4=RTK fix, 5=RTK float */
+	uint8_t fix_dims;
+	uint8_t sats_used;
+	float hdop;
+};
+
+struct rtk_stats {
+	int total_epochs;
+	int valid_epochs;
+	double ref_lat;
+	double ref_lon;
+	double ref_alt;
+	int ref_custom;
+	double rms_n_m;
+	double rms_e_m;
+	double rms_u_m;
+	double rms_2d_m;
+	double rms_3d_m;
+	double cep50_m;
+	double cep95_m;
+	double max_2d_m;
+	double span_n_m;
+	double span_e_m;
+	double span_u_m;
+	double last_dn_m;
+	double last_de_m;
+	double last_du_m;
+	int fix_counts[5];      /* 0=NoFix, 1=3D/2D, 2=WAAS, 3=RTK Float, 4=RTK Fix */
+	int transitions;
+};
+
 struct pair_ack {
 	int cmd_id;
 	int result;         /* 0=ok, 1=processing, 2=fail, 3=unsupported, 4=param err */
@@ -63,6 +129,7 @@ typedef void (*nmea_line_cb)(void *ctx, const char *line, size_t len);
 typedef void (*pair_ack_cb)(void *ctx, int cmd_id, int result);
 typedef void (*rtcm_frame_cb)(void *ctx, const uint8_t *frame, size_t len);
 typedef void (*jam_done_cb)(void *ctx);
+typedef void (*wf_sweep_cb)(void *ctx, int band, const struct wf_sweep *sw);
 
 struct gnss_state {
 	/* Fix & Position */
@@ -111,6 +178,15 @@ struct gnss_state {
 	int survey_pt_head;
 	int survey_pt_count;
 
+	/* High-resolution RTK Baseline & Drift History (240 epochs) */
+	struct rtk_epoch rtk_hist[GPSD_RTK_HIST];
+	int rtk_head;
+	int rtk_count;
+	int rtk_ref_custom;
+	double rtk_ref_lat;
+	double rtk_ref_lon;
+	double rtk_ref_alt;
+
 	/* AG3352 Hardware & PAIR Telemetry */
 	char fw_version[64];
 	char fw_band[8];    /* "S" = L1, "D" = dual */
@@ -155,6 +231,17 @@ struct gnss_state {
 	double jam_peak_db;
 	uint64_t jam_req_ms;
 	uint64_t jam_last_ms;
+	int jam_recorded;
+
+	/* Continuous Multi-Band L1 RF Waterfall (opt-in, OFF on boot) */
+	struct wf_band_ring wf[GPSD_WF_BANDS];
+	uint64_t wf_seq;
+	int jam_continuous;
+	int jam_bands[GPSD_WF_BANDS];
+	int jam_band_count;
+	int jam_band_cursor;
+	uint32_t jam_dwell_ms;
+	uint64_t jam_next_ms;
 
 	/* Desired operator controls */
 	enum gps_op_mode mode;
@@ -188,6 +275,7 @@ struct gnss_state {
 	pair_ack_cb on_ack;
 	rtcm_frame_cb on_rtcm;
 	jam_done_cb on_jam_done;
+	wf_sweep_cb on_wf_sweep;
 	void *cb_ctx;
 	int dirty;
 	uint64_t last_fix_ms;
@@ -197,12 +285,20 @@ struct gnss_state {
 /* parser.c */
 void gnss_init(struct gnss_state *st);
 void gnss_reset_survey(struct gnss_state *st);
+void gnss_clear_waterfall(struct gnss_state *st);
+void gnss_record_waterfall(struct gnss_state *st, uint64_t now_ms);
+void gnss_set_rtk_ref(struct gnss_state *st, double lat, double lon, double alt);
+void gnss_compute_rtk_stats(const struct gnss_state *st, struct rtk_stats *out);
 void gnss_feed(struct gnss_state *st, const uint8_t *data, size_t len, uint64_t now_ms);
 void gnss_prune_sats(struct gnss_state *st, uint64_t now_ms);
 const char *gps_mode_name(enum gps_op_mode m);
 int gps_mode_parse(const char *s, enum gps_op_mode *out);
 const char *rtcm_msg_name(uint16_t type);
 const char *nmea_sig_name(const char *talker, int sig_id);
+const char *jam_band_name(int band);
+double jam_band_center_mhz(int band);
+uint8_t wf_db_to_q(double db);
+float wf_q_to_db(uint8_t q);
 
 /* Embedded SPA (generated web_assets.c) */
 extern const unsigned char gps_web_index_html[];

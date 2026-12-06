@@ -17,6 +17,7 @@ ESB_RUN=${W1700K_ESB_RUN:-/run/w1700k-esb}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-esb-videod
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-esb-video: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -72,6 +73,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" esb-video "$RUN" -- nice -n -2 "$DAEMON" "$@"
 	exec nice -n -2 "$DAEMON" "$@"
 }
 

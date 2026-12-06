@@ -25,6 +25,7 @@ STREAM_BIN=${W1700K_STREAM_BIN:-/usr/sbin/mt7996-stream}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-sdrd
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-sdr: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -91,6 +92,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" sdr "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

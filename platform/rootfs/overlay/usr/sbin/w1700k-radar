@@ -25,6 +25,7 @@ HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=${W1700K_RADAR_BIN:-w1700k-radard}
 DAEMON_NAME=w1700k-radard
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-radar: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -94,6 +95,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" radar "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

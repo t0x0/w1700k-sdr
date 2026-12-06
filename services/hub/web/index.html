@@ -30,7 +30,10 @@ main{display:grid;gap:14px;padding:16px 18px;max-width:1360px;margin:0 auto}
 .card{display:flex;flex-direction:column;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:14px}
 .card.wide{grid-column:1 / -1}
 .card.active{border-color:var(--ok);box-shadow:0 0 0 1px rgba(63,185,80,.25)}
+.card.crash{border-color:var(--bad);box-shadow:0 0 0 1px rgba(248,81,73,.3)}
 .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.card-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end}
+.crash-badge{background:rgba(248,81,73,.14);font-weight:700}
 .card-title{font-size:15px;font-weight:700;color:var(--fg);margin:0}
 .daemon-tag{font-size:11px;color:var(--dim);margin-top:2px}
 .desc{color:var(--dim);font-size:12px;margin:0}
@@ -165,6 +168,35 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
         <a id="btn-diag-dl-txt" class="btn" href="./api/diag?format=txt&amp;download=1" download="w1700k-diag.txt">Download .txt</a>
         <a id="btn-diag-dl-json" class="btn" href="./api/diag?download=1" download="w1700k-diag.json">Download .json</a>
       </div>
+    </div>
+  </div>
+</div>
+<div id="logs-modal" class="drawer-bg" role="dialog" aria-modal="true" aria-labelledby="logs-title">
+  <div class="drawer diag-wide">
+    <div class="drawer-head">
+      <div>
+        <strong id="logs-title">Service Logs</strong>
+        <span id="logs-badge" class="pill dim" style="margin-left:8px">Redacted · In-RAM</span>
+      </div>
+      <button id="btn-logs-close" type="button">Close</button>
+    </div>
+    <div class="dim" style="font-size:11.5px">Bounded tmpfs ring from <code>/run/w1700k-logs/</code> (zero NAND wear; redacted via <code>./api/logs/&lt;id&gt;</code>).</div>
+    <div id="logs-err" class="drawer-err"></div>
+    <div id="logs-meta" class="metrics"></div>
+    <pre id="logs-pre" class="diag-pre">Loading…</pre>
+    <div class="drawer-foot">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <label class="dim" style="font-size:11.5px">Tail
+          <select id="logs-tail" style="background:#0b0f14;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 6px;font:inherit;font-size:12px">
+            <option value="50">50 lines</option>
+            <option value="200" selected>200 lines</option>
+            <option value="500">500 lines</option>
+          </select>
+        </label>
+        <button id="btn-logs-refresh" type="button">Refresh</button>
+        <button id="btn-logs-copy" type="button" class="primary">Copy Logs</button>
+      </div>
+      <button id="btn-logs-hub" type="button" title="Inspect w1700k-hubd logs">Hub Logs</button>
     </div>
   </div>
 </div>
@@ -792,7 +824,7 @@ function render(data) {
     const isActive = s.running || s.state === 'starting';
     const isSdr = s.id === 'sdr';
     const card = document.createElement('section');
-    card.className = 'card' + (isSdr ? ' wide' : '') + (s.running ? ' active' : '');
+    card.className = 'card' + (isSdr ? ' wide' : '') + (s.running ? ' active' : '') + (s.crash_loop ? ' crash' : '');
 
     const metricsHtml = serviceMetrics(s, data.radio).map(([k, v]) =>
       `<div class="m"><b>${esc(v)}</b><span>${esc(k)}</span></div>`
@@ -977,13 +1009,20 @@ function render(data) {
       ? `<div class="bad" style="font-size:11px">Error: ${esc(s.status.error)}</div>` : '';
 
     const stopBaseDisabled = !isActive;
+    const restarts = Number(s.restarts || 0);
+    const crashBadge = s.crash_loop === true
+      ? `<span class="pill bad crash-badge" title="Service restarted repeatedly within 60s">Crash-Loop (${esc(restarts)})</span>`
+      : (restarts > 0 ? `<span class="pill warn" title="Unexpected restarts since boot">${esc(restarts)} restart${restarts === 1 ? '' : 's'}</span>` : '');
     card.innerHTML = `
       <div class="card-head">
         <div>
           <h2 class="card-title">${esc(s.name)}</h2>
           <div class="daemon-tag">${esc(s.daemon)}</div>
         </div>
-        <span class="${pillClass(s.state)}">${esc(s.state)}</span>
+        <div class="card-pills">
+          ${crashBadge}
+          <span class="${pillClass(s.state)}">${esc(s.state)}</span>
+        </div>
       </div>
       <p class="desc">${esc(s.description)}</p>
       <div class="metrics">${metricsHtml}</div>
@@ -993,6 +1032,7 @@ function render(data) {
         <button type="button" class="${isActive ? '' : 'primary'}" data-act="start" data-svc="${esc(s.id)}" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${isActive ? (isSdr ? 'Apply &amp; Restart' : 'Restart / Re-enable') : 'Launch'}</button>
         <button type="button" class="danger" data-act="stop" data-svc="${esc(s.id)}" data-base-disabled="${stopBaseDisabled ? '1' : '0'}" ${(stopBaseDisabled || busyAction) ? 'disabled' : ''}>Stop</button>
         <button type="button" data-cfg-svc="${esc(s.id)}" data-cfg-name="${esc(s.name)}" data-cfg-active="${isActive ? '1' : '0'}">Configure</button>
+        <button type="button" data-logs-svc="${esc(s.id)}" data-logs-name="${esc(s.name)}">Logs</button>
         ${rightAction}
       </div>`;
     cards.appendChild(card);
@@ -1025,6 +1065,9 @@ function render(data) {
   });
   cards.querySelectorAll('button[data-cfg-svc]').forEach(btn => {
     btn.addEventListener('click', () => openConfigDrawer(btn.dataset.cfgSvc, btn.dataset.cfgName, btn.dataset.cfgActive === '1'));
+  });
+  cards.querySelectorAll('button[data-logs-svc]').forEach(btn => {
+    btn.addEventListener('click', () => openLogsDrawer(btn.dataset.logsSvc, btn.dataset.logsName));
   });
   const gpsBtn = $('btn-gps-toggle');
   const gpsChk = $('chk-gps-boot');
@@ -1263,6 +1306,73 @@ async function copyDiagReport() {
     showToast('Copied redacted diagnostics report', true);
   } catch (e) { $('diag-err').textContent = 'Copy failed: ' + e; $('diag-err').style.display = 'block'; }
 }
+const logsState = {open: false, svc: '', name: '', text: ''};
+function closeLogsDrawer() {
+  $('logs-modal').className = 'drawer-bg';
+  logsState.open = false;
+  logsState.svc = '';
+  $('logs-err').style.display = 'none';
+}
+async function loadLogs() {
+  if (!logsState.svc) return;
+  const err = $('logs-err'), pre = $('logs-pre'), box = $('logs-meta'), badge = $('logs-badge');
+  const tail = $('logs-tail').value || '200';
+  err.style.display = 'none';
+  pre.textContent = 'Loading…';
+  try {
+    const r = await fetch('./api/logs/' + encodeURIComponent(logsState.svc) + '?tail=' + encodeURIComponent(tail), {cache: 'no-store'});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const lines = Array.isArray(d.lines) ? d.lines : [];
+    logsState.text = lines.join('\n');
+    pre.textContent = lines.length ? logsState.text : '(no log output captured yet)';
+    pre.scrollTop = pre.scrollHeight;
+    if (d.crash_loop === true) {
+      badge.className = 'pill bad crash-badge';
+      badge.textContent = 'Crash-Loop · ' + (d.restarts || 0) + ' restarts';
+    } else if ((d.restarts || 0) > 0) {
+      badge.className = 'pill warn';
+      badge.textContent = d.restarts + ' restart' + (d.restarts === 1 ? '' : 's');
+    } else {
+      badge.className = 'pill ok';
+      badge.textContent = 'Redacted · In-RAM';
+    }
+    box.textContent = '';
+    const lastExit = d.last_exit ? new Date(d.last_exit * 1000).toLocaleTimeString() : 'none';
+    const items = [
+      ['Service', d.service || logsState.svc],
+      ['Restarts (60s)', (d.restarts ?? 0) + ' (' + (d.recent_restarts ?? 0) + ' recent)'],
+      ['Last Exit', lastExit + (d.last_code != null ? ' (rc ' + d.last_code + ')' : '')],
+      ['Ring / Lines', (d.log_bytes ?? 0) + ' B · ' + lines.length + (d.truncated ? '+' : '')],
+    ];
+    for (const [k, v] of items) {
+      const m = document.createElement('div'), b = document.createElement('b'), s = document.createElement('span');
+      m.className = 'm'; b.textContent = v; s.textContent = k; m.append(b, s); box.appendChild(m);
+    }
+  } catch (e) {
+    err.textContent = 'Failed to load logs: ' + e;
+    err.style.display = 'block';
+    pre.textContent = '';
+  }
+}
+function openLogsDrawer(svc, name) {
+  logsState.open = true;
+  logsState.svc = svc;
+  logsState.name = name || svc;
+  logsState.text = '';
+  $('logs-title').textContent = 'Logs: ' + logsState.name;
+  $('logs-modal').className = 'drawer-bg open';
+  loadLogs();
+}
+$('btn-logs-close').addEventListener('click', closeLogsDrawer);
+$('btn-logs-refresh').addEventListener('click', loadLogs);
+$('logs-tail').addEventListener('change', loadLogs);
+$('btn-logs-copy').addEventListener('click', () => {
+  if (!logsState.text) return;
+  copyText(logsState.text, $('btn-logs-copy'));
+});
+$('btn-logs-hub').addEventListener('click', () => openLogsDrawer('hub', 'Control Hub (w1700k-hubd)'));
+$('logs-modal').addEventListener('click', e => { if (e.target === $('logs-modal')) closeLogsDrawer(); });
 $('btn-diag').addEventListener('click', () => { diagState.open = true; $('diag-modal').className = 'drawer-bg open'; loadDiag(); });
 $('btn-diag-close').addEventListener('click', closeDiagDrawer);
 $('btn-diag-refresh').addEventListener('click', loadDiag);
@@ -1275,6 +1385,7 @@ $('btn-cfg-close').addEventListener('click', closeConfigDrawer);
 $('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    if (logsState.open) closeLogsDrawer();
     if (diagState.open) closeDiagDrawer();
     if (cfgState.svc) closeConfigDrawer();
   }

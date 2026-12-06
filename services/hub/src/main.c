@@ -44,6 +44,7 @@
 #include "config.h"
 #include "diag.h"
 #include "health.h"
+#include "logs.h"
 
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
@@ -110,6 +111,7 @@ struct hub_cfg {
 	uint64_t ota_poll_idle_ms;
 	uint64_t ota_poll_pending_ms;
 	const char *diag_root;
+	const char *logs_dir;
 	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
 };
@@ -1396,6 +1398,7 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		  host_stream ? "true" : "false", have_radio ? radio_json : "null");
 
 	int emitted = 0;
+	int64_t now_epoch = (int64_t)time(NULL);
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
@@ -1440,10 +1443,14 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_put_json_str(&sb, sc->description);
 		sb_puts(&sb, ",\"state\":");
 		sb_put_json_str(&sb, state);
+		struct svc_restart_info ri;
+
+		logs_read_restarts(h->cfg.logs_dir, sc->id, now_epoch, &ri);
 		sb_printf(&sb, ",\"running\":%s,\"held\":%s,\"wanted\":%s,"
-			  "\"spa_port\":%d,\"pcap_port\":%d,\"status\":%s",
+			  "\"spa_port\":%d,\"pcap_port\":%d,\"restarts\":%llu,\"crash_loop\":%s,\"status\":%s",
 			  running ? "true" : "false", held ? "true" : "false",
 			  wanted ? "true" : "false", sc->spa_port, sc->pcap_port,
+			  (unsigned long long)ri.restarts, ri.crash_loop ? "true" : "false",
 			  has_status ? svc_json : "null");
 		if (i == SVC_TX) {
 			char ov_mode[16] = "loopback";
@@ -2843,6 +2850,93 @@ static int query_param_eq(const char *query, const char *key, const char *val)
 	return 0;
 }
 
+static int query_param_tail(const char *query, int *out_tail)
+{
+	*out_tail = LOGS_DEFAULT_TAIL;
+	if (!query || !*query)
+		return 0;
+	const char *p = query;
+
+	while (*p) {
+		const char *amp = strchr(p, '&');
+		size_t plen = amp ? (size_t)(amp - p) : strlen(p);
+
+		if (plen >= 5 && strncmp(p, "tail=", 5) == 0) {
+			const char *v = p + 5;
+			size_t vlen = plen - 5;
+
+			if (vlen == 0 || vlen > 6)
+				return -1;
+			long val = 0;
+
+			for (size_t i = 0; i < vlen; i++) {
+				if (!isdigit((unsigned char)v[i]))
+					return -1;
+				val = val * 10 + (long)(v[i] - '0');
+			}
+			if (val <= 0)
+				return -1;
+			*out_tail = (val > LOGS_MAX_TAIL) ? LOGS_MAX_TAIL : (int)val;
+			return 0;
+		}
+		if (!amp)
+			break;
+		p = amp + 1;
+	}
+	return 0;
+}
+
+static void handle_logs_route(struct hub_server *h, int cidx, const char *method,
+			      const char *sub, const char *query)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (strcmp(method, "GET") != 0) {
+		const char *ma = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)ma, strlen(ma));
+		return;
+	}
+	if (!sub || !*sub || strchr(sub, '/') || strchr(sub, '\\') ||
+	    strchr(sub, '%') || strstr(sub, "..")) {
+		const char *err = "{\"ok\":false,\"error\":\"invalid service id\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	int tx_ok = h->cfg.svcs[SVC_TX].script && access(h->cfg.svcs[SVC_TX].script, X_OK) == 0;
+
+	if (!logs_valid_service_id(sub, tx_ok)) {
+		const char *nf = "{\"ok\":false,\"error\":\"unknown service\"}\n";
+
+		set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+		return;
+	}
+	int tail = LOGS_DEFAULT_TAIL;
+
+	if (query_param_tail(query, &tail) != 0) {
+		const char *err = "{\"ok\":false,\"error\":\"invalid tail parameter\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (!h->resp_buf) {
+		const char *err = "{\"ok\":false,\"error\":\"logs out of memory\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	int len = logs_build_json(h->cfg.logs_dir, sub, tx_ok, tail, (int64_t)time(NULL),
+				  h->resp_buf, RESP_BUF_MAX);
+	if (len <= 0) {
+		const char *err = "{\"ok\":false,\"error\":\"logs payload overflow\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	set_response(c, 200, "OK", "application/json", (const uint8_t *)h->resp_buf, (size_t)len);
+}
+
 static void handle_diag(struct hub_server *h, int cidx, const char *query)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -3013,6 +3107,13 @@ static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 		return;
 	}
 
+	if (strncmp(path, "/api/logs/", 10) == 0) {
+		const char *qs = strchr(raw_target, '?');
+
+		handle_logs_route(h, cidx, method, path + 10, qs ? qs + 1 : NULL);
+		return;
+	}
+
 	const char *nf = "{\"error\":\"not found\"}\n";
 
 	set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
@@ -3161,7 +3262,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
 		"       [--ota-script PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
-		"       [--conf-dir DIR] [--overrides-script PATH]\n"
+		"       [--conf-dir DIR] [--overrides-script PATH] [--logs-dir DIR]\n"
 		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
 		"       [--board-file FILE] [--uptime-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
@@ -3246,6 +3347,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->health.uptime_file = v;
 		} else if (!strcmp(a, "--diag-root")) {
 			c->diag_root = v;
+		} else if (!strcmp(a, "--logs-dir")) {
+			c->logs_dir = v;
 		} else if (!strcmp(a, "--sniffer-script")) {
 			c->svcs[SVC_SNIFFER].script = v;
 		} else if (!strcmp(a, "--sniffer-run")) {
@@ -3362,6 +3465,7 @@ int main(int argc, char **argv)
 		.durable_lock = "/run/durable.lock",
 		.conf_dir = "/etc/w1700k",
 		.overrides_script = "/usr/sbin/w1700k-overrides",
+		.logs_dir = LOGS_DEFAULT_DIR,
 		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
 		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
 		.svcs = {

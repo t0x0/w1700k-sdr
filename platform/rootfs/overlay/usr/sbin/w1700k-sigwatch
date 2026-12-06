@@ -17,6 +17,7 @@ SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-sigwatchd
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-sigwatch: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -86,6 +87,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" sigwatch "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

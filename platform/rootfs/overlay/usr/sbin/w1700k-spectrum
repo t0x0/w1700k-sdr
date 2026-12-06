@@ -24,6 +24,7 @@ TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-specd
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-spectrum: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -95,6 +96,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" spectrum "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

@@ -1289,6 +1289,25 @@ class HubUnitAndSourceTest(unittest.TestCase):
         self.assertEqual(run_res.returncode, 0, run_res.stderr)
         self.assertIn('all tests passed', run_res.stdout)
 
+    @unittest.skipUnless(shutil.which('gcc'), 'needs gcc')
+    def test_c_logs_unit_checks(self):
+        out_bin = self.tmp / 'logs_check'
+        compile_res = subprocess.run(
+            [
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                str(ROOT / 'services/hub/tests/logs_check.c'),
+                str(HUB_SRC / 'logs.c'),
+                str(HUB_SRC / 'diag.c'),
+                str(HUB_SRC / 'health.c'),
+                '-o', str(out_bin),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+        run_res = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertIn('ALL TESTS PASSED', run_res.stdout)
+
     @unittest.skipUnless(SDRD_BIN.is_file(), f'build {SDRD_BIN} first (uv run services/hub/build.py host)')
     def test_sdrd_dry_run_packing_and_argv(self):
         # Default 160 Msps on 10G -> raw via zero-copy export
@@ -1632,6 +1651,213 @@ class HubDiagTest(unittest.TestCase):
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('ALL TESTS PASSED', run.stdout)
+
+
+@unittest.skipUnless(HUB_BIN.is_file(), f'build {HUB_BIN} first (uv run services/hub/build.py host)')
+class HubLogsAndCrashLoopTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-hub-logs-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.logs_dir = self.tmp / 'logs'
+        self.logs_dir.mkdir()
+        self.port_file = self.tmp / 'port'
+        self.proc = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--state', str(self.tmp / 'state.json'),
+                '--status', str(self.tmp / 'status.json'),
+                '--port-file', str(self.port_file),
+                '--logs-dir', str(self.logs_dir),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self._stop)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.port_file.is_file() and self.port_file.read_text().strip().isdigit():
+                self.port = int(self.port_file.read_text().strip())
+                if self.port > 0:
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail('w1700k-hubd did not bind port for HubLogsAndCrashLoopTest')
+
+    def _stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        if self.proc.stdout:
+            self.proc.stdout.close()
+        if self.proc.stderr:
+            self.proc.stderr.close()
+
+    def _req(self, method, path):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            c.request(method, path)
+            r = c.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        finally:
+            c.close()
+
+    def test_api_logs_tail_redaction_traversal_and_crash_loop_telemetry(self):
+        # 1) SPA exposes zero-CDN Logs drawer, relative ./api/logs/ path, and Crash-Loop badge
+        st_h, _, html = self._req('GET', '/')
+        self.assertEqual(st_h, 200)
+        for token in (b'id="logs-modal"', b'./api/logs/', b'Crash-Loop', b'id="btn-logs-refresh"', b'id="btn-logs-copy"'):
+            self.assertIn(token, html)
+
+        # 2) Initially empty logs & zero restarts across all services
+        st, _, raw = self._req('GET', '/api/services')
+        self.assertEqual(st, 200)
+        svcs = {s['id']: s for s in json.loads(raw)['services']}
+        self.assertEqual(svcs['sniffer']['restarts'], 0)
+        self.assertFalse(svcs['sniffer']['crash_loop'])
+
+        st, _, raw = self._req('GET', '/api/logs/sniffer?tail=200')
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertTrue(d['ok'])
+        self.assertEqual((d['service'], d['restarts'], d['crash_loop'], d['lines']), ('sniffer', 0, False, []))
+
+        # 3) Write rotated .log.1 + .log with sensitive strings + 3 recent crashes in .restarts
+        now = int(time.time())
+        (self.logs_dir / 'sniffer.log.1').write_text(
+            'old-1 boot sn=W1700K1234ABCD\n'
+            'old-2 mac=aa:bb:cc:dd:ee:ff\n'
+        )
+        (self.logs_dir / 'sniffer.log').write_text(
+            'cur-3 peer=192.168.42.99 wifi_ssid="HomeNet" wpa_psk=SuperSecret99\n'
+            'cur-4 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKey user@host\n'
+            'cur-5 w1700k-sniffd: listening on ch 1-13\n'
+        )
+        (self.logs_dir / 'sniffer.restarts').write_text(
+            f'count=4\nlast_exit={now - 2}\nlast_code=139\n'
+            f'timestamps={now - 200},{now - 40},{now - 15},{now - 2}\n'
+        )
+        (self.logs_dir / 'hub.log').write_text('w1700k-hubd: ready\n')
+
+        # /api/services surfaces restarts=4 and crash_loop=True for sniffer
+        st, _, raw = self._req('GET', '/api/services')
+        self.assertEqual(st, 200)
+        svcs = {s['id']: s for s in json.loads(raw)['services']}
+        self.assertEqual(svcs['sniffer']['restarts'], 4)
+        self.assertTrue(svcs['sniffer']['crash_loop'])
+        self.assertFalse(svcs['esb']['crash_loop'])
+
+        # GET /api/logs/sniffer?tail=200 returns all 5 redacted lines across .log.1 + .log
+        st, _, raw = self._req('GET', '/api/logs/sniffer?tail=200')
+        self.assertEqual(st, 200)
+        text = raw.decode('utf-8')
+        for secret in ('1234ABCD', 'aa:bb:cc:dd:ee:ff', '192.168.42.99', 'HomeNet', 'SuperSecret99', 'AAAAC3NzaC1'):
+            self.assertNotIn(secret, text)
+        d = json.loads(text)
+        self.assertTrue(d['redacted'])
+        self.assertEqual(d['restarts'], 4)
+        self.assertEqual(d['recent_restarts'], 3)
+        self.assertTrue(d['crash_loop'])
+        self.assertEqual(d['last_code'], 139)
+        self.assertEqual(d['line_count'], 5)
+        self.assertFalse(d['truncated'])
+        self.assertIn('W1700K<REDACTED>', d['lines'][0])
+        self.assertIn('XX:XX:XX:XX:XX:XX', d['lines'][1])
+        self.assertEqual(d['lines'][-1], 'cur-5 w1700k-sniffd: listening on ch 1-13')
+
+        # tail=2 returns only newest 2 lines with truncated=True
+        st, _, raw = self._req('GET', '/api/logs/sniffer?tail=2')
+        self.assertEqual(st, 200)
+        d2 = json.loads(raw)
+        self.assertEqual(d2['line_count'], 2)
+        self.assertTrue(d2['truncated'])
+        self.assertEqual(d2['lines'][-1], 'cur-5 w1700k-sniffd: listening on ch 1-13')
+        self.assertTrue(d2['lines'][0].startswith('cur-4 '))
+
+        # GET /api/logs/hub works cleanly
+        st, _, raw = self._req('GET', '/api/logs/hub')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['lines'], ['w1700k-hubd: ready'])
+
+        # Path traversal, unknown service, uninstalled tx, invalid tail, and non-GET rejected
+        for method, path, expected in [
+            ('GET', '/api/logs/../etc/passwd', 400),
+            ('GET', '/api/logs/%2e%2e', 400),
+            ('GET', '/api/logs/sniffer/extra', 400),
+            ('GET', '/api/logs/', 400),
+            ('GET', '/api/logs/unknown', 404),
+            ('GET', '/api/logs/tx', 404),
+            ('GET', '/api/logs/sniffer?tail=0', 400),
+            ('GET', '/api/logs/sniffer?tail=-5', 400),
+            ('GET', '/api/logs/sniffer?tail=abc', 400),
+            ('POST', '/api/logs/sniffer', 405),
+        ]:
+            with self.subTest(method=method, path=path):
+                code, _, _ = self._req(method, path)
+                self.assertEqual(code, expected)
+
+    def test_logcap_wrapper_bounded_rotation_and_crash_loop_e2e(self):
+        logcap = ROOT / 'platform/rootfs/overlay/usr/sbin/w1700k-logcap'
+        self.assertTrue(logcap.is_file())
+        run_dir = self.tmp / 'run-esb'
+        run_dir.mkdir()
+        env = dict(
+            os.environ,
+            W1700K_LOG_DIR=str(self.logs_dir),
+            W1700K_LOG_MAX_BYTES='1024',
+            W1700K_LOGCAP_BACKOFF='0',
+        )
+
+        # 1) Intentional stop (hold file exists): rotates bounded logs at <=1024 B, restarts stays 0
+        (run_dir / 'hold').write_text('')
+        res = subprocess.run(
+            ['sh', str(logcap), 'esb', str(run_dir), '--',
+             'sh', '-c', 'i=0; while [ "$i" -lt 80 ]; do echo "esb-burst-line-$i 0123456789abcdef"; i=$((i+1)); done; echo "stderr-final" >&2'],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        log_cur = self.logs_dir / 'esb.log'
+        log_prev = self.logs_dir / 'esb.log.1'
+        self.assertTrue(log_cur.is_file())
+        self.assertTrue(log_prev.is_file())
+        self.assertLessEqual(log_cur.stat().st_size, 1024)
+        self.assertLessEqual(log_prev.stat().st_size, 1024)
+        self.assertFalse((self.logs_dir / 'esb.restarts').exists())
+        self.assertIn('stderr-final', log_cur.read_text())
+
+        # 2) Three rapid unexpected crashes (hold removed) -> live Hub reports crash_loop=True
+        (run_dir / 'hold').unlink()
+        for idx in range(3):
+            c_res = subprocess.run(
+                ['sh', str(logcap), 'esb', str(run_dir), '--',
+                 'sh', '-c', f'echo "crash-run-{idx} mac=11:22:33:44:55:66" >&2; exit 7'],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            self.assertEqual(c_res.returncode, 7)
+
+        st, _, raw = self._req('GET', '/api/services')
+        self.assertEqual(st, 200)
+        esb_svc = {s['id']: s for s in json.loads(raw)['services']}['esb']
+        self.assertEqual(esb_svc['restarts'], 3)
+        self.assertTrue(esb_svc['crash_loop'])
+
+        st, _, raw = self._req('GET', '/api/logs/esb?tail=20')
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertEqual(d['restarts'], 3)
+        self.assertEqual(d['last_code'], 7)
+        self.assertTrue(d['crash_loop'])
+        joined = '\n'.join(d['lines'])
+        self.assertIn('crash-run-2', joined)
+        self.assertIn('XX:XX:XX:XX:XX:XX', joined)
+        self.assertNotIn('11:22:33:44:55:66', joined)
+
+        # 3) Non-writable log dir falls back gracefully without failing daemon startup
+        ro_env = dict(env, W1700K_LOG_DIR='/proc/nonexistent-w1700k-log-dir')
+        fb = subprocess.run(
+            ['sh', str(logcap), 'esb', str(run_dir), '--', 'sh', '-c', 'echo fallback-ok'],
+            capture_output=True, text=True, env=ro_env, timeout=10,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertEqual(fb.stdout.strip(), 'fallback-ok')
 
 
 if __name__ == '__main__':

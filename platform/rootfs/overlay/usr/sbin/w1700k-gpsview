@@ -14,6 +14,7 @@ RUN=${W1700K_GPSVIEW_RUN:-/run/w1700k-gpsview}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-gpsd
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
 
 say() { echo "w1700k-gpsview: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -68,6 +69,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" gpsview "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

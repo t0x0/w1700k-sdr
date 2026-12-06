@@ -47,6 +47,8 @@ TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 TX_RUN=${W1700K_TX_RUN:-/run/w1700k-tx}
 HOLD=$RUN/hold
 DAEMON=w1700k-hubd
+LOGCAP=${W1700K_LOGCAP:-/usr/sbin/w1700k-logcap}
+LOG_DIR=${W1700K_LOG_DIR:-/run/w1700k-logs}
 
 say() { echo "w1700k-hub: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -97,6 +99,7 @@ arguments() {
 	settings
 	printf '%s\n' --listen "$listen" --port "$HUB_PORT" \
 		--state "$STATE" --status "$RUN/status.json" --net-iface "$export_if" \
+		--logs-dir "$LOG_DIR" \
 		--sniffer-script "$SNIFFER" --sniffer-run "$SNIFFER_RUN" --sniffer-port "$sniffer_port" \
 		--sigwatch-script "$SIGWATCH" --sigwatch-run "$SIGWATCH_RUN" --sigwatch-port "$sigwatch_port" \
 		--gpsview-script "$GPSVIEW" --gpsview-run "$GPSVIEW_RUN" --gpsview-port "$gpsview_port" --gpsview-raw-port "$gpsview_raw_port" \
@@ -136,6 +139,7 @@ run() {
 	done <<LIST
 $(arguments)
 LIST
+	[ -x "$LOGCAP" ] && exec "$LOGCAP" hub "$RUN" -- "$DAEMON" "$@"
 	exec "$DAEMON" "$@"
 }
 

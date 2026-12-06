@@ -1,0 +1,187 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Bounded in-RAM service log ring & crash-loop restart tracker (zero NAND wear).
+#
+#   w1700k-logcap <service> <run_dir> -- <command> [args...]
+#
+# Captures stdout+stderr into /run/w1700k-logs/<service>.log, rotating to .log.1
+# at W1700K_LOG_MAX_BYTES (default 40960 B -> max 80 KiB/service, <1 MiB across
+# all services in /run tmpfs). Records unexpected exits (when <run_dir>/hold is
+# absent) in /run/w1700k-logs/<service>.restarts for Hub crash-loop visibility.
+# Falls back to plain `exec` if the log directory is not writable so daemon
+# startup is never blocked.
+set -u
+
+LOG_DIR=${W1700K_LOG_DIR:-/run/w1700k-logs}
+MAX_BYTES=${W1700K_LOG_MAX_BYTES:-40960}
+BACKOFF=${W1700K_LOGCAP_BACKOFF:-1}
+
+case $MAX_BYTES in
+''|*[!0-9]*) MAX_BYTES=40960 ;;
+esac
+[ "$MAX_BYTES" -ge 1024 ] 2>/dev/null || MAX_BYTES=40960
+
+case $BACKOFF in
+''|*[!0-9]*) BACKOFF=1 ;;
+esac
+
+if [ $# -lt 4 ] || [ "$3" != "--" ]; then
+	echo "usage: w1700k-logcap <service> <run_dir> -- <cmd> [args...]" >&2
+	exit 2
+fi
+
+SVC=$1
+RUN_DIR=$2
+shift 3
+
+case $SVC in
+sniffer|sigwatch|gpsview|elrs|esb|esb-video|droneid|spectrum|radar|sdr|hub|tx) ;;
+*)
+	echo "w1700k-logcap: unknown service '$SVC'" >&2
+	exit 2
+	;;
+esac
+
+if ! mkdir -p "$LOG_DIR" 2>/dev/null || [ ! -w "$LOG_DIR" ]; then
+	exec "$@"
+fi
+
+LOG_FILE=$LOG_DIR/$SVC.log
+RESTARTS_FILE=$LOG_DIR/$SVC.restarts
+FIFO=$LOG_DIR/.$SVC.pipe.$$
+
+file_size() {
+	if [ -f "$1" ]; then
+		sz=$(wc -c < "$1" 2>/dev/null) || sz=0
+		for w in $sz; do sz=$w; break; done
+		case $sz in ''|*[!0-9]*) sz=0 ;; esac
+		printf '%s' "$sz"
+	else
+		printf '0'
+	fi
+}
+
+rotate_stream() {
+	trap '' TERM INT HUP
+	lf=$1
+	max=$2
+	bytes=$(file_size "$lf")
+	exec 3>>"$lf" 2>/dev/null || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((${#line} + 1))
+		if [ "$n" -gt "$max" ]; then
+			line=$(printf '%s' "$line" | dd bs=1 count=$((max - 1)) 2>/dev/null)
+			n=$((${#line} + 1))
+		fi
+		if [ $((bytes + n)) -gt "$max" ] && [ "$bytes" -gt 0 ]; then
+			exec 3>&-
+			mv -f "$lf" "${lf}.1" 2>/dev/null || true
+			: > "$lf" 2>/dev/null || true
+			exec 3>>"$lf" 2>/dev/null || return 0
+			bytes=0
+		fi
+		printf '%s\n' "$line" >&3 2>/dev/null || true
+		bytes=$((bytes + n))
+	done
+	exec 3>&-
+}
+
+append_line() {
+	lf=$1
+	max=$2
+	msg=$3
+	bytes=$(file_size "$lf")
+	n=$((${#msg} + 1))
+	if [ $((bytes + n)) -gt "$max" ] && [ "$bytes" -gt 0 ]; then
+		mv -f "$lf" "${lf}.1" 2>/dev/null || true
+		: > "$lf" 2>/dev/null || true
+	fi
+	printf '%s\n' "$msg" >> "$lf" 2>/dev/null || true
+}
+
+record_restart() {
+	exit_rc=$1
+	count=0
+	timestamps=
+	if [ -r "$RESTARTS_FILE" ]; then
+		while IFS='=' read -r k v; do
+			case $k in
+			count)
+				case $v in ''|*[!0-9]*) ;; *) count=$v ;; esac
+				;;
+			timestamps)
+				timestamps=$v
+				;;
+			esac
+		done < "$RESTARTS_FILE"
+	fi
+	count=$((count + 1))
+	now=$(date +%s 2>/dev/null || echo 0)
+	case $now in ''|*[!0-9]*) now=0 ;; esac
+
+	new_ts=
+	old_ifs=$IFS
+	IFS=','
+	set -f
+	set --
+	for t in $timestamps; do
+		case $t in ''|*[!0-9]*) continue ;; esac
+		set -- "$@" "$t"
+	done
+	while [ $# -gt 15 ]; do
+		shift
+	done
+	for t in "$@"; do
+		new_ts="${new_ts:+$new_ts,}$t"
+	done
+	new_ts="${new_ts:+$new_ts,}$now"
+	set +f
+	IFS=$old_ifs
+
+	tmp="$RESTARTS_FILE.tmp.$$"
+	if printf 'count=%s\nlast_exit=%s\nlast_code=%s\ntimestamps=%s\n' \
+		"$count" "$now" "$exit_rc" "$new_ts" > "$tmp" 2>/dev/null; then
+		mv -f "$tmp" "$RESTARTS_FILE" 2>/dev/null || rm -f "$tmp"
+	else
+		rm -f "$tmp"
+	fi
+	append_line "$LOG_FILE" "$MAX_BYTES" "[logcap] $SVC exited (status=$exit_rc, restarts=$count)"
+}
+
+rm -f "$FIFO"
+if ! mkfifo -m 600 "$FIFO" 2>/dev/null; then
+	exec "$@"
+fi
+
+child_pid=
+forward_sig() {
+	if [ -n "$child_pid" ]; then
+		kill -TERM "$child_pid" 2>/dev/null || true
+	fi
+}
+trap forward_sig TERM INT HUP
+
+rotate_stream "$LOG_FILE" "$MAX_BYTES" < "$FIFO" &
+rot_pid=$!
+
+"$@" > "$FIFO" 2>&1 &
+child_pid=$!
+
+rc=0
+while :; do
+	wait "$child_pid"
+	rc=$?
+	kill -0 "$child_pid" 2>/dev/null || break
+done
+
+wait "$rot_pid" 2>/dev/null || true
+rm -f "$FIFO"
+
+if [ ! -e "$RUN_DIR/hold" ]; then
+	record_restart "$rc"
+	if [ "$BACKOFF" -gt 0 ]; then
+		sleep "$BACKOFF" 2>/dev/null || true
+	fi
+fi
+
+exit "$rc"

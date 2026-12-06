@@ -135,6 +135,33 @@ canvas.wf {
   border-bottom: 1px solid #7f1d1d; font-family: var(--mono); font-size: 12px;
 }
 .err-banner.show { display: block; }
+.handoff-bar {
+  display: none; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  padding: 10px 14px; background: #0c1929; border: 1px solid #1e40af;
+  border-radius: 10px; box-shadow: 0 4px 18px rgba(0,0,0,0.45);
+}
+.handoff-bar.show { display: flex; }
+.handoff-title {
+  font-family: var(--mono); font-size: 12px; font-weight: 700; color: #7dd3fc;
+  margin-right: 4px;
+}
+.handoff-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.handoff-btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.handoff-btn {
+  background: #142238; color: #e0f2fe; border: 1px solid #2b4c7e;
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600;
+  cursor: pointer; transition: all 0.12s ease;
+}
+.handoff-btn:hover:not(:disabled) { border-color: var(--accent); background: #173459; }
+.handoff-btn:disabled { opacity: 0.55; cursor: wait; }
+.handoff-btn.primary { border-color: #0284c7; background: #0c3352; }
+.handoff-status { font-family: var(--mono); font-size: 11px; color: #fde68a; }
+.handoff-close {
+  margin-left: auto; background: transparent; color: var(--muted);
+  border: 1px solid #2b384e; border-radius: 6px; padding: 3px 8px;
+  font-size: 12px; cursor: pointer;
+}
+.handoff-close:hover { color: var(--text); border-color: #4b6182; }
 </style>
 </head>
 <body>
@@ -222,7 +249,15 @@ canvas.wf {
   </div>
 </div>
 
-<main id="cards"></main>
+<main id="cards">
+  <div id="handoffBar" class="handoff-bar" role="region" aria-label="Click-to-Demodulate Handoff">
+    <span id="handoffTitle" class="handoff-title">Inspect / Demodulate</span>
+    <span id="handoffMeta" class="handoff-meta"></span>
+    <div id="handoffBtns" class="handoff-btns"></div>
+    <span id="handoffStatus" class="handoff-status"></span>
+    <button id="handoffClose" class="handoff-close" type="button" title="Dismiss (Esc)">×</button>
+  </div>
+</main>
 
 <script>
 (() => {
@@ -335,36 +370,231 @@ canvas.wf {
     ctx.putImageData(img, 0, 0);
   }
 
-  /* Per-band DOM & rendering state */
+  /* Click-to-Demodulate frequency -> contextual service classifier */
+  function classifyHandoffTargets(freqMhz) {
+    const f = Number(freqMhz);
+    if (!Number.isFinite(f)) return null;
+    const loHz = String(Math.round(f * 1e6));
+    if (f >= 2400 && f <= 2484) {
+      const rch = f >= 2479 ? 14 : Math.max(1, Math.min(13, Math.round((f - 2407) / 5)));
+      return {
+        band: '2g4',
+        label: '2.4 GHz ISM',
+        targets: [
+          { service: 'sniffer', label: 'Wi-Fi Sniffer', overrides: { SNIFFER_CHANNELS: f >= 2479 ? '1-14' : '1-13' } },
+          { service: 'elrs',    label: 'ELRS 2.4G',     overrides: {} },
+          { service: 'esb',     label: 'ESB (Wide 320M)', overrides: { ESB_BAND_MODE: 'wide' }, primary: true },
+          { service: 'droneid', label: 'DroneID 2.4G',  overrides: { DRONEID_BAND: '0' } },
+          { service: 'radar',   label: 'Radar 2.4G (Ch ' + rch + ')', overrides: { RADAR_BAND: '2g4', RADAR_CHANNEL: String(rch) } },
+          { service: 'sdr',     label: 'Wideband SDR',  overrides: { SDR_BAND: '0', SDR_LO: loHz } },
+        ],
+      };
+    }
+    if (f > 2484 && f <= 2525) {
+      return {
+        band: '2g4',
+        label: '2.4 GHz Above-ISM (OOB)',
+        targets: [
+          { service: 'esb', label: 'ESB (OOB 80M)',   overrides: { ESB_BAND_MODE: 'oob' }, primary: true },
+          { service: 'esb', label: 'ESB (Wide 320M)', overrides: { ESB_BAND_MODE: 'wide' } },
+          { service: 'sdr', label: 'Wideband SDR',    overrides: { SDR_BAND: '0', SDR_LO: loHz } },
+        ],
+      };
+    }
+    if (f >= 2350 && f < 2400) {
+      return {
+        band: '2g4',
+        label: 'Below-ISM 2.4 GHz',
+        targets: [
+          { service: 'esb', label: 'ESB (Wide 320M)', overrides: { ESB_BAND_MODE: 'wide' }, primary: true },
+          { service: 'sdr', label: 'Wideband SDR',    overrides: { SDR_BAND: '0', SDR_LO: loHz } },
+        ],
+      };
+    }
+    if (f >= 5150 && f <= 5895) {
+      const rch = Math.max(36, Math.min(177, Math.round((f - 5000) / 5)));
+      return {
+        band: '5g',
+        label: '5 GHz UNII',
+        targets: [
+          { service: 'sniffer', label: 'Wi-Fi Sniffer', overrides: { SNIFFER_TRIBAND: '1' } },
+          { service: 'droneid', label: 'DroneID 5.8G',  overrides: { DRONEID_BAND: '1' }, primary: true },
+          { service: 'radar',   label: 'Radar 5G (Ch ' + rch + ')', overrides: { RADAR_BAND: '5g', RADAR_CHANNEL: String(rch) } },
+          { service: 'sdr',     label: 'Wideband SDR',  overrides: { SDR_BAND: '1', SDR_LO: loHz } },
+        ],
+      };
+    }
+    if (f >= 5925 && f <= 7125) {
+      const rch = Math.max(1, Math.min(233, Math.round((f - 5950) / 5)));
+      return {
+        band: '6g',
+        label: '6 GHz Wi-Fi 6E/7',
+        targets: [
+          { service: 'sniffer', label: 'Wi-Fi Sniffer (6G)', overrides: { SNIFFER_TRIBAND: '1' }, primary: true },
+          { service: 'radar',   label: 'Radar 6G (Ch ' + rch + ')', overrides: { RADAR_BAND: '6g', RADAR_CHANNEL: String(rch) } },
+          { service: 'sdr',     label: 'Wideband SDR',       overrides: { SDR_BAND: '2', SDR_LO: loHz } },
+        ],
+      };
+    }
+    return null;
+  }
+
+  function handoffEndpoint(loc) {
+    const l = loc || location;
+    if (l.pathname && l.pathname.startsWith('/svc/')) return '../../api/handoff';
+    return (l.protocol || 'http:') + '//' + (l.hostname || '10.77.0.1') + '/api/handoff';
+  }
+
+  function handoffNavUrl(resp, loc) {
+    const l = loc || location;
+    if (l.pathname && l.pathname.startsWith('/svc/')) {
+      return (resp && resp.redirect_url) ? resp.redirect_url : '/';
+    }
+    const base = (l.protocol || 'http:') + '//' + (l.hostname || '10.77.0.1');
+    if (resp && resp.spa_port && Number(resp.spa_port) > 0) {
+      return base + ':' + Number(resp.spa_port) + '/';
+    }
+    return base + '/';
+  }
+
+  if (typeof window !== 'undefined') {
+    window.__W1700K_HANDOFF__ = { classifyHandoffTargets, handoffEndpoint, handoffNavUrl };
+  }
+
+  let handoffBusy = false;
+
+  function clearHandoff() {
+    $('handoffBar').classList.remove('show');
+    $('handoffStatus').textContent = '';
+    for (const v of views) {
+      if (v.selectedFrac >= 0) {
+        v.selectedFrac = -1;
+        drawSpectrum(v);
+      }
+    }
+  }
+
+  async function triggerHandoff(freqMhz, band, target) {
+    if (handoffBusy) return;
+    handoffBusy = true;
+    showErr('');
+    $('handoffStatus').textContent = 'Switching radio to ' + target.label + '…';
+    const btns = $('handoffBtns').querySelectorAll('button');
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      const payload = {
+        service: target.service,
+        freq_mhz: Number(freqMhz.toFixed(3)),
+        band,
+        overrides: target.overrides || {},
+      };
+      const r = await fetch(handoffEndpoint(location), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const raw = await r.text();
+      let j = {};
+      try { j = JSON.parse(raw); } catch {}
+      if (!r.ok || !j.ok) {
+        throw new Error((j && j.error) ? j.error : ('HTTP ' + r.status));
+      }
+      $('handoffStatus').textContent = 'Opening ' + target.label + '…';
+      location.href = handoffNavUrl(j, location);
+    } catch (e) {
+      $('handoffStatus').textContent = '';
+      showErr('Handoff to ' + target.label + ' failed: ' + (e && e.message ? e.message : String(e)));
+      btns.forEach((b) => { b.disabled = false; });
+      handoffBusy = false;
+    }
+  }
+
+  function openHandoffPopover(v, frac) {
+    for (const ov of views) {
+      if (ov !== v && ov.selectedFrac >= 0) {
+        ov.selectedFrac = -1;
+        drawSpectrum(ov);
+      }
+    }
+    v.selectedFrac = frac;
+    drawSpectrum(v);
+    const freqMhz = v.meta.start + (v.meta.stop - v.meta.start) * frac;
+    const plan = classifyHandoffTargets(freqMhz);
+    if (!plan) return;
+    const ch = v.meta.labelOf(freqMhz);
+    let dbTxt = '';
+    if (v.cur) {
+      const idx = Math.min(v.cur.length - 1, Math.floor(frac * v.cur.length));
+      dbTxt = ' · ' + v.cur[idx].toFixed(1) + ' dBFS';
+    }
+    $('handoffTitle').textContent = 'Inspect / Demodulate at ' + freqMhz.toFixed(1) + ' MHz';
+    $('handoffMeta').textContent = plan.label + (ch ? (' · ' + ch) : '') + dbTxt;
+    $('handoffStatus').textContent = '';
+    const wrap = $('handoffBtns');
+    wrap.replaceChildren();
+    for (const tgt of plan.targets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'handoff-btn' + (tgt.primary ? ' primary' : '');
+      b.textContent = tgt.label;
+      b.disabled = handoffBusy;
+      b.addEventListener('click', () => triggerHandoff(freqMhz, plan.band, tgt));
+      wrap.appendChild(b);
+    }
+    $('handoffBar').classList.add('show');
+  }
+
+  $('handoffClose').addEventListener('click', clearHandoff);
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') clearHandoff();
+  });
+
+  function mkEl(tag, cls, txt) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt !== undefined) n.textContent = txt;
+    return n;
+  }
+
+  function mkMetric(label, valCls, initTxt, extraCls) {
+    const sp = mkEl('span', extraCls ? ('metric ' + extraCls) : 'metric');
+    sp.appendChild(document.createTextNode(label + ' '));
+    const b = mkEl('b', valCls, initTxt);
+    sp.appendChild(b);
+    return { wrap: sp, val: b };
+  }
+
+  /* Per-band DOM & rendering state (strictly safe DOM APIs) */
   const views = BAND_META.map((m) => {
-    const el = document.createElement('section');
-    el.className = 'card';
+    const el = mkEl('section', 'card');
     el.style.display = (state.bands_mask & m.bit) ? '' : 'none';
-    const ticks = [];
+
+    const hdr = mkEl('div', 'card-hdr');
+    hdr.appendChild(mkEl('span', 'card-title', m.title));
+    hdr.appendChild(mkEl('span', 'card-range', m.range));
+    const mPeak = mkMetric('Peak', 'm-peak', '--');
+    const mFloor = mkMetric('Floor', 'm-floor', '--');
+    const mOcc = mkMetric('Usage', 'm-occ', '--', 'occ');
+    const mBins = mkMetric('Bins', 'm-bins', String(m.bins));
+    const mMs = mkMetric('Sweep', 'm-ms', '--');
+    const elCursor = mkEl('span', 'cursor-readout', 'Hover to inspect · Click to demodulate');
+    hdr.append(mPeak.wrap, mFloor.wrap, mOcc.wrap, mBins.wrap, mMs.wrap, elCursor);
+
+    const plots = mkEl('div', 'plots');
+    const specCv = mkEl('canvas', 'spec');
+    specCv.width = 900; specCv.height = 156;
+    const wfCv = mkEl('canvas', 'wf');
+    wfCv.width = m.bins; wfCv.height = WF_ROWS;
+    plots.append(specCv, wfCv);
+
+    const axis = mkEl('div', 'axis');
     for (let i = 0; i <= 6; i++) {
       const f = m.start + (m.stop - m.start) * (i / 6);
-      ticks.push(`<span>${f.toFixed(0)} MHz</span>`);
+      axis.appendChild(mkEl('span', '', f.toFixed(0) + ' MHz'));
     }
-    el.innerHTML = `
-      <div class="card-hdr">
-        <span class="card-title">${m.title}</span>
-        <span class="card-range">${m.range}</span>
-        <span class="metric">Peak <b class="m-peak">--</b></span>
-        <span class="metric">Floor <b class="m-floor">--</b></span>
-        <span class="metric occ">Usage <b class="m-occ">--</b></span>
-        <span class="metric">Bins <b class="m-bins">${m.bins}</b></span>
-        <span class="metric">Sweep <b class="m-ms">--</b></span>
-        <span class="cursor-readout">Hover to inspect</span>
-      </div>
-      <div class="plots">
-        <canvas class="spec" width="900" height="156"></canvas>
-        <canvas class="wf" width="${m.bins}" height="${WF_ROWS}"></canvas>
-      </div>
-      <div class="axis">${ticks.join('')}</div>
-    `;
+
+    el.append(hdr, plots, axis);
     $('cards').appendChild(el);
-    const specCv = el.querySelector('canvas.spec');
-    const wfCv = el.querySelector('canvas.wf');
     const specCtx = specCv.getContext('2d', {alpha: false});
     const wfCtx = wfCv.getContext('2d', {alpha: false, willReadFrequently: false});
     wfCtx.fillStyle = '#000';
@@ -379,33 +609,41 @@ canvas.wf {
       wfRowImg: wfCtx.createImageData(m.bins, 1),
       wfPending: [],
       qBuf: new Uint8Array(1280),
-      elPeak: el.querySelector('.m-peak'),
-      elFloor: el.querySelector('.m-floor'),
-      elOcc: el.querySelector('.m-occ'),
-      elBins: el.querySelector('.m-bins'),
-      elMs: el.querySelector('.m-ms'),
-      elCursor: el.querySelector('.cursor-readout'),
+      elPeak: mPeak.val,
+      elFloor: mFloor.val,
+      elOcc: mOcc.val,
+      elBins: mBins.val,
+      elMs: mMs.val,
+      elCursor,
       cur: null, smooth: null, peak: null,
-      hoverFrac: -1, lastFloor: -95, lastPeak: -30,
+      hoverFrac: -1, selectedFrac: -1, lastFloor: -95, lastPeak: -30,
       lastOcc: 0, lastMs: 0, lastBins: m.bins, lastFft: 256,
       lastDomMs: 0, dirty: false
     };
 
-    const onMove = (ev) => {
+    const fracFromEvent = (ev) => {
       const r = ev.target.getBoundingClientRect();
-      v.hoverFrac = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+      return Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+    };
+    const onMove = (ev) => {
+      v.hoverFrac = fracFromEvent(ev);
       updateCursor(v);
       drawSpectrum(v);
     };
     const onLeave = () => {
       v.hoverFrac = -1;
-      v.elCursor.textContent = 'Hover to inspect';
+      v.elCursor.textContent = 'Hover to inspect · Click to demodulate';
       drawSpectrum(v);
+    };
+    const onClick = (ev) => {
+      openHandoffPopover(v, fracFromEvent(ev));
     };
     specCv.addEventListener('mousemove', onMove);
     wfCv.addEventListener('mousemove', onMove);
     specCv.addEventListener('mouseleave', onLeave);
     wfCv.addEventListener('mouseleave', onLeave);
+    specCv.addEventListener('click', onClick);
+    wfCv.addEventListener('click', onClick);
     return v;
   });
 
@@ -557,6 +795,12 @@ canvas.wf {
       ctx.stroke();
     }
 
+    if (v.selectedFrac >= 0) {
+      const sx = Math.round(v.selectedFrac * w) + 0.5;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, h); ctx.stroke();
+    }
     if (v.hoverFrac >= 0) {
       const x = Math.round(v.hoverFrac * w) + 0.5;
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';

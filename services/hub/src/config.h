@@ -44,6 +44,11 @@ const struct cfg_svc_spec *cfg_find_service(const char *svc_id);
 int cfg_validate_field(const struct cfg_field_spec *f, const char *val, char *err, size_t err_cap);
 int cfg_validate_kv(const char *svc_id, const char *key, const char *val, char *err, size_t err_cap);
 
+/* Parse a top-level JSON object field (e.g. "values" or "overrides") containing string/int/bool/null
+ * entries (strict, no escapes or control chars). Returns count >= 0, -2 if field absent, or -1 on error. */
+int cfg_parse_object_json(const char *body, const char *field_name, struct cfg_kv *out, size_t max_out,
+			  char *err, size_t err_cap);
+
 /* Parse a JSON body containing {"values":{"KEY":"VAL",...}} (strict string/int/bool values,
  * no escapes or control chars). Returns count >= 0, or -1 on parse error. */
 int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
@@ -58,6 +63,12 @@ int cfg_read_file(const struct cfg_svc_spec *spec, const char *path,
 int cfg_write_override_file(const struct cfg_svc_spec *spec, const char *run_dir,
 			    const struct cfg_kv *kvs, size_t nkvs,
 			    int *out_written, char *err, size_t err_cap);
+
+/* Strictly validate updates[0..nupdates-1], merge into existing <run_dir>/override.conf, and write
+ * atomically. Leaves existing file untouched on any validation error. Returns 0 on success, -1 on error. */
+int cfg_merge_and_write_override(const struct cfg_svc_spec *spec, const char *run_dir,
+				 const struct cfg_kv *updates, size_t nupdates,
+				 int *out_written, char *err, size_t err_cap);
 
 /* Format GET /api/config/<id> JSON payload into out[0..cap-1]. Returns length > 0 or 0 on overflow. */
 int cfg_build_json(const struct cfg_svc_spec *spec, const char *conf_dir,

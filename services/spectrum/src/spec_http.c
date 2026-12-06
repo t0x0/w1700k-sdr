@@ -382,14 +382,15 @@ static void handle_request(struct spec_http *s, int idx)
 		return;
 	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/status")) {
-		char body[HTTP_JSON_BUF_CAP];
-		int n = s->on_status ? s->on_status(s->cb_ctx, body, sizeof(body)) : -1;
+		char *body = malloc(HTTP_JSON_BUF_CAP);
+		int n = (body && s->on_status) ? s->on_status(s->cb_ctx, body, HTTP_JSON_BUF_CAP) : -1;
 
 		if (n > 0)
 			queue_static_resp(c, 200, "OK", "application/json", body, (size_t)n);
 		else
 			queue_static_resp(c, 500, "Internal Server Error", "application/json",
 					  "{\"error\":\"status failed\"}\n", 26);
+		free(body);
 		return;
 	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/events")) {

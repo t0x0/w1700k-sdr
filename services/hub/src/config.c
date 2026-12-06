@@ -427,10 +427,10 @@ static int parse_plain_json_str(const char **pp, char *out, size_t cap)
 	return 1;
 }
 
-int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
+int cfg_parse_object_json(const char *body, const char *field_name, struct cfg_kv *out, size_t max_out,
 			  char *err, size_t err_cap)
 {
-	if (!body || !out)
+	if (!body || !field_name || !out)
 		return -1;
 	const char *p = skip_ws(body);
 
@@ -441,7 +441,7 @@ int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
 	}
 	p = skip_ws(p + 1);
 
-	/* Find the "values" object at top level (allow {"values":{...}}). */
+	/* Find the target object field at top level (e.g. {"values":{...}} or {"overrides":{...}}). */
 	const char *vobj = NULL;
 
 	while (*p && *p != '}') {
@@ -459,10 +459,10 @@ int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
 			return -1;
 		}
 		p = skip_ws(p + 1);
-		if (strcmp(k, "values") == 0) {
+		if (strcmp(k, field_name) == 0) {
 			if (*p != '{') {
 				if (err && err_cap)
-					snprintf(err, err_cap, "values must be a JSON object");
+					snprintf(err, err_cap, "%s must be a JSON object", field_name);
 				return -1;
 			}
 			vobj = p;
@@ -511,11 +511,8 @@ int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
 		if (*p == ',')
 			p = skip_ws(p + 1);
 	}
-	if (!vobj) {
-		if (err && err_cap)
-			snprintf(err, err_cap, "expected JSON object with 'values'");
-		return -1;
-	}
+	if (!vobj)
+		return -2;
 
 	p = skip_ws(vobj + 1);
 	size_t count = 0;
@@ -575,21 +572,34 @@ int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
 			p = skip_ws(p + 1);
 			if (*p == '}') {
 				if (err && err_cap)
-					snprintf(err, err_cap, "trailing comma in values");
+					snprintf(err, err_cap, "trailing comma in %s", field_name);
 				return -1;
 			}
 		} else if (*p != '}') {
 			if (err && err_cap)
-				snprintf(err, err_cap, "expected ',' or '}' in values");
+				snprintf(err, err_cap, "expected ',' or '}' in %s", field_name);
 			return -1;
 		}
 	}
 	if (*p != '}') {
 		if (err && err_cap)
-			snprintf(err, err_cap, "unterminated values object");
+			snprintf(err, err_cap, "unterminated %s object", field_name);
 		return -1;
 	}
 	return (int)count;
+}
+
+int cfg_parse_values_json(const char *body, struct cfg_kv *out, size_t max_out,
+			  char *err, size_t err_cap)
+{
+	int rc = cfg_parse_object_json(body, "values", out, max_out, err, err_cap);
+
+	if (rc == -2) {
+		if (err && err_cap)
+			snprintf(err, err_cap, "expected JSON object with 'values'");
+		return -1;
+	}
+	return rc;
 }
 
 /* ---- Reading & atomically writing whitelisted conf/override files ---------------------------- */
@@ -750,6 +760,53 @@ int cfg_write_override_file(const struct cfg_svc_spec *spec, const char *run_dir
 			snprintf(err, err_cap, "cannot write override.conf");
 		return -1;
 	}
+	return 0;
+}
+
+int cfg_merge_and_write_override(const struct cfg_svc_spec *spec, const char *run_dir,
+				 const struct cfg_kv *updates, size_t nupdates,
+				 int *out_written, char *err, size_t err_cap)
+{
+	if (!spec || !run_dir)
+		return -1;
+	/* Strictly validate every requested update BEFORE reading or touching disk. */
+	for (size_t i = 0; i < nupdates; i++) {
+		const struct cfg_field_spec *f = find_field(spec, updates[i].key);
+
+		if (!f) {
+			if (err && err_cap)
+				snprintf(err, err_cap, "unknown or disallowed key '%s' for %s",
+					 updates[i].key, spec->svc_id);
+			return -1;
+		}
+		if (cfg_validate_field(f, updates[i].val, err, err_cap) != 0)
+			return -1;
+	}
+	if (nupdates == 0) {
+		if (out_written)
+			*out_written = 0;
+		return 0;
+	}
+
+	char path[512];
+	struct cfg_kv merged[32];
+	size_t nmerged = 0;
+
+	if (snprintf(path, sizeof(path), "%s/override.conf", run_dir) < (int)sizeof(path)) {
+		int existing = cfg_read_file(spec, path, merged, 32);
+
+		if (existing > 0)
+			nmerged = (size_t)existing;
+	}
+	for (size_t i = 0; i < nupdates; i++)
+		upsert_kv(merged, &nmerged, 32, updates[i].key, updates[i].val);
+
+	int total_written = 0;
+
+	if (cfg_write_override_file(spec, run_dir, merged, nmerged, &total_written, err, err_cap) != 0)
+		return -1;
+	if (out_written)
+		*out_written = (int)nupdates;
 	return 0;
 }
 

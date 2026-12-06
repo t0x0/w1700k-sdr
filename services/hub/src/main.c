@@ -156,6 +156,13 @@ struct action_job {
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
 	int is_ota;		/* 1 when running system-update confirm */
 	int is_override;	/* 1 when running w1700k-overrides save|clear <svc> [path] */
+	int is_handoff;		/* 1 when spawned by POST /api/handoff */
+	int handoff_have_freq;
+	double handoff_freq_mhz;
+	char handoff_band[8];
+	int handoff_overrides_written;
+	char handoff_redirect[64];
+	int handoff_spa_port;
 	int svc_idx;		/* single service index, or current index in all-stop */
 	const char *cmd;	/* "start", "stop", "on", "off", "confirm", "save", or "clear" */
 	const char *arg2;	/* optional second arg (e.g. "--keep" or service id) */
@@ -427,6 +434,25 @@ static int json_get_i64(const char *body, const char *key, int64_t *out)
 	if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
 		return 0;
 	*out = (int64_t)v;
+	return 1;
+}
+
+static int json_get_double(const char *body, const char *key, double *out)
+{
+	const char *p = json_find_val(body, key);
+
+	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
+		return 0;
+	char *end = NULL;
+
+	errno = 0;
+	double v = strtod(p, &end);
+
+	if (end == p || errno == ERANGE || v != v || v > 1e15 || v < -1e15)
+		return 0;
+	if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+		return 0;
+	*out = v;
 	return 1;
 }
 
@@ -887,6 +913,21 @@ static void job_finish(struct hub_server *h)
 	sb_put_json_str(&sb, svc_name);
 	sb_puts(&sb, ",\"action\":");
 	sb_put_json_str(&sb, j->cmd);
+	if (j->is_handoff) {
+		if (j->handoff_have_freq)
+			sb_printf(&sb, ",\"freq_mhz\":%.3f", j->handoff_freq_mhz);
+		else
+			sb_puts(&sb, ",\"freq_mhz\":null");
+		sb_puts(&sb, ",\"band\":");
+		if (j->handoff_band[0])
+			sb_put_json_str(&sb, j->handoff_band);
+		else
+			sb_puts(&sb, "null");
+		sb_printf(&sb, ",\"overrides_written\":%d,\"redirect_url\":",
+			  j->handoff_overrides_written);
+		sb_put_json_str(&sb, j->handoff_redirect);
+		sb_printf(&sb, ",\"spa_port\":%d", j->handoff_spa_port);
+	}
 	sb_printf(&sb, ",\"exit_code\":%d,\"output\":", rc);
 	sb_put_json_str(&sb, out_text);
 	sb_puts(&sb, "}\n");
@@ -2127,7 +2168,34 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		return;
 	}
 
-	if (idx == SVC_SDR && is_start) {
+	int has_overrides_obj = (json_find_val(body, "overrides") != NULL);
+
+	if (has_overrides_obj && is_start) {
+		if (idx == SVC_TX) {
+			const char *err = "{\"ok\":false,\"error\":\"overrides object is not permitted for tx\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		const struct cfg_svc_spec *spec = cfg_find_service(h->cfg.svcs[idx].id);
+		struct cfg_kv kvs[16];
+		char oerr[160] = "";
+		int nkvs = spec ? cfg_parse_object_json(body, "overrides", kvs, 16, oerr, sizeof(oerr)) : -1;
+
+		if (!spec || nkvs < 0 ||
+		    cfg_merge_and_write_override(spec, h->cfg.svcs[idx].run_dir, kvs, (size_t)nkvs,
+						 NULL, oerr, sizeof(oerr)) != 0) {
+			char resp[256];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, oerr[0] ? oerr : "invalid service overrides");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+	} else if (idx == SVC_SDR && is_start) {
 		char oerr[128] = "";
 
 		if (write_sdr_override(h->cfg.svcs[SVC_SDR].run_dir, body, oerr, sizeof(oerr)) != 0) {
@@ -2189,6 +2257,298 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	h->job.is_all = 0;
 	h->job.svc_idx = idx;
 	h->job.cmd = is_start ? "start" : "stop";
+	h->job.pid = -1;
+	h->job.pipe_fd = -1;
+	c->mode = CLI_WAIT_ACTION;
+	c->mode_start_ms = now_ms();
+	job_spawn_step(h);
+}
+
+/* ---- Spectrum-to-Service Click-to-Demodulate Handoff (POST /api/handoff) --------------------- */
+
+static int handoff_band_from_freq(double freq_mhz, int *out_band_idx, const char **out_band_str)
+{
+	if (freq_mhz >= 2080.0 && freq_mhz <= 2750.0) {
+		*out_band_idx = 0;
+		*out_band_str = "2g4";
+		return 0;
+	}
+	if (freq_mhz >= 4650.0 && freq_mhz <= 5925.0) {
+		*out_band_idx = 1;
+		*out_band_str = "5g";
+		return 0;
+	}
+	if (freq_mhz > 5925.0 && freq_mhz <= 7580.0) {
+		*out_band_idx = 2;
+		*out_band_str = "6g";
+		return 0;
+	}
+	return -1;
+}
+
+static int handoff_parse_band(const char *s, int *out_band_idx, const char **out_band_str)
+{
+	if (!s || !*s)
+		return -1;
+	if (!strcmp(s, "2g4") || !strcmp(s, "0")) {
+		*out_band_idx = 0;
+		*out_band_str = "2g4";
+		return 0;
+	}
+	if (!strcmp(s, "5g") || !strcmp(s, "1")) {
+		*out_band_idx = 1;
+		*out_band_str = "5g";
+		return 0;
+	}
+	if (!strcmp(s, "6g") || !strcmp(s, "2")) {
+		*out_band_idx = 2;
+		*out_band_str = "6g";
+		return 0;
+	}
+	return -1;
+}
+
+static void handoff_upsert_kv(struct cfg_kv *kvs, size_t *nkvs, size_t cap,
+			      const char *key, const char *val)
+{
+	for (size_t i = 0; i < *nkvs; i++) {
+		if (strcmp(kvs[i].key, key) == 0) {
+			snprintf(kvs[i].val, sizeof(kvs[i].val), "%s", val);
+			return;
+		}
+	}
+	if (*nkvs < cap) {
+		snprintf(kvs[*nkvs].key, sizeof(kvs[*nkvs].key), "%s", key);
+		snprintf(kvs[*nkvs].val, sizeof(kvs[*nkvs].val), "%s", val);
+		(*nkvs)++;
+	}
+}
+
+static void handle_handoff(struct hub_server *h, int cidx, const char *body)
+{
+	struct http_client *c = &h->clients[cidx];
+	char svc[32] = "", band_in[16] = "";
+
+	if (h->job.active) {
+		const char *err = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (!json_get_str(body, "service", svc, sizeof(svc)) || !svc[0]) {
+		const char *err = "{\"ok\":false,\"error\":\"expected JSON with service\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (strcmp(svc, "tx") == 0) {
+		const char *err = "{\"ok\":false,\"error\":\"tx handoff is not permitted\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	int idx = -1;
+
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		if (strcmp(svc, h->cfg.svcs[i].id) == 0) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0 || idx == SVC_TX || idx == SVC_GPSVIEW) {
+		const char *err = "{\"ok\":false,\"error\":\"unsupported handoff service\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	const struct cfg_svc_spec *spec = cfg_find_service(h->cfg.svcs[idx].id);
+
+	if (!spec) {
+		const char *err = "{\"ok\":false,\"error\":\"service has no validated config schema\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	int have_freq = 0, band_idx = -1;
+	double freq_mhz = 0.0;
+	const char *band_str = "";
+
+	if (json_find_val(body, "freq_mhz") != NULL) {
+		if (!json_get_double(body, "freq_mhz", &freq_mhz) ||
+		    handoff_band_from_freq(freq_mhz, &band_idx, &band_str) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"freq_mhz out of supported MT7996 ranges (2080-2750, 4650-5925, 5925-7580 MHz)\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		have_freq = 1;
+	}
+	if (json_find_val(body, "band") != NULL) {
+		int req_bidx = -1;
+		const char *req_bstr = "";
+
+		if (!json_get_str(body, "band", band_in, sizeof(band_in)) ||
+		    handoff_parse_band(band_in, &req_bidx, &req_bstr) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"band must be 2g4, 5g, or 6g\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		if (have_freq && req_bidx != band_idx) {
+			const char *err = "{\"ok\":false,\"error\":\"band does not match freq_mhz\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		band_idx = req_bidx;
+		band_str = req_bstr;
+	}
+
+	/* Enforce service RF band compatibility before writing any overrides. */
+	if (band_idx >= 0) {
+		if ((idx == SVC_ELRS || idx == SVC_ESB || idx == SVC_ESB_VIDEO) && band_idx != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"service only supports 2.4 GHz band\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		if (idx == SVC_DRONEID && band_idx == 2) {
+			const char *err = "{\"ok\":false,\"error\":\"droneid supports 2.4 GHz and 5.8 GHz bands only\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+	}
+
+	/* Derive safe frequency/band defaults (preserving ESB_FILTER=320 unless explicitly overridden). */
+	struct cfg_kv kvs[16];
+	size_t nkvs = 0;
+	char vbuf[32];
+
+	if (idx == SVC_ESB && have_freq) {
+		if (freq_mhz >= 2484.0 && freq_mhz <= 2525.0)
+			handoff_upsert_kv(kvs, &nkvs, 16, "ESB_BAND_MODE", "oob");
+		else
+			handoff_upsert_kv(kvs, &nkvs, 16, "ESB_BAND_MODE", "wide");
+	} else if (idx == SVC_DRONEID && band_idx >= 0) {
+		snprintf(vbuf, sizeof(vbuf), "%d", band_idx == 1 ? 1 : 0);
+		handoff_upsert_kv(kvs, &nkvs, 16, "DRONEID_BAND", vbuf);
+	} else if (idx == SVC_RADAR && band_idx >= 0) {
+		handoff_upsert_kv(kvs, &nkvs, 16, "RADAR_BAND", band_str);
+		if (have_freq) {
+			int ch = 36;
+
+			if (band_idx == 0) {
+				if (freq_mhz >= 2479.0) {
+					ch = 14;
+				} else {
+					ch = (int)((freq_mhz - 2407.0) / 5.0 + 0.5);
+					if (ch < 1) ch = 1;
+					if (ch > 13) ch = 13;
+				}
+			} else if (band_idx == 1) {
+				ch = (int)((freq_mhz - 5000.0) / 5.0 + 0.5);
+				if (ch < 36) ch = 36;
+				if (ch > 177) ch = 177;
+			} else {
+				ch = (int)((freq_mhz - 5950.0) / 5.0 + 0.5);
+				if (ch < 1) ch = 1;
+				if (ch > 233) ch = 233;
+			}
+			snprintf(vbuf, sizeof(vbuf), "%d", ch);
+			handoff_upsert_kv(kvs, &nkvs, 16, "RADAR_CHANNEL", vbuf);
+		}
+	} else if (idx == SVC_SDR && band_idx >= 0) {
+		snprintf(vbuf, sizeof(vbuf), "%d", band_idx);
+		handoff_upsert_kv(kvs, &nkvs, 16, "SDR_BAND", vbuf);
+		if (have_freq) {
+			int64_t lo_hz = (int64_t)(freq_mhz * 1000000.0 + 0.5);
+
+			snprintf(vbuf, sizeof(vbuf), "%lld", (long long)lo_hz);
+			handoff_upsert_kv(kvs, &nkvs, 16, "SDR_LO", vbuf);
+		}
+	} else if (idx == SVC_SNIFFER && band_idx >= 0) {
+		if (band_idx == 1 || band_idx == 2)
+			handoff_upsert_kv(kvs, &nkvs, 16, "SNIFFER_TRIBAND", "1");
+		else if (have_freq && freq_mhz >= 2479.0)
+			handoff_upsert_kv(kvs, &nkvs, 16, "SNIFFER_CHANNELS", "1-14");
+	}
+
+	/* Parse and overlay any explicit validated caller overrides. */
+	struct cfg_kv explicit_kvs[16];
+	char oerr[160] = "";
+	int nexp = cfg_parse_object_json(body, "overrides", explicit_kvs, 16, oerr, sizeof(oerr));
+
+	if (nexp == -1) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, oerr[0] ? oerr : "invalid overrides object");
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return;
+	}
+	if (nexp > 0) {
+		for (int i = 0; i < nexp; i++) {
+			if (cfg_validate_kv(spec->svc_id, explicit_kvs[i].key, explicit_kvs[i].val,
+					    oerr, sizeof(oerr)) != 0) {
+				char resp[256];
+				struct sb sb;
+
+				sb_init(&sb, resp, sizeof(resp));
+				sb_puts(&sb, "{\"ok\":false,\"error\":");
+				sb_put_json_str(&sb, oerr[0] ? oerr : "invalid override values");
+				sb_puts(&sb, "}\n");
+				set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+				return;
+			}
+		}
+		for (int i = 0; i < nexp; i++)
+			handoff_upsert_kv(kvs, &nkvs, 16, explicit_kvs[i].key, explicit_kvs[i].val);
+	}
+
+	if (!h->cfg.svcs[idx].script || access(h->cfg.svcs[idx].script, X_OK) != 0) {
+		const char *err = "{\"ok\":false,\"error\":\"target service script is not installed\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	int written = 0;
+
+	if (nkvs > 0 &&
+	    cfg_merge_and_write_override(spec, h->cfg.svcs[idx].run_dir, kvs, nkvs,
+					 &written, oerr, sizeof(oerr)) != 0) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, oerr[0] ? oerr : "invalid override values");
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return;
+	}
+
+	memset(&h->job, 0, sizeof(h->job));
+	h->job.active = 1;
+	h->job.client_idx = cidx;
+	h->job.is_handoff = 1;
+	h->job.handoff_have_freq = have_freq;
+	h->job.handoff_freq_mhz = freq_mhz;
+	snprintf(h->job.handoff_band, sizeof(h->job.handoff_band), "%s", band_str);
+	h->job.handoff_overrides_written = written;
+	h->job.handoff_spa_port = h->cfg.svcs[idx].spa_port;
+	if (h->cfg.svcs[idx].spa_port > 0)
+		snprintf(h->job.handoff_redirect, sizeof(h->job.handoff_redirect), "/svc/%s/", h->cfg.svcs[idx].id);
+	else
+		snprintf(h->job.handoff_redirect, sizeof(h->job.handoff_redirect), "/");
+	h->job.svc_idx = idx;
+	h->job.cmd = "start";
 	h->job.pid = -1;
 	h->job.pipe_fd = -1;
 	c->mode = CLI_WAIT_ACTION;
@@ -3094,6 +3454,11 @@ static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 
 	if (!strcmp(method, "POST") && !strcmp(path, "/api/action")) {
 		handle_action(h, cidx, hdr_end + 4);
+		return;
+	}
+
+	if (!strcmp(method, "POST") && !strcmp(path, "/api/handoff")) {
+		handle_handoff(h, cidx, hdr_end + 4);
 		return;
 	}
 

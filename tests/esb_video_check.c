@@ -685,6 +685,20 @@ static uint8_t wire_seq_for_idx(uint8_t start_seq, int idx)
 	return (uint8_t)(1 + (((int)(start_seq - 1) + idx) % 254));
 }
 
+struct arq_notify_log {
+	int count;
+	uint64_t seqs[8];
+};
+
+static void arq_test_on_frame(void *ctx, const char *dev_id, uint64_t seq)
+{
+	struct arq_notify_log *log = ctx;
+
+	(void)dev_id;
+	if (log && log->count < 8)
+		log->seqs[log->count++] = seq;
+}
+
 static void test_selective_arq_harvester(void)
 {
 	int64_t now = esbv_now_utc_ms();
@@ -703,11 +717,12 @@ static void test_selective_arq_harvester(void)
 
 	CHECK(long_pkts > 350);
 
-	/* 7A. Post-EOI Selective ARQ gap-fill + duplicate & post-window rejection */
+	/* 7A. Post-EOI Selective ARQ gap-fill + MJPEG rev push + duplicate & post-window rejection */
 	{
+		struct arq_notify_log nlog = { 0 };
 		struct esbv_video_stream *st = esbv_video_stream_new("56:95:a9:a9:cc/38",
 								     esbv_video_default_params(),
-								     NULL, NULL);
+								     arq_test_on_frame, &nlog);
 		esbv_video_stream_sub_add(st);
 
 		uint8_t start_seq = 10;
@@ -748,18 +763,24 @@ static void test_selective_arq_harvester(void)
 
 			make_video_esb_pkt(&arq, wire_seq_for_idx(start_seq, idx),
 					   scan_short + (size_t)idx * 31, 31,
-					   eoi_ts + 0.002 + (double)d * 0.002, now);
+					   eoi_ts + 0.004 + (double)d * 0.002, now);
 			esbv_video_stream_ingest(st, &arq);
 		}
-		/* Out-of-window (> 18 ms) packet must not inflate ARQ counters */
+		/* Out-of-window (> 18 ms) packet at +0.036s drains EOI (cutoff = +0.001s) before ARQ */
 		{
 			struct esbv_packet late;
 
 			make_video_esb_pkt(&late, wire_seq_for_idx(start_seq, drop[0]),
 					   scan_short + (size_t)drop[0] * 31, 31,
-					   eoi_ts + 0.025, now);
+					   eoi_ts + 0.036, now);
 			esbv_video_stream_ingest(st, &late);
 		}
+		/* Verify pre-ARQ EOI already notified MJPEG viewers with rev == 1 */
+		uint64_t pre_arq_seq = esbv_video_stream_latest_seq(st);
+
+		CHECK(pre_arq_seq == 1 && nlog.count == 1 && nlog.seqs[0] == 1);
+
+		/* Now flush remaining reorder buffer so post-EOI ARQ retries drain & repair */
 		esbv_video_stream_flush(st);
 
 		struct esbv_video_stats s;
@@ -770,13 +791,19 @@ static void test_selective_arq_harvester(void)
 		CHECK(s.arq_repaired_frames == 1);
 		CHECK(s.packet_loss_pct == 0.0);
 
+		/* Post-EOI ARQ must advance latest_seq & fire on_frame while keeping frames_decoded == 1 */
+		uint64_t post_arq_seq = esbv_video_stream_latest_seq(st);
+
+		CHECK(post_arq_seq == 2 && post_arq_seq > pre_arq_seq);
+		CHECK(nlog.count == 2 && nlog.seqs[1] == 2);
+
 		uint8_t *jpg = NULL;
 		size_t jlen = 0;
 		uint64_t jseq = 0;
 		int w = 0, h = 0;
 
 		CHECK(esbv_video_stream_latest_frame(st, NULL, &jpg, &jlen, &jseq));
-		CHECK(jlen > 1000 && jseq == 1);
+		CHECK(jlen > 1000 && jseq == 2);
 		CHECK(jpeg_get_sof0_dims(jpg, jlen, &w, &h) && w == 480 && h == 272);
 		free(jpg);
 		esbv_video_stream_sub_del(st);
@@ -968,15 +995,29 @@ static void test_selective_arq_harvester(void)
 		esbv_video_stream_free(st);
 	}
 
-	/* 7E. Idle-viewer path post-EOI ARQ validation & lazy JPEG materialization */
+	/* 7E. Idle-viewer path: older queued idle frame + post-EOI ARQ chronological repair */
 	{
 		struct esbv_video_stream *st = esbv_video_stream_new("56:95:a9:a9:cc/38",
 								     esbv_video_default_params(),
 								     NULL, NULL);
-		uint8_t start_seq = 50;
+		/* Frame 1: clean frame queued in idle_pending[0] */
 		double ts = 500.0;
+
+		for (int i = 0; i < short_pkts; i++) {
+			struct esbv_packet p;
+			size_t off = (size_t)i * 31;
+			size_t ncopy = (short_len - off) < 31 ? (short_len - off) : 31;
+
+			make_video_esb_pkt(&p, wire_seq_for_idx(10, i),
+					   scan_short + off, ncopy, ts, now);
+			esbv_video_stream_ingest(st, &p);
+			ts += 0.000161;
+		}
+		/* Frame 2: 2 holes queued in idle_pending[1] + repaired via post-EOI ARQ */
+		uint8_t start_seq = 50;
 		double eoi_ts = 0.0;
 
+		ts += 0.050;
 		for (int i = 0; i < short_pkts; i++) {
 			if (i != 15 && i != 40) {
 				struct esbv_packet p;
@@ -984,7 +1025,7 @@ static void test_selective_arq_harvester(void)
 				size_t ncopy = (short_len - off) < 31 ? (short_len - off) : 31;
 
 				make_video_esb_pkt(&p, wire_seq_for_idx(start_seq, i),
-						   scan_short + off, ncopy, ts, now);
+						   scan_short + off, ncopy, ts, now + 50);
 				esbv_video_stream_ingest(st, &p);
 				if (i == short_pkts - 1)
 					eoi_ts = ts;
@@ -994,9 +1035,9 @@ static void test_selective_arq_harvester(void)
 		struct esbv_packet arq1, arq2;
 
 		make_video_esb_pkt(&arq1, wire_seq_for_idx(start_seq, 15),
-				   scan_short + 15 * 31, 31, eoi_ts + 0.002, now);
+				   scan_short + 15 * 31, 31, eoi_ts + 0.002, now + 52);
 		make_video_esb_pkt(&arq2, wire_seq_for_idx(start_seq, 40),
-				   scan_short + 40 * 31, 31, eoi_ts + 0.004, now);
+				   scan_short + 40 * 31, 31, eoi_ts + 0.004, now + 54);
 		esbv_video_stream_ingest(st, &arq1);
 		esbv_video_stream_ingest(st, &arq2);
 		esbv_video_stream_flush(st);
@@ -1004,15 +1045,18 @@ static void test_selective_arq_harvester(void)
 		struct esbv_video_stats s;
 
 		esbv_video_stream_stats(st, &s);
-		CHECK(s.frames_decoded == 1);
+		CHECK(s.frames_decoded == 2);
 		CHECK(s.arq_recovered_packets == 2);
 		CHECK(s.arq_repaired_frames == 1);
+		CHECK(esbv_video_stream_latest_seq(st) == 3);
 
 		uint8_t *jpg = NULL;
 		size_t jlen = 0;
+		uint64_t jseq = 0;
 		int w = 0, h = 0;
 
-		CHECK(esbv_video_stream_latest_frame(st, NULL, &jpg, &jlen, NULL));
+		CHECK(esbv_video_stream_latest_frame(st, NULL, &jpg, &jlen, &jseq));
+		CHECK(jseq == 3);
 		CHECK(jpeg_get_sof0_dims(jpg, jlen, &w, &h) && w == 480 && h == 272);
 		free(jpg);
 		esbv_video_stream_free(st);

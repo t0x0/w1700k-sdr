@@ -140,6 +140,7 @@ struct esbv_video_stream {
 	int slice_rows;
 
 	uint64_t frames_decoded;
+	uint64_t frame_rev;
 	int64_t frame_times[MAX_FRAME_TIMES];
 	int frame_time_count;
 	uint8_t *latest_jpeg;
@@ -468,6 +469,7 @@ void esbv_assign_rows_dual_anchor(const struct esbv_rst_seg *segs, int n,
 static void record_frame_stats_locked(struct esbv_video_stream *d, int slices, int64_t now_ms)
 {
 	d->frames_decoded++;
+	d->frame_rev++;
 	d->last_slices = slices;
 	d->last_frame_ms = now_ms;
 
@@ -746,7 +748,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 									d->latest_jpeg_len = jlen;
 									d->last_frame_bytes = (int)jlen;
 									d->latest_stale = 0;
-									notify_seq = d->frames_decoded;
+									notify_seq = d->frame_rev;
 								}
 							}
 						} else {
@@ -1080,7 +1082,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 						d->latest_jpeg_len = jlen;
 						d->last_frame_bytes = (int)jlen;
 						d->latest_stale = 0;
-						notify_seq = d->frames_decoded;
+						notify_seq = d->frame_rev;
 					}
 				}
 			}
@@ -1276,35 +1278,19 @@ static uint64_t flush_pending_arq_locked(struct esbv_video_stream *d, int64_t no
 		int arq_repaired = 0;
 		int64_t use_ms = now_ms > 0 ? now_ms : pa->now_ms;
 
+		/* Pop superseded idle entry (if any) and materialize older frames first */
 		if (d->idle_pending_count > 0 &&
 		    d->idle_pending[d->idle_pending_count - 1].now_ms == pa->now_ms) {
-			struct frame_pkt_slot *cp = malloc((size_t)pa->slot_count * sizeof(*cp));
-
-			if (cp) {
-				memcpy(cp, pa->slots, (size_t)pa->slot_count * sizeof(*cp));
-				free(d->idle_pending[d->idle_pending_count - 1].slots);
-				d->idle_pending[d->idle_pending_count - 1].slots = cp;
-				d->idle_pending[d->idle_pending_count - 1].slot_count = pa->slot_count;
-			}
-			for (int i = 0; i < d->idle_pending_count; i++) {
-				struct pending_idle_frame *pf = &d->idle_pending[i];
-				int rep_i = 0;
-
-				process_frame_locked(d, pf->slots, pf->slot_count,
-						     pf->has_start_anchor, pf->has_end_anchor,
-						     pf->short_tdm_frame, pf->frame_q_level,
-						     pf->expected_frame_pkts, pf->now_ms, 0, &rep_i);
-				if (i == d->idle_pending_count - 1)
-					arq_repaired = rep_i;
-				free_idle_frame(pf);
-			}
-			d->idle_pending_count = 0;
-		} else {
-			process_frame_locked(d, pa->slots, pa->slot_count,
-					     pa->has_start_anchor, pa->has_end_anchor,
-					     pa->short_tdm_frame, pa->frame_q_level,
-					     pa->expected_frame_pkts, use_ms, 0, &arq_repaired);
+			free_idle_frame(&d->idle_pending[d->idle_pending_count - 1]);
+			d->idle_pending_count--;
 		}
+		if (d->idle_pending_count > 0)
+			materialize_idle_frames_locked(d);
+
+		process_frame_locked(d, pa->slots, pa->slot_count,
+				     pa->has_start_anchor, pa->has_end_anchor,
+				     pa->short_tdm_frame, pa->frame_q_level,
+				     pa->expected_frame_pkts, use_ms, 0, &arq_repaired);
 
 		if (arq_repaired) {
 			if (!pa->already_repaired)
@@ -1313,6 +1299,8 @@ static uint64_t flush_pending_arq_locked(struct esbv_video_stream *d, int64_t no
 				int rows = d->slice_rows > 0 ? d->slice_rows : 17;
 
 				record_frame_stats_locked(d, rows, use_ms);
+			} else {
+				d->frame_rev++;
 			}
 			if (d->sub_count > 0 && d->slice_rows > 0) {
 				size_t jlen = 0;
@@ -1324,7 +1312,7 @@ static uint64_t flush_pending_arq_locked(struct esbv_video_stream *d, int64_t no
 					d->latest_jpeg_len = jlen;
 					d->last_frame_bytes = (int)jlen;
 					d->latest_stale = 0;
-					notify_seq = d->frames_decoded;
+					notify_seq = d->frame_rev;
 				}
 			} else {
 				d->latest_stale = 1;
@@ -2038,7 +2026,7 @@ uint64_t esbv_video_stream_latest_seq(struct esbv_video_stream *d)
 	if (!d)
 		return 0;
 	pthread_mutex_lock(&d->mu);
-	uint64_t seq = d->frames_decoded;
+	uint64_t seq = d->frame_rev;
 
 	pthread_mutex_unlock(&d->mu);
 	return seq;
@@ -2156,7 +2144,7 @@ int esbv_video_stream_latest_frame(struct esbv_video_stream *d,
 		*out_buf = cp;
 		*out_len = d->latest_jpeg_len;
 		if (out_seq)
-			*out_seq = d->frames_decoded;
+			*out_seq = d->frame_rev;
 		pthread_mutex_unlock(&d->mu);
 		return 1;
 	}
@@ -2169,7 +2157,7 @@ int esbv_video_stream_latest_frame(struct esbv_video_stream *d,
 		*out_buf = cjpg;
 		*out_len = clen;
 		if (out_seq)
-			*out_seq = d->frames_decoded;
+			*out_seq = d->frame_rev;
 		pthread_mutex_unlock(&d->mu);
 		return 1;
 	}

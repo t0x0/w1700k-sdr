@@ -10,6 +10,7 @@
 set -u
 CONF=${W1700K_SIGWATCH_CONF:-/etc/w1700k/sigwatch.conf}
 SNIFFER_CONF=${W1700K_SNIFFER_CONF:-/etc/w1700k/sniffer.conf}
+GPSVIEW_CONF=${W1700K_GPSVIEW_CONF:-/etc/w1700k/gpsview.conf}
 NETWORK=${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}
 RUN=${W1700K_SIGWATCH_RUN:-/run/w1700k-sigwatch}
 SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
@@ -24,6 +25,7 @@ die() { say "$*"; exit 1; }
 
 settings() {
 	[ -r "$SNIFFER_CONF" ] && . "$SNIFFER_CONF"
+	[ -r "$GPSVIEW_CONF" ] && . "$GPSVIEW_CONF"
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
 	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
@@ -43,6 +45,16 @@ settings() {
 	dfs_dev=${SIGWATCH_DFS_DEV:-/dev/w1700k-sdr}
 	dfs_freq=${SIGWATCH_DFS_FREQ:-0}
 	dfs_dwell=${SIGWATCH_DFS_DWELL:-500}
+	gps_en=${SIGWATCH_GPS:-1}
+	gps_url=${SIGWATCH_GPS_URL:-}
+	if [ -z "$gps_url" ]; then
+		gps_host=${GPSVIEW_LISTEN:-$listen}
+		gps_host=${gps_host%/*}
+		gps_port=${GPSVIEW_PORT:-57019}
+		gps_url="http://${gps_host}:${gps_port}/events"
+	fi
+	events_en=${SIGWATCH_EVENTS:-1}
+	events_sock=${SIGWATCH_EVENTS_SOCK:-/tmp/w1700k-events.sock}
 	rules=${SIGWATCH_RULES:-/tmp/w1700k-sigwatch-rules.jsonl}
 }
 
@@ -64,6 +76,16 @@ arguments() {
 		printf '%s\n' --dfs-dev "$dfs_dev" --dfs-freq "$dfs_freq" --dfs-dwell "$dfs_dwell"
 	else
 		printf '%s\n' --no-dfs
+	fi
+	if [ "$gps_en" = 1 ]; then
+		printf '%s\n' --gps-url "$gps_url"
+	else
+		printf '%s\n' --no-gps
+	fi
+	if [ "$events_en" = 1 ]; then
+		printf '%s\n' --events-sock "$events_sock"
+	else
+		printf '%s\n' --no-events
 	fi
 	if [ -n "${SIGWATCH_EXTRA:-}" ]; then
 		set -f

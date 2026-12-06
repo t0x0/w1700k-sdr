@@ -324,6 +324,16 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
 		return;
 	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/snapshot")) {
+		char listen_s[80];
+		struct sw_sb sb;
+
+		snprintf(listen_s, sizeof(listen_s), "%s:%d", cfg->listen, cfg->port);
+		sw_sb_init(&sb, work_buf, work_cap);
+		sw_json_snapshot(e, &sb, listen_s, cfg->wifi_src, cfg->ble_dev, cfg->dfs_dev, sse_clients);
+		send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
+		return;
+	}
 	if (!strcmp(method, "GET") && !strncmp(path, "/api/dfs", 8) &&
 	    (path[8] == '\0' || path[8] == '?')) {
 		uint64_t since = 0;
@@ -503,12 +513,16 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 		return -1;
 	}
 
-	struct sw_client clients[HTTP_MAX_CLIENTS];
+	struct sw_client *clients = calloc(HTTP_MAX_CLIENTS, sizeof(*clients));
 
-	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
-		memset(&clients[i], 0, sizeof(clients[i]));
-		clients[i].fd = -1;
+	if (!clients) {
+		free(work_buf);
+		close(srv);
+		return -1;
 	}
+
+	for (int i = 0; i < HTTP_MAX_CLIENTS; i++)
+		clients[i].fd = -1;
 
 	uint64_t last_tick_ms = 0;
 
@@ -653,6 +667,7 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 
 	for (int i = 0; i < HTTP_MAX_CLIENTS; i++)
 		client_close(&clients[i]);
+	free(clients);
 	free(work_buf);
 	close(srv);
 	return 0;

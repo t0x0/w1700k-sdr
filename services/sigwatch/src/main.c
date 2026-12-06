@@ -3,6 +3,7 @@
  * w1700k-sigwatchd [--listen ADDRESS] [--port N] [--wifi-host HOST] [--wifi-port N]
  *                  [--ble-dev DEV] [--ble-baud N] [--no-ble] [--no-wifi]
  *                  [--dfs-dev DEV] [--dfs-freq MHZ] [--dfs-dwell MS] [--no-dfs]
+ *                  [--gps-url URL] [--no-gps] [--events-sock PATH] [--no-events]
  *                  [--rules FILE] [--status FILE]
  *                  [--pcap-replay FILE]
  *
@@ -40,21 +41,30 @@ static int run_pcap_replay(struct sw_engine *e, const char *path)
 		return 1;
 	}
 	struct sw_wifi_parser parser;
-	uint8_t buf[16384];
+	uint8_t *buf = malloc(16384);
+	char *out = malloc(65536);
+
+	if (!buf || !out) {
+		free(buf);
+		free(out);
+		fclose(f);
+		return 1;
+	}
 	size_t n;
 
 	sw_wifi_parser_init(&parser);
-	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+	while ((n = fread(buf, 1, 16384, f)) > 0)
 		sw_wifi_parser_feed(&parser, e, buf, n);
 	sw_wifi_parser_free(&parser);
 	fclose(f);
 
-	char out[65536];
 	struct sw_sb sb;
 
-	sw_sb_init(&sb, out, sizeof(out));
+	sw_sb_init(&sb, out, 65536);
 	sw_json_status(e, &sb, "replay", path, "none", "none", 0);
 	puts(sb.buf);
+	free(out);
+	free(buf);
 	return 0;
 }
 
@@ -71,8 +81,11 @@ int main(int argc, char **argv)
 	int dfs_dwell = 500;
 	const char *rules_path = "/durable/sigwatch/rules.jsonl";
 	const char *status_path = "/run/w1700k-sigwatch/status.json";
+	const char *gps_url = "http://127.0.0.1:57019/events";
+	const char *events_sock = "/tmp/w1700k-events.sock";
 	const char *pcap_replay = NULL;
 	int enable_wifi = 1, enable_ble = 1, enable_dfs = 1;
+	int enable_gps = 1, enable_events = 1;
 
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
@@ -95,6 +108,14 @@ int main(int argc, char **argv)
 			dfs_freq = atoi(argv[++i]);
 		} else if (!strcmp(a, "--dfs-dwell") && i + 1 < argc) {
 			dfs_dwell = atoi(argv[++i]);
+		} else if (!strcmp(a, "--gps-url") && i + 1 < argc) {
+			gps_url = argv[++i];
+		} else if (!strcmp(a, "--no-gps")) {
+			enable_gps = 0;
+		} else if (!strcmp(a, "--events-sock") && i + 1 < argc) {
+			events_sock = argv[++i];
+		} else if (!strcmp(a, "--no-events")) {
+			enable_events = 0;
 		} else if (!strcmp(a, "--no-wifi")) {
 			enable_wifi = 0;
 		} else if (!strcmp(a, "--no-ble")) {
@@ -134,6 +155,8 @@ int main(int argc, char **argv)
 	struct sw_wifi_thread wt = { 0 };
 	struct sw_ble_thread bt = { 0 };
 	struct sw_dfs_thread dt = { 0 };
+	struct sw_gnss_thread gt = { 0 };
+	struct sw_bus_thread bust = { 0 };
 
 	if (enable_wifi)
 		sw_wifi_start(&wt, engine, wifi_host, wifi_port, &g_stopping);
@@ -141,6 +164,10 @@ int main(int argc, char **argv)
 		sw_ble_start(&bt, engine, ble_dev, ble_baud, &g_stopping);
 	if (enable_dfs)
 		sw_dfs_start(&dt, engine, dfs_dev, dfs_freq, dfs_dwell, &g_stopping);
+	if (enable_gps)
+		sw_gnss_start(&gt, engine, gps_url, &g_stopping);
+	if (enable_events)
+		sw_bus_start(&bust, engine, events_sock, &g_stopping);
 
 	char wifi_src[96];
 
@@ -160,6 +187,8 @@ int main(int argc, char **argv)
 	sw_wifi_stop(&wt);
 	sw_ble_stop(&bt);
 	sw_dfs_stop(&dt);
+	sw_gnss_stop(&gt);
+	sw_bus_stop(&bust);
 	sw_engine_destroy(engine);
 	free(engine);
 	return rc == 0 ? 0 : 1;

@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "droneid.h"
+#include "event_emit.h"
 
 #define THREAD_STACK_BYTES (1u << 20)	/* explicit 1 MiB stack for musl safety */
 
@@ -104,6 +105,7 @@ struct did_pipe {
 	_Atomic uint64_t packets, fast_decodes, turbo_decodes, duplicates;
 	_Atomic uint64_t located, clock_sets;
 	_Atomic int64_t newest_sample, last_pkt_sample;
+	_Atomic uint64_t last_bus_emit_ns;
 };
 
 static double pwr_to_dbfs(double pwr)
@@ -280,6 +282,31 @@ static void process_job(struct worker *w, const struct job *j)
 	}
 
 	did_track_add(p->trk, &pkt, &meta);
+
+	{
+		struct timespec ts;
+		uint64_t now_ns = 0;
+
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+			now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+		uint64_t prev = atomic_load_explicit(&p->last_bus_emit_ns, memory_order_relaxed);
+
+		if (prev == 0 || (now_ns > prev && now_ns - prev >= 15000000000ull)) {
+			if (atomic_compare_exchange_strong_explicit(
+				    &p->last_bus_emit_ns, &prev, now_ns ? now_ns : 1ull,
+				    memory_order_relaxed, memory_order_relaxed)) {
+				char det[128];
+
+				snprintf(det, sizeof(det), "model=%s alt=%.0fm%s",
+					 did_product_name(pkt.product_type), pkt.alt_m,
+					 pkt.in_air ? " airborne" : "");
+				w1700k_event_emit("droneid", "alert", "DRONE_RID",
+						  "DJI OcuSync DroneID", det,
+						  (int)(meta.center_hz / 1e6 + 0.5),
+						  meta.have_dbm ? (int)meta.rssi_dbm : -128);
+			}
+		}
+	}
 
 	if (p->on_event) {
 		char json[2048];

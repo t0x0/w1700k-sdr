@@ -4,6 +4,7 @@
  * runtime rulepack loader/saver, and JSON serializers. */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,13 @@
 #define SPAM_WIN_MS 5000u
 #define SPAM_DISTINCT_MACS 20
 #define FLOCK_PROBE_WIN_MS 15000u
+#define GNSS_ALERT_COOLDOWN_MS 30000u
+#define GNSS_AGC_DROP_DB 8.0
+#define GNSS_CN0_DROP_DB 10.0
+#define GNSS_JAM_PEAK_DB 18.0
+#define GNSS_SPOOF_SPEED_MPS 300.0
+#define GNSS_SPOOF_MIN_JUMP_M 500.0
+#define BUS_SCORE_COOLDOWN_MS 5000u
 
 uint64_t sw_now_ms(void)
 {
@@ -50,6 +58,9 @@ const char *sw_cat_name(enum sw_cat c)
 	case SW_CAT_RF_ATTACK: return "RF_ATTACK";
 	case SW_CAT_WATCHLIST: return "WATCHLIST";
 	case SW_CAT_DFS_RADAR: return "DFS_RADAR";
+	case SW_CAT_GNSS_JAM: return "GNSS_JAM";
+	case SW_CAT_GNSS_SPOOF: return "GNSS_SPOOF";
+	case SW_CAT_FUSED: return "FUSED";
 	default: return "AMBIENT";
 	}
 }
@@ -66,6 +77,9 @@ enum sw_cat sw_cat_parse(const char *s)
 	if (!strcmp(s, "SKIMMER")) return SW_CAT_SKIMMER;
 	if (!strcmp(s, "RF_ATTACK")) return SW_CAT_RF_ATTACK;
 	if (!strcmp(s, "DFS_RADAR")) return SW_CAT_DFS_RADAR;
+	if (!strcmp(s, "GNSS_JAM")) return SW_CAT_GNSS_JAM;
+	if (!strcmp(s, "GNSS_SPOOF")) return SW_CAT_GNSS_SPOOF;
+	if (!strcmp(s, "FUSED")) return SW_CAT_FUSED;
 	return SW_CAT_WATCHLIST;
 }
 
@@ -95,6 +109,8 @@ const char *sw_band_name(enum sw_band b)
 	case SW_BAND_6G: return "6G";
 	case SW_BAND_BLE: return "BLE";
 	case SW_BAND_DFS: return "DFS";
+	case SW_BAND_GNSS: return "GNSS";
+	case SW_BAND_BUS: return "BUS";
 	default: return "?";
 	}
 }
@@ -207,7 +223,7 @@ void sw_sb_put_json_str(struct sw_sb *sb, const char *s)
 			sw_sb_puts(sb, "\\r");
 		else if (*p == '\t')
 			sw_sb_puts(sb, "\\t");
-		else if (*p < 0x20 || *p == 0x7f)
+		else if (*p < 0x20 || *p >= 0x7f)
 			sw_sb_printf(sb, "\\u%04x", (unsigned)*p);
 		else if (sb->len + 1 < sb->cap) {
 			sb->buf[sb->len++] = (char)*p;
@@ -610,11 +626,11 @@ static struct sw_sighting *find_or_alloc_sighting(struct sw_engine *e, const uin
 	return s;
 }
 
-static void record_alert_locked(struct sw_engine *e, uint64_t ts_ms, const uint8_t mac[6], int is_ble,
-				enum sw_band band, uint16_t freq_mhz, int8_t rssi_dbm,
-				enum sw_cat cat, enum sw_tier tier, int weight, int add_score,
-				const char *rule_id, const char *rule_name, const char *detail,
-				const struct sw_gps *gps)
+static void record_alert_src_locked(struct sw_engine *e, uint64_t ts_ms, const uint8_t mac[6], int is_ble,
+				    enum sw_band band, uint16_t freq_mhz, int8_t rssi_dbm,
+				    enum sw_cat cat, enum sw_tier tier, int weight, int add_score,
+				    const char *rule_id, const char *rule_name, const char *detail,
+				    const char *source, const struct sw_gps *gps)
 {
 	if (add_score && weight > 0) {
 		e->threat_score += weight;
@@ -634,7 +650,8 @@ static void record_alert_locked(struct sw_engine *e, uint64_t ts_ms, const uint8
 	a->seq = ++e->alert_seq;
 	a->ts_ms = sw_wall_ms();
 	(void)ts_ms;
-	memcpy(a->mac, mac, 6);
+	if (mac)
+		memcpy(a->mac, mac, 6);
 	a->is_ble = is_ble;
 	a->band = band;
 	a->freq_mhz = freq_mhz;
@@ -646,12 +663,24 @@ static void record_alert_locked(struct sw_engine *e, uint64_t ts_ms, const uint8
 	snprintf(a->rule_id, sizeof(a->rule_id), "%s", rule_id ? rule_id : "");
 	snprintf(a->rule_name, sizeof(a->rule_name), "%s", rule_name ? rule_name : "");
 	snprintf(a->detail, sizeof(a->detail), "%s", detail ? detail : "");
+	snprintf(a->source, sizeof(a->source), "%s", (source && *source) ? source : "sigwatch");
 	if (gps && gps->valid)
 		a->gps = *gps;
 
 	e->alert_head = (e->alert_head + 1) % SW_MAX_ALERTS;
 	if (e->alert_count < SW_MAX_ALERTS)
 		e->alert_count++;
+}
+
+static void record_alert_locked(struct sw_engine *e, uint64_t ts_ms, const uint8_t mac[6], int is_ble,
+				enum sw_band band, uint16_t freq_mhz, int8_t rssi_dbm,
+				enum sw_cat cat, enum sw_tier tier, int weight, int add_score,
+				const char *rule_id, const char *rule_name, const char *detail,
+				const struct sw_gps *gps)
+{
+	record_alert_src_locked(e, ts_ms, mac, is_ble, band, freq_mhz, rssi_dbm,
+				cat, tier, weight, add_score, rule_id, rule_name, detail,
+				"sigwatch", gps);
 }
 
 static void apply_match_locked(struct sw_engine *e, struct sw_sighting *s, uint64_t now_ms,
@@ -1276,6 +1305,337 @@ void sw_engine_on_dfs(struct sw_engine *e, const struct sw_dfs_pulse *p)
 	pthread_mutex_unlock(&e->lock);
 }
 
+static double haversine_m(double lat1, double lon1, double lat2, double lon2)
+{
+	const double d2r = 0.01745329251994329577;
+	double dlat = (lat2 - lat1) * d2r;
+	double dlon = (lon2 - lon1) * d2r;
+	double s1 = sin(dlat * 0.5);
+	double s2 = sin(dlon * 0.5);
+	double a = s1 * s1 + cos(lat1 * d2r) * cos(lat2 * d2r) * s2 * s2;
+
+	if (a > 1.0)
+		a = 1.0;
+	if (a < 0.0)
+		a = 0.0;
+	return 2.0 * 6371000.0 * atan2(sqrt(a), sqrt(1.0 - a));
+}
+
+void sw_engine_on_gnss(struct sw_engine *e, const struct sw_gnss_sample *g)
+{
+	static const uint8_t gnss_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x15, 0x75 };
+
+	if (!e || !g)
+		return;
+
+	pthread_mutex_lock(&e->lock);
+	apply_decay_locked(e, g->ts_ms);
+	e->st.gnss_samples++;
+
+	struct sw_gnss_state *gs = &e->gnss;
+	uint64_t prev_sample_ms = gs->last_sample_ms;
+
+	gs->have_sample = 1;
+	gs->last_sample_ms = g->ts_ms;
+	snprintf(gs->rf_status, sizeof(gs->rf_status), "%s",
+		 g->rf_status[0] ? g->rf_status : "unknown");
+	gs->sats_used = g->sats_used;
+	gs->sats_tracked = g->sats_tracked;
+	gs->max_snr = g->max_snr;
+	gs->jam_peak_db = g->jam_peak_db;
+	gs->jam_peak_mhz = g->jam_peak_mhz;
+
+	/* 1. Rolling L1 AGC baseline + drop hysteresis */
+	double agc_drop = 0.0;
+
+	if (g->agc_valid) {
+		double agc_db = g->has_agc_db
+			? g->agc_db
+			: ((double)g->agc_lna * 12.0 + (double)g->agc_pga * 2.0 +
+			   (g->agc_avg > 0 ? 20.0 * log10((double)g->agc_avg) : 0.0));
+
+		gs->agc_db = agc_db;
+		if (gs->agc_samples == 0) {
+			gs->agc_baseline_db = agc_db;
+			gs->agc_samples = 1;
+		} else {
+			agc_drop = gs->agc_baseline_db - agc_db;
+			if (agc_drop < 6.0) {
+				double alpha = gs->agc_samples < 4 ? 0.25 : 0.08;
+
+				gs->agc_baseline_db += (agc_db - gs->agc_baseline_db) * alpha;
+				if (gs->agc_samples < 1000000)
+					gs->agc_samples++;
+			}
+			if (gs->agc_samples >= 4 && agc_drop > GNSS_AGC_DROP_DB)
+				gs->agc_drop_streak++;
+			else if (agc_drop < 5.0)
+				gs->agc_drop_streak = 0;
+		}
+		if (g->agc_lock > 0) {
+			gs->agc_ever_locked = 1;
+			gs->agc_unlock_streak = 0;
+		} else if (gs->agc_ever_locked && g->agc_lna == 0 && g->agc_pga == 0) {
+			gs->agc_unlock_streak++;
+		} else {
+			gs->agc_unlock_streak = 0;
+		}
+	}
+
+	/* 2. Multi-constellation C/N0 collapse detection */
+	double eff_cn0 = g->mean_cn0 > 0.0 ? g->mean_cn0 : (double)g->max_snr;
+	double cn0_drop = 0.0;
+
+	gs->mean_cn0 = eff_cn0;
+	if (gs->cn0_samples == 0) {
+		if (eff_cn0 >= 25.0 && g->sats_tracked >= 4) {
+			gs->cn0_baseline = eff_cn0;
+			gs->cn0_samples = 1;
+		}
+	} else {
+		cn0_drop = gs->cn0_baseline - eff_cn0;
+		if (eff_cn0 >= 25.0 && g->sats_tracked >= 4 && cn0_drop < 6.0) {
+			double alpha = gs->cn0_samples < 4 ? 0.25 : 0.08;
+
+			gs->cn0_baseline += (eff_cn0 - gs->cn0_baseline) * alpha;
+			if (gs->cn0_samples < 1000000)
+				gs->cn0_samples++;
+		}
+		int sat_collapse = (gs->cn0_baseline >= 30.0 && gs->prev_sats_tracked >= 6 &&
+				    g->sats_tracked <= 2 && g->max_snr <= 20);
+		int cn0_collapse = (gs->cn0_samples >= 4 && cn0_drop >= GNSS_CN0_DROP_DB);
+
+		if (cn0_collapse || sat_collapse)
+			gs->cn0_drop_streak++;
+		else if (cn0_drop < 6.0 && g->sats_tracked >= 4)
+			gs->cn0_drop_streak = 0;
+	}
+	if (g->sats_tracked >= 4 && gs->cn0_drop_streak == 0)
+		gs->prev_sats_tracked = g->sats_tracked;
+
+	/* 3. Active w1700k-gpsd jamming scan spike or status=="jamming" */
+	int scan_jam = (g->jam_sweeps_done > 0 && g->jam_peak_db >= GNSS_JAM_PEAK_DB) ||
+		       (strcmp(gs->rf_status, "jamming") == 0);
+	int agc_jam = (gs->agc_drop_streak >= 3 || gs->agc_unlock_streak >= 3);
+	int cn0_jam = (gs->cn0_drop_streak >= 3);
+	int jam_now = scan_jam || agc_jam || cn0_jam;
+
+	gs->jamming_active = jam_now;
+	if (jam_now && (gs->last_jam_alert_ms == 0 ||
+			g->ts_ms - gs->last_jam_alert_ms >= GNSS_ALERT_COOLDOWN_MS)) {
+		char det[128];
+
+		if (scan_jam && g->jam_peak_db >= GNSS_JAM_PEAK_DB)
+			snprintf(det, sizeof(det),
+				 "gpsd jam scan peak=%.1f dB @ %.3f MHz (rf=%s)",
+				 g->jam_peak_db, g->jam_peak_mhz, gs->rf_status);
+		else if (agc_jam && gs->agc_drop_streak >= 3)
+			snprintf(det, sizeof(det),
+				 "L1 AGC drop -%.1f dB (cur=%.1f base=%.1f dB, streak=%d)",
+				 agc_drop, gs->agc_db, gs->agc_baseline_db, gs->agc_drop_streak);
+		else if (agc_jam)
+			snprintf(det, sizeof(det),
+				 "L1 AGC unlock (lna=0 pga=0 lock=0, streak=%d)",
+				 gs->agc_unlock_streak);
+		else if (cn0_jam)
+			snprintf(det, sizeof(det),
+				 "multi-constellation C/N0 collapse -%.1f dB-Hz (cur=%.1f base=%.1f, sats=%d)",
+				 cn0_drop, eff_cn0, gs->cn0_baseline, g->sats_tracked);
+		else
+			snprintf(det, sizeof(det), "gpsd rf_status=%s (sats=%d max_snr=%d)",
+				 gs->rf_status, g->sats_tracked, g->max_snr);
+
+		gs->last_jam_alert_ms = g->ts_ms;
+		e->st.gnss_jam_events++;
+		record_alert_src_locked(e, g->ts_ms, gnss_mac, 0, SW_BAND_GNSS, 1575, -128,
+					SW_CAT_GNSS_JAM, SW_TIER_HIGH, 5, 1,
+					"gnss-jam", "GNSS L1 RF Jamming", det, "gpsd", &e->last_gps);
+	}
+
+	/* 4. Time jump + kinematic jump + uniform low-elevation C/N0 spoofing */
+	int time_jump = 0;
+
+	if (g->has_clock_off) {
+		if (gs->have_prev_clock_off) {
+			int64_t diff = g->clock_off_ms - gs->prev_clock_off_ms;
+
+			if (diff < 0)
+				diff = -diff;
+			if (diff >= 5000)
+				time_jump = 1;
+		}
+		gs->prev_clock_off_ms = g->clock_off_ms;
+		gs->have_prev_clock_off = 1;
+	}
+	if (g->utc_sec_of_day >= 0 && gs->prev_utc_sec >= 0 &&
+	    prev_sample_ms > 0 && g->ts_ms > prev_sample_ms) {
+		double dt_mono = (double)(g->ts_ms - prev_sample_ms) / 1000.0;
+
+		if (dt_mono >= 0.2 && dt_mono <= 30.0) {
+			int d_utc = g->utc_sec_of_day - gs->prev_utc_sec;
+
+			if (d_utc < -43200)
+				d_utc += 86400;
+			else if (d_utc > 43200)
+				d_utc -= 86400;
+			if (fabs((double)d_utc - dt_mono) >= 5.0)
+				time_jump = 1;
+		}
+	}
+	if (g->utc_sec_of_day >= 0)
+		gs->prev_utc_sec = g->utc_sec_of_day;
+
+	int kinematic_spoof = 0;
+	double jump_dist_m = 0.0, jump_dt_s = 0.0, jump_speed_ms = 0.0;
+
+	if (g->fix_valid && g->fix_dims >= 3) {
+		if (gs->have_prev_fix && g->ts_ms > gs->prev_fix_ms) {
+			double dt_s = (double)(g->ts_ms - gs->prev_fix_ms) / 1000.0;
+
+			if (dt_s >= 0.2 && dt_s <= 60.0) {
+				double dist_m = haversine_m(gs->prev_lat, gs->prev_lon, g->lat, g->lon);
+				double spd = dist_m / dt_s;
+
+				if (dist_m > GNSS_SPOOF_MIN_JUMP_M && spd > GNSS_SPOOF_SPEED_MPS) {
+					kinematic_spoof = 1;
+					jump_dist_m = dist_m;
+					jump_dt_s = dt_s;
+					jump_speed_ms = spd;
+				}
+			}
+		}
+		if (!kinematic_spoof) {
+			gs->have_prev_fix = 1;
+			gs->prev_lat = g->lat;
+			gs->prev_lon = g->lon;
+			gs->prev_fix_ms = g->ts_ms;
+			e->last_gps.valid = 1;
+			e->last_gps.lat = g->lat;
+			e->last_gps.lon = g->lon;
+			e->last_gps.alt_m = g->alt_m;
+			e->last_gps_ms = g->ts_ms;
+		} else if (g->ts_ms > gs->prev_fix_ms && (g->ts_ms - gs->prev_fix_ms) > 60000u) {
+			gs->prev_lat = g->lat;
+			gs->prev_lon = g->lon;
+			gs->prev_fix_ms = g->ts_ms;
+		}
+	}
+
+	int lo_cnt = 0, lo_min = 999, lo_max = -1;
+
+	for (int i = 0; i < g->n_sats && i < SW_GNSS_MAX_SATS; i++) {
+		int el = g->sats[i].el;
+		int snr = g->sats[i].snr;
+
+		if (el > 0 && el <= 20 && snr >= 38) {
+			lo_cnt++;
+			if (snr < lo_min)
+				lo_min = snr;
+			if (snr > lo_max)
+				lo_max = snr;
+		}
+	}
+	int uniform_low = (lo_cnt >= 4 && (lo_max - lo_min) <= 2);
+
+	if (uniform_low)
+		gs->low_el_uniform_streak++;
+	else
+		gs->low_el_uniform_streak = 0;
+	int uniform_spoof = (uniform_low && time_jump) || (gs->low_el_uniform_streak >= 3);
+
+	int spoof_now = kinematic_spoof || uniform_spoof;
+
+	gs->spoofing_active = spoof_now;
+	if (spoof_now && (gs->last_spoof_alert_ms == 0 ||
+			  g->ts_ms - gs->last_spoof_alert_ms >= GNSS_ALERT_COOLDOWN_MS)) {
+		char det[128];
+
+		if (kinematic_spoof)
+			snprintf(det, sizeof(det),
+				 "kinematic jump %.0fm in %.1fs (%.0f m/s > %.0f m/s)",
+				 jump_dist_m, jump_dt_s, jump_speed_ms, GNSS_SPOOF_SPEED_MPS);
+		else
+			snprintf(det, sizeof(det),
+				 "uniform low-el C/N0 (%d sats el<=20deg snr=%d-%d dB-Hz%s)",
+				 lo_cnt, lo_min, lo_max, time_jump ? " + time jump" : "");
+
+		gs->last_spoof_alert_ms = g->ts_ms;
+		e->st.gnss_spoof_events++;
+		record_alert_src_locked(e, g->ts_ms, gnss_mac, 0, SW_BAND_GNSS, 1575, -128,
+					SW_CAT_GNSS_SPOOF, SW_TIER_HIGH, 5, 1,
+					"gnss-spoof", "GNSS Spoofing Anomaly", det, "gpsd", &e->last_gps);
+	}
+
+	pthread_mutex_unlock(&e->lock);
+}
+
+void sw_engine_on_bus_event(struct sw_engine *e, const struct sw_bus_event *ev)
+{
+	static const uint8_t bus_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+	if (!e || !ev || !ev->source[0] || !ev->title[0])
+		return;
+
+	enum sw_tier tier = SW_TIER_LOW;
+	int weight = 1;
+
+	if (!strcmp(ev->severity, "alert")) {
+		tier = SW_TIER_HIGH;
+		weight = 5;
+	} else if (!strcmp(ev->severity, "caution")) {
+		tier = SW_TIER_MEDIUM;
+		weight = 3;
+	}
+
+	enum sw_cat cat = SW_CAT_FUSED;
+
+	if (ev->category[0]) {
+		enum sw_cat parsed = sw_cat_parse(ev->category);
+
+		if (parsed != SW_CAT_WATCHLIST || !strcmp(ev->category, "WATCHLIST"))
+			cat = parsed;
+	}
+
+	pthread_mutex_lock(&e->lock);
+	apply_decay_locked(e, ev->ts_ms);
+	e->st.bus_events++;
+
+	/* Per-source score cooldown on identical (source, title) to stop burst flooding */
+	struct sw_bus_rl *rl = NULL;
+
+	for (int i = 0; i < e->n_bus_rl; i++) {
+		if (!strcmp(e->bus_rl[i].source, ev->source)) {
+			rl = &e->bus_rl[i];
+			break;
+		}
+	}
+	if (!rl && e->n_bus_rl < SW_BUS_MAX_SOURCES) {
+		rl = &e->bus_rl[e->n_bus_rl++];
+		memset(rl, 0, sizeof(*rl));
+		snprintf(rl->source, sizeof(rl->source), "%s", ev->source);
+	}
+
+	int add_score = 1;
+
+	if (rl && rl->last_score_ms > 0 &&
+	    !strcmp(rl->last_title, ev->title) &&
+	    ev->ts_ms >= rl->last_score_ms &&
+	    ev->ts_ms - rl->last_score_ms < BUS_SCORE_COOLDOWN_MS) {
+		add_score = 0;
+	} else if (rl) {
+		rl->last_score_ms = ev->ts_ms;
+		snprintf(rl->last_title, sizeof(rl->last_title), "%s", ev->title);
+	}
+
+	char rule_id[40];
+
+	snprintf(rule_id, sizeof(rule_id), "bus-%s", ev->source);
+	record_alert_src_locked(e, ev->ts_ms, bus_mac, 0, SW_BAND_BUS, ev->freq_mhz,
+				ev->rssi_dbm, cat, tier, weight, add_score,
+				rule_id, ev->title, ev->detail, ev->source, &e->last_gps);
+	pthread_mutex_unlock(&e->lock);
+}
+
 void sw_engine_tick(struct sw_engine *e, uint64_t now_ms)
 {
 	pthread_mutex_lock(&e->lock);
@@ -1303,6 +1663,11 @@ void sw_engine_clear(struct sw_engine *e)
 	e->st.dfs_pulses = 0;
 	e->st.dfs_radar_events = 0;
 	e->st.dfs_test_pulses = 0;
+	e->st.gnss_samples = 0;
+	e->st.gnss_jam_events = 0;
+	e->st.gnss_spoof_events = 0;
+	e->st.bus_events = 0;
+	e->st.bus_rejected = 0;
 	memset(e->st.cat_hits, 0, sizeof(e->st.cat_hits));
 	memset(e->dfs_events, 0, sizeof(e->dfs_events));
 	memset(e->dfs_hist, 0, sizeof(e->dfs_hist));
@@ -1312,6 +1677,10 @@ void sw_engine_clear(struct sw_engine *e)
 	e->dfs_hist_count = 0;
 	e->dfs_last_radar_ms = 0;
 	e->dfs_last_radar_freq = 0;
+	memset(&e->gnss, 0, sizeof(e->gnss));
+	e->gnss.prev_utc_sec = -1;
+	memset(e->bus_rl, 0, sizeof(e->bus_rl));
+	e->n_bus_rl = 0;
 	pthread_mutex_unlock(&e->lock);
 }
 
@@ -1659,6 +2028,7 @@ void sw_engine_init(struct sw_engine *e, const char *rules_path)
 	pthread_mutex_init(&e->lock, NULL);
 	atomic_store(&e->dfs_rssi_dbm, -128);
 	atomic_store(&e->dfs_req_freq, -1);
+	e->gnss.prev_utc_sec = -1;
 	e->last_decay_ms = sw_now_ms();
 	if (rules_path && rules_path[0])
 		snprintf(e->rules_path, sizeof(e->rules_path), "%s", rules_path);
@@ -1676,10 +2046,37 @@ void sw_engine_destroy(struct sw_engine *e)
 
 /* ---- JSON Serializers ------------------------------------------------------------------------- */
 
-void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
-		    const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients)
+static void json_gnss_obj_locked(const struct sw_engine *e, struct sw_sb *sb)
 {
-	pthread_mutex_lock(&e->lock);
+	const struct sw_gnss_state *gs = &e->gnss;
+	int gc = atomic_load(&e->gnss_connected);
+
+	sw_sb_printf(sb, "{\"connected\":%s,\"have_sample\":%s,\"rf_status\":",
+		     gc ? "true" : "false", gs->have_sample ? "true" : "false");
+	sw_sb_put_json_str(sb, gs->rf_status[0] ? gs->rf_status : "unknown");
+	sw_sb_printf(sb,
+		     ",\"agc_db\":%.1f,\"agc_baseline_db\":%.1f,\"agc_drop_db\":%.1f,"
+		     "\"mean_cn0\":%.1f,\"cn0_baseline\":%.1f,"
+		     "\"sats_used\":%d,\"sats_tracked\":%d,\"max_snr\":%d,"
+		     "\"jam_peak_db\":%.1f,\"jam_peak_mhz\":%.3f,"
+		     "\"jamming\":%s,\"spoofing\":%s,"
+		     "\"samples\":%llu,\"jam_events\":%llu,\"spoof_events\":%llu}",
+		     gs->agc_db, gs->agc_baseline_db,
+		     gs->agc_samples > 0 ? (gs->agc_baseline_db - gs->agc_db) : 0.0,
+		     gs->mean_cn0, gs->cn0_baseline,
+		     gs->sats_used, gs->sats_tracked, gs->max_snr,
+		     gs->jam_peak_db, gs->jam_peak_mhz,
+		     gs->jamming_active ? "true" : "false",
+		     gs->spoofing_active ? "true" : "false",
+		     (unsigned long long)e->st.gnss_samples,
+		     (unsigned long long)e->st.gnss_jam_events,
+		     (unsigned long long)e->st.gnss_spoof_events);
+}
+
+static void json_status_locked(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
+			       const char *wifi_src, const char *ble_dev, const char *dfs_dev,
+			       int sse_clients)
+{
 	apply_decay_locked(e, sw_now_ms());
 
 	int active = 0, matched = 0;
@@ -1694,6 +2091,8 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 	int wc = atomic_load(&e->wifi_connected);
 	int bc = atomic_load(&e->ble_connected);
 	int dc = atomic_load(&e->dfs_connected);
+	int gc = atomic_load(&e->gnss_connected);
+	int bus_ok = atomic_load(&e->bus_listening);
 	int dfreq = atomic_load(&e->dfs_freq_mhz);
 	int dtfreq = atomic_load(&e->dfs_target_freq_mhz);
 	int drssi = atomic_load(&e->dfs_rssi_dbm);
@@ -1709,21 +2108,34 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 	sw_sb_put_json_str(sb, e->ble_version);
 	sw_sb_puts(sb, ",\"dfs_device\":");
 	sw_sb_put_json_str(sb, dfs_dev ? dfs_dev : "");
+	sw_sb_puts(sb, ",\"gps_url\":");
+	sw_sb_put_json_str(sb, e->gps_url[0] ? e->gps_url : "disabled");
+	sw_sb_puts(sb, ",\"events_sock\":");
+	sw_sb_put_json_str(sb, e->events_sock[0] ? e->events_sock : "disabled");
 	sw_sb_printf(sb,
-		     ",\"wifi_connected\":%s,\"ble_connected\":%s,\"dfs_connected\":%s,\"sse_clients\":%d,"
+		     ",\"wifi_connected\":%s,\"ble_connected\":%s,\"dfs_connected\":%s,"
+		     "\"gnss_connected\":%s,\"bus_listening\":%s,\"sse_clients\":%d,"
 		     "\"dfs_freq_mhz\":%d,\"dfs_target_freq_mhz\":%d,\"dfs_rssi_dbm\":%d,\"dfs_hops\":%u,"
 		     "\"dfs_pulses\":%llu,\"dfs_radar_events\":%llu,\"dfs_test_pulses\":%llu,"
+		     "\"gnss_samples\":%llu,\"gnss_jam_events\":%llu,\"gnss_spoof_events\":%llu,"
+		     "\"bus_events\":%llu,\"bus_rejected\":%llu,"
 		     "\"threat_score\":%d,\"threat_level\":\"%s\","
 		     "\"wifi_frames\":%llu,\"wifi_2g\":%llu,\"wifi_5g\":%llu,\"wifi_6g\":%llu,"
 		     "\"ble_advs\":%llu,\"matches\":%llu,\"alerts\":%llu,"
 		     "\"spam_suppressed\":%llu,\"deauth_frames\":%llu,\"rid_decoded\":%llu,"
 		     "\"active_sightings\":%d,\"matched_sightings\":%d,\"rules_count\":%d,\"allow_count\":%d,"
 		     "\"categories\":{",
-		     wc ? "true" : "false", bc ? "true" : "false", dc ? "true" : "false", sse_clients,
+		     wc ? "true" : "false", bc ? "true" : "false", dc ? "true" : "false",
+		     gc ? "true" : "false", bus_ok ? "true" : "false", sse_clients,
 		     dfreq, dtfreq, drssi, dhops,
 		     (unsigned long long)e->st.dfs_pulses,
 		     (unsigned long long)e->st.dfs_radar_events,
 		     (unsigned long long)e->st.dfs_test_pulses,
+		     (unsigned long long)e->st.gnss_samples,
+		     (unsigned long long)e->st.gnss_jam_events,
+		     (unsigned long long)e->st.gnss_spoof_events,
+		     (unsigned long long)e->st.bus_events,
+		     (unsigned long long)e->st.bus_rejected,
 		     e->threat_score, sw_threat_name(score_to_level(e->threat_score)),
 		     (unsigned long long)e->st.wifi_frames,
 		     (unsigned long long)e->st.wifi_2g,
@@ -1743,22 +2155,29 @@ void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_st
 		sw_sb_printf(sb, "\"%s\":%llu", sw_cat_name((enum sw_cat)c),
 			     (unsigned long long)e->st.cat_hits[c]);
 	}
-	sw_sb_puts(sb, "},\"gps\":");
+	sw_sb_puts(sb, "},\"gnss\":");
+	json_gnss_obj_locked(e, sb);
+	sw_sb_puts(sb, ",\"gps\":");
 	if (e->last_gps.valid)
 		sw_sb_printf(sb, "{\"valid\":true,\"lat\":%.6f,\"lon\":%.6f,\"alt_m\":%.1f}",
 			     e->last_gps.lat, e->last_gps.lon, e->last_gps.alt_m);
 	else
 		sw_sb_puts(sb, "{\"valid\":false}");
 	sw_sb_puts(sb, "}");
+}
+
+void sw_json_status(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
+		    const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients)
+{
+	pthread_mutex_lock(&e->lock);
+	json_status_locked(e, sb, listen_str, wifi_src, ble_dev, dfs_dev, sse_clients);
 	pthread_mutex_unlock(&e->lock);
 }
 
-void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
+static void json_sightings_arr_locked(struct sw_engine *e, struct sw_sb *sb, int matches_only,
+				      uint64_t now, size_t reserve)
 {
-	uint64_t now = sw_now_ms();
-
-	pthread_mutex_lock(&e->lock);
-	sw_sb_puts(sb, "{\"sightings\":[");
+	sw_sb_puts(sb, "[");
 	int first = 1;
 
 	for (int i = 0; i < SW_MAX_SIGHTINGS; i++) {
@@ -1768,12 +2187,12 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 			continue;
 		if (matches_only && s->cat == SW_CAT_NONE)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(s->mac, mac);
 		if (!first)
 			sw_sb_puts(sb, ",");
-		first = 0;
 		double age_s = now >= s->last_seen_ms ? (double)(now - s->last_seen_ms) / 1000.0 : 0.0;
 		double dur_s = s->last_seen_ms >= s->first_seen_ms ?
 			       (double)(s->last_seen_ms - s->first_seen_ms) / 1000.0 : 0.0;
@@ -1813,15 +2232,42 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
 		if (s->gps.valid)
 			sw_sb_printf(sb, ",\"gps\":{\"lat\":%.6f,\"lon\":%.6f}", s->gps.lat, s->gps.lon);
 		sw_sb_puts(sb, "}");
+		if (sb->truncated || sb->len + reserve >= sb->cap) {
+			sb->len = mark;
+			sb->buf[mark] = '\0';
+			sb->truncated = 1;
+			break;
+		}
+		first = 0;
 	}
-	sw_sb_puts(sb, "]}");
+	sw_sb_puts(sb, "]");
+}
+
+void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only)
+{
+	uint64_t now = sw_now_ms();
+
+	pthread_mutex_lock(&e->lock);
+	sw_sb_puts(sb, "{\"sightings\":");
+	json_sightings_arr_locked(e, sb, matches_only, now, 8);
+	sw_sb_puts(sb, "}");
 	pthread_mutex_unlock(&e->lock);
 }
 
-void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
+static const char *alert_radio_name(const struct sw_alert *a)
 {
-	pthread_mutex_lock(&e->lock);
-	sw_sb_puts(sb, "{\"alerts\":[");
+	if (a->band == SW_BAND_DFS)
+		return "DFS";
+	if (a->band == SW_BAND_GNSS)
+		return "GNSS";
+	if (a->band == SW_BAND_BUS)
+		return a->source[0] ? a->source : "BUS";
+	return a->is_ble ? "BLE" : "Wi-Fi";
+}
+
+static void json_alerts_arr_locked(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq, size_t reserve)
+{
+	sw_sb_puts(sb, "[");
 	int start = (e->alert_head - e->alert_count + SW_MAX_ALERTS) % SW_MAX_ALERTS;
 	int first = 1;
 
@@ -1830,19 +2276,21 @@ void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 
 		if (a->seq <= since_seq)
 			continue;
+		size_t mark = sb->len;
 		char mac[18];
 
 		sw_mac_str(a->mac, mac);
 		if (!first)
 			sw_sb_puts(sb, ",");
-		first = 0;
+		sw_sb_printf(sb, "{\"seq\":%llu,\"ts_ms\":%llu,\"mac\":\"%s\",\"radio\":",
+			     (unsigned long long)a->seq, (unsigned long long)a->ts_ms, mac);
+		sw_sb_put_json_str(sb, alert_radio_name(a));
+		sw_sb_puts(sb, ",\"source\":");
+		sw_sb_put_json_str(sb, a->source[0] ? a->source : "sigwatch");
 		sw_sb_printf(sb,
-			     "{\"seq\":%llu,\"ts_ms\":%llu,\"mac\":\"%s\",\"radio\":\"%s\","
-			     "\"band\":\"%s\",\"freq_mhz\":%u,\"rssi\":%d,"
+			     ",\"band\":\"%s\",\"freq_mhz\":%u,\"rssi\":%d,"
 			     "\"category\":\"%s\",\"tier\":\"%s\",\"weight\":%d,\"score\":%d,"
 			     "\"rule_id\":",
-			     (unsigned long long)a->seq, (unsigned long long)a->ts_ms,
-			     mac, a->band == SW_BAND_DFS ? "DFS" : (a->is_ble ? "BLE" : "Wi-Fi"),
 			     sw_band_name(a->band),
 			     a->freq_mhz, a->rssi_dbm,
 			     sw_cat_name(a->cat), sw_tier_name(a->tier), a->weight, a->score_after);
@@ -1852,8 +2300,42 @@ void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
 		sw_sb_puts(sb, ",\"detail\":");
 		sw_sb_put_json_str(sb, a->detail);
 		sw_sb_puts(sb, "}");
+		if (sb->truncated || sb->len + reserve >= sb->cap) {
+			sb->len = mark;
+			sb->buf[mark] = '\0';
+			sb->truncated = 1;
+			break;
+		}
+		first = 0;
 	}
-	sw_sb_puts(sb, "]}");
+	sw_sb_puts(sb, "]");
+}
+
+void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq)
+{
+	pthread_mutex_lock(&e->lock);
+	sw_sb_puts(sb, "{\"alerts\":");
+	json_alerts_arr_locked(e, sb, since_seq, 8);
+	sw_sb_puts(sb, "}");
+	pthread_mutex_unlock(&e->lock);
+}
+
+void sw_json_snapshot(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
+		      const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients)
+{
+	uint64_t now = sw_now_ms();
+
+	pthread_mutex_lock(&e->lock);
+	sw_sb_puts(sb, "{\"status\":");
+	json_status_locked(e, sb, listen_str, wifi_src, ble_dev, dfs_dev, sse_clients);
+	sw_sb_puts(sb, ",\"gnss\":");
+	json_gnss_obj_locked(e, sb);
+	sw_sb_puts(sb, ",\"alerts\":");
+	/* Reserve tail space for ,"sightings":[],"truncated":true} */
+	json_alerts_arr_locked(e, sb, 0, 64);
+	sw_sb_puts(sb, ",\"sightings\":");
+	json_sightings_arr_locked(e, sb, 0, now, 32);
+	sw_sb_printf(sb, ",\"truncated\":%s}", sb->truncated ? "true" : "false");
 	pthread_mutex_unlock(&e->lock);
 }
 

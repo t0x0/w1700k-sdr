@@ -489,7 +489,7 @@ static void *wifi_thread_fn(void *arg)
 {
 	struct sw_wifi_thread *wt = arg;
 	struct sw_wifi_parser parser;
-	uint8_t buf[16384];
+	uint8_t buf[8192];
 
 	sw_wifi_parser_init(&parser);
 	while (!atomic_load(wt->stopping)) {

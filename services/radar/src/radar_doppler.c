@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "radar.h"
+#include "event_emit.h"
 
 #define TWO_PI          6.283185307179586
 #define C_LIGHT_MPS     299792458.0
@@ -79,6 +80,7 @@ struct radar_source {
 	float heart_bpm;
 	float heart_conf;
 	float last_fps;
+	double last_bus_emit_s;
 	float last_amp[RADAR_SUBCARRIERS];
 	float last_phase[RADAR_SUBCARRIERS];
 };
@@ -760,6 +762,8 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		s->motion_score += (gated_score - s->motion_score) * 0.25f;
 	s->motion_score = clamp_f(s->motion_score, 0.0f, 100.0f);
 
+	int prev_state = s->state;
+
 	if (s->motion_score >= 65.0f)
 		s->state = RADAR_STATE_ACTIVE;
 	else if (s->motion_score >= 30.0f)
@@ -790,6 +794,18 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 	} else {
 		s->peak_doppler_hz = 0.0f;
 		s->peak_vel_ms = 0.0f;
+	}
+
+	if (s->state == RADAR_STATE_ACTIVE && prev_state != RADAR_STATE_ACTIVE &&
+	    (s->last_bus_emit_s <= 0.0 || s->last_s - s->last_bus_emit_s >= 15.0)) {
+		char det[128];
+
+		s->last_bus_emit_s = s->last_s;
+		snprintf(det, sizeof(det), "score=%.0f%% vel=%.2fm/s",
+			 (double)s->motion_score, (double)s->peak_vel_ms);
+		w1700k_event_emit("radar", "caution", "MOTION", "Wi-Fi CSI Motion", det,
+				  (int)(cfg->freq_mhz + 0.5),
+				  (s->rssi_ema > -128.0f && s->rssi_ema < 30.0f) ? (int)s->rssi_ema : -128);
 	}
 
 	/* Format spectrum in dB relative to static DC CSI power. */

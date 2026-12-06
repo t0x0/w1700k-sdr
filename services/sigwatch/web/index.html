@@ -72,6 +72,8 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
     <span id="p-wifi" class="pill dim">Wi-Fi: —</span>
     <span id="p-ble" class="pill dim">BLE: —</span>
     <span id="p-dfs" class="pill dim">DFS: —</span>
+    <span id="p-gnss" class="pill dim">GNSS: —</span>
+    <span id="p-bus" class="pill dim">Bus: —</span>
     <span id="p-gps" class="pill dim">GPS: —</span>
   </div>
   <div class="row">
@@ -90,6 +92,7 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
     <div class="stat"><b id="s-wifi">0</b><span>Wi-Fi (2.4 / 5 / 6G)</span></div>
     <div class="stat"><b id="s-ble">0</b><span>BLE Advs (Passive)</span></div>
     <div class="stat"><b id="s-dfs">0 / 0</b><span>DFS Pulses / Radar</span></div>
+    <div class="stat"><b id="s-fusion">0 / 0 / 0</b><span>GNSS Jam / Spoof / Bus</span></div>
     <div class="stat"><b id="s-alerts">0</b><span>Alerts / RID</span></div>
     <div class="stat"><b id="s-spam">0</b><span>Deauth / Spam Damped</span></div>
   </div>
@@ -108,6 +111,8 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
           <option value="6G">6 GHz Wi-Fi</option>
           <option value="BLE">BLE (Passive)</option>
           <option value="DFS">DFS / RDD (WF4)</option>
+          <option value="GNSS">GNSS L1 Fusion</option>
+          <option value="BUS">Service Bus</option>
         </select>
         <label class="row" style="gap:4px;font-size:11.5px;color:var(--dim)">
           <input type="checkbox" id="f-matches" checked> Matches only
@@ -253,7 +258,7 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const CATS = ['ALL','ALPR','LE_GEAR','GLASSES_CAM','TRACKER','DRONE_RID','SKIMMER','RF_ATTACK','DFS_RADAR','WATCHLIST'];
+const CATS = ['ALL','ALPR','LE_GEAR','GLASSES_CAM','TRACKER','DRONE_RID','SKIMMER','RF_ATTACK','DFS_RADAR','GNSS_JAM','GNSS_SPOOF','FUSED','WATCHLIST'];
 let curCat = 'ALL';
 let lastStatus = null;
 let alertsBuf = [];
@@ -301,6 +306,33 @@ function renderStatus(st) {
     dp.className = 'pill dim';
   }
 
+  const gnp = $('p-gnss');
+  const g = st.gnss || {};
+  if (st.gnss_connected) {
+    if (g.jamming || g.spoofing) {
+      gnp.textContent = 'GNSS: ' + (g.jamming ? 'JAMMING' : '') + (g.jamming && g.spoofing ? '+' : '') + (g.spoofing ? 'SPOOF' : '');
+      gnp.className = 'pill bad';
+    } else if (g.have_sample) {
+      gnp.textContent = 'GNSS: ' + (g.rf_status || 'clean') + ' (' + (g.sats_used ?? 0) + 'u/' + (g.sats_tracked ?? 0) + 't)';
+      gnp.className = 'pill ' + (g.rf_status === 'elevated' ? 'warn' : 'ok');
+    } else {
+      gnp.textContent = 'GNSS: Live';
+      gnp.className = 'pill ok';
+    }
+  } else {
+    gnp.textContent = 'GNSS: ' + (st.gps_url === 'disabled' ? 'Off' : 'Waiting gpsd');
+    gnp.className = 'pill dim';
+  }
+
+  const busp = $('p-bus');
+  if (st.bus_listening) {
+    busp.textContent = 'Bus: Live (' + (st.bus_events ?? 0) + ')';
+    busp.className = 'pill ' + ((st.bus_events ?? 0) > 0 ? 'purp' : 'ok');
+  } else {
+    busp.textContent = 'Bus: ' + (st.events_sock === 'disabled' ? 'Off' : 'Idle');
+    busp.className = 'pill dim';
+  }
+
   const gp = $('p-gps');
   if (st.gps && st.gps.valid) {
     gp.textContent = 'GPS: ' + st.gps.lat.toFixed(4) + ', ' + st.gps.lon.toFixed(4);
@@ -315,15 +347,27 @@ function renderStatus(st) {
   $('s-wifi').textContent = (st.wifi_2g ?? 0) + ' / ' + (st.wifi_5g ?? 0) + ' / ' + (st.wifi_6g ?? 0);
   $('s-ble').textContent = st.ble_advs ?? 0;
   $('s-dfs').textContent = (st.dfs_pulses ?? 0) + ' / ' + (st.dfs_radar_events ?? 0);
+  $('s-fusion').textContent = (st.gnss_jam_events ?? 0) + ' / ' + (st.gnss_spoof_events ?? 0) + ' / ' + (st.bus_events ?? 0);
   $('s-alerts').textContent = (st.alerts ?? 0) + ' / ' + (st.rid_decoded ?? 0);
   $('s-spam').textContent = (st.deauth_frames ?? 0) + ' / ' + (st.spam_suppressed ?? 0);
 
   const cats = st.categories || {};
-  $('cat-bar').innerHTML = CATS.map(c => {
+  const bar = $('cat-bar');
+  bar.textContent = '';
+  CATS.forEach(c => {
     const cnt = c === 'ALL' ? (st.alerts ?? 0) : (cats[c] ?? 0);
-    return `<button class="cat-btn ${curCat===c?'active':''} ${cnt>0?'has-hit':''}" data-cat="${c}">${c}${cnt>0?`<b>${cnt}</b>`:''}</button>`;
-  }).join('');
-  $('cat-bar').querySelectorAll('button').forEach(b => b.onclick = () => { curCat = b.dataset.cat; refreshSightings(); });
+    const btn = document.createElement('button');
+    btn.className = 'cat-btn' + (curCat === c ? ' active' : '') + (cnt > 0 ? ' has-hit' : '');
+    btn.dataset.cat = c;
+    btn.textContent = c;
+    if (cnt > 0) {
+      const b = document.createElement('b');
+      b.textContent = String(cnt);
+      btn.appendChild(b);
+    }
+    btn.onclick = () => { curCat = c; renderStatus(lastStatus); refreshSightings(); renderAlerts(); };
+    bar.appendChild(btn);
+  });
 }
 
 async function refreshSightings() {
@@ -385,15 +429,68 @@ async function refreshSightings() {
 }
 
 function renderAlerts() {
-  $('alert-count').textContent = alertsBuf.length + ' alerts';
-  $('alert-list').innerHTML = alertsBuf.slice().reverse().slice(0, 120).map(a => {
+  const band = $('f-band').value;
+  const shown = alertsBuf.slice().reverse().filter(a => {
+    if (curCat !== 'ALL' && a.category !== curCat) return false;
+    if (band !== 'ALL' && a.band !== band) return false;
+    return true;
+  }).slice(0, 120);
+  $('alert-count').textContent = shown.length + (shown.length !== alertsBuf.length ? (' / ' + alertsBuf.length) : '') + ' alerts';
+  const box = $('alert-list');
+  box.textContent = '';
+  if (!shown.length) {
+    const empty = document.createElement('div');
+    empty.className = 'alert-item dim';
+    empty.textContent = 'No surveillance alerts yet — listening passively...';
+    box.appendChild(empty);
+    return;
+  }
+  shown.forEach(a => {
+    const item = document.createElement('div');
+    item.className = 'alert-item';
+
+    const catTag = document.createElement('span');
+    const tier = (a.tier === 'HIGH' || a.tier === 'MEDIUM' || a.tier === 'LOW') ? a.tier : 'LOW';
+    catTag.className = 'tag tag-' + tier;
+    catTag.textContent = a.category || 'FUSED';
+    item.appendChild(catTag);
+
+    if (a.source && a.source !== 'sigwatch') {
+      item.appendChild(document.createTextNode(' '));
+      const srcTag = document.createElement('span');
+      srcTag.className = 'tag tag-AMBIENT';
+      srcTag.textContent = a.source;
+      item.appendChild(srcTag);
+    }
+
+    item.appendChild(document.createTextNode(' '));
+    const title = document.createElement('b');
+    title.textContent = a.rule_name || '';
+    item.appendChild(title);
+
+    item.appendChild(document.createTextNode(' '));
+    const wt = document.createElement('span');
+    wt.className = 'dim';
+    wt.textContent = '+' + (a.weight ?? 0) + ' (score ' + (a.score ?? 0) + ')';
+    item.appendChild(wt);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
     const t = new Date(a.ts_ms).toLocaleTimeString();
-    return `<div class="alert-item">
-      <span class="tag tag-${esc(a.tier)}">${esc(a.category)}</span>
-      <b>${esc(a.rule_name)}</b> <span class="dim">+${a.weight} (score ${a.score})</span>
-      <div class="meta">${esc(t)} · ${esc(a.mac)} · ${esc(a.band)} ${a.rssi > -128 ? a.rssi + ' dBm' : ''} · ${esc(a.detail)}</div>
-    </div>`;
-  }).join('') || '<div class="alert-item dim">No surveillance alerts yet — listening passively...</div>';
+    const parts = [t];
+    if (a.band === 'GNSS' || a.band === 'BUS') {
+      parts.push(a.radio || a.source || a.band);
+      if (a.freq_mhz) parts.push(a.freq_mhz + ' MHz');
+    } else {
+      parts.push(a.mac || '');
+      parts.push(a.band || '');
+    }
+    if (a.rssi > -128) parts.push(a.rssi + ' dBm');
+    if (a.detail) parts.push(a.detail);
+    meta.textContent = parts.filter(Boolean).join(' · ');
+    item.appendChild(meta);
+    box.appendChild(item);
+  });
 }
 
 async function refreshAlerts() {
@@ -512,7 +609,7 @@ $('btn-add-allow').onclick = async () => {
   const r = await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'add_allow', value:val, note:$('a-note').value.trim()})});
   if (r.ok) { $('a-val').value = ''; $('a-note').value = ''; refreshRules(); refreshSightings(); }
 };
-$('f-band').onchange = refreshSightings;
+$('f-band').onchange = () => { refreshSightings(); renderAlerts(); };
 $('f-matches').onchange = refreshSightings;
 $('f-q').oninput = refreshSightings;
 

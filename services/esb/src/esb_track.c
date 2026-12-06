@@ -7,10 +7,12 @@
  * and omits payloads unless explicitly enabled (privacy by default).
  */
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "esb.h"
+#include "event_emit.h"
 
 struct esb_device {
 	int used;
@@ -378,6 +380,14 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 	}
 	(void)is_new;
 	pthread_mutex_unlock(&t->lock);
+	if (ret == 1) {
+		char det[128];
+
+		snprintf(det, sizeof(det), "ch=%d rate=%dkbps addr=%dB",
+			 m->channel, m->rate_bps / 1000, p->addr_len);
+		w1700k_event_emit("esb", "info", "RF_LINK", "ESB Device Confirmed", det,
+				  2400 + m->channel, m->have_dbm ? (int)m->rssi_dbm : -128);
+	}
 	return ret;
 }
 

@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "elrs.h"
+#include "event_emit.h"
 
 /* ExpressLRS 2.4 GHz air rate table. */
 const struct elrs_rate_info elrs_rates[ELRS_RATE_COUNT] = {
@@ -636,6 +637,18 @@ static void emit_lock_event(struct elrs_proto *p, const struct elrs_link *l, con
 	append_gps_json(&sb, m);
 	elrs_sb_puts(&sb, "}");
 	emit_json(p, sb.buf, sb.len);
+	if (l->state == LINK_LOCKED) {
+		char det[128];
+		int ch = m ? m->channel : l->last_channel;
+
+		snprintf(det, sizeof(det), "rate=%s modem=%s v%d ch=%d",
+			 elrs_rates[l->rate_id].name,
+			 l->modem == ELRS_MODEM_FLRC ? "flrc" : (l->modem == ELRS_MODEM_GFSK ? "gfsk" : "lora"),
+			 l->version, ch);
+		w1700k_event_emit("elrs", "caution", "RF_LINK", "ExpressLRS Link Lock", det,
+				  ch >= 0 ? (2400 + ch) : 2440,
+				  (m && m->have_dbm) ? (int)m->rssi_dbm : -128);
+	}
 }
 
 /* ---- CRSF and MAVLink frame decoders ---------------------------------------------------------- */

@@ -19,6 +19,8 @@
 #define SW_MAX_SPAM_MACS 64
 #define SW_MAX_DFS_EVENTS 128
 #define SW_DFS_PRI_WIN 32
+#define SW_GNSS_MAX_SATS 48
+#define SW_BUS_MAX_SOURCES 16
 
 enum sw_band {
 	SW_BAND_2G = 0,
@@ -26,6 +28,8 @@ enum sw_band {
 	SW_BAND_6G = 2,
 	SW_BAND_BLE = 3,
 	SW_BAND_DFS = 4,
+	SW_BAND_GNSS = 5,
+	SW_BAND_BUS = 6,
 };
 
 enum sw_tier {
@@ -45,7 +49,10 @@ enum sw_cat {
 	SW_CAT_RF_ATTACK = 7,
 	SW_CAT_WATCHLIST = 8,
 	SW_CAT_DFS_RADAR = 9,
-	SW_CAT_COUNT = 10,
+	SW_CAT_GNSS_JAM = 10,
+	SW_CAT_GNSS_SPOOF = 11,
+	SW_CAT_FUSED = 12,
+	SW_CAT_COUNT = 13,
 };
 
 enum sw_threat_level {
@@ -195,6 +202,97 @@ struct sw_dfs_hist_entry {
 	uint8_t width_raw;
 };
 
+/* Decoded GNSS telemetry sample from w1700k-gpsd SSE /events (gnss_ingest.c) */
+struct sw_gnss_sat {
+	int el;
+	int snr;
+	uint8_t used;
+};
+
+struct sw_gnss_sample {
+	uint64_t ts_ms;			/* monotonic ms */
+	int fix_valid;
+	int fix_dims;
+	double lat;
+	double lon;
+	double alt_m;
+	int has_clock_off;
+	int64_t clock_off_ms;
+	int utc_sec_of_day;		/* -1 if absent, 0..86399 */
+	char rf_status[16];
+	int agc_valid;
+	int has_agc_db;
+	double agc_db;
+	int agc_avg;
+	int agc_lna;
+	int agc_pga;
+	int agc_lock;
+	int jam_scanning;
+	int jam_sweeps_done;
+	double jam_peak_db;
+	double jam_peak_mhz;
+	int sats_used;
+	int sats_tracked;
+	int max_snr;
+	int n_const_active;
+	double mean_cn0;
+	int n_sats;
+	struct sw_gnss_sat sats[SW_GNSS_MAX_SATS];
+};
+
+struct sw_gnss_state {
+	int have_sample;
+	uint64_t last_sample_ms;
+	char rf_status[16];
+	double agc_db;
+	double agc_baseline_db;
+	int agc_samples;
+	int agc_drop_streak;
+	int agc_unlock_streak;
+	int agc_ever_locked;
+	double mean_cn0;
+	double cn0_baseline;
+	int cn0_samples;
+	int cn0_drop_streak;
+	int sats_used;
+	int sats_tracked;
+	int prev_sats_tracked;
+	int max_snr;
+	double jam_peak_db;
+	double jam_peak_mhz;
+	int last_jam_sweeps;
+	int have_prev_fix;
+	double prev_lat;
+	double prev_lon;
+	uint64_t prev_fix_ms;
+	int prev_utc_sec;
+	int have_prev_clock_off;
+	int64_t prev_clock_off_ms;
+	int low_el_uniform_streak;
+	uint64_t last_jam_alert_ms;
+	uint64_t last_spoof_alert_ms;
+	int jamming_active;
+	int spoofing_active;
+};
+
+/* Normalized cross-service datagram event (event_bus.c) */
+struct sw_bus_event {
+	uint64_t ts_ms;
+	char source[16];
+	char severity[16];
+	char category[24];
+	char title[64];
+	char detail[128];
+	uint16_t freq_mhz;
+	int8_t rssi_dbm;
+};
+
+struct sw_bus_rl {
+	char source[16];
+	char last_title[64];
+	uint64_t last_score_ms;
+};
+
 struct sw_sighting {
 	int used;
 	uint8_t mac[6];
@@ -236,6 +334,7 @@ struct sw_alert {
 	char rule_id[40];
 	char rule_name[64];
 	char detail[128];
+	char source[16];
 	struct sw_gps gps;
 };
 
@@ -266,6 +365,11 @@ struct sw_engine_stats {
 	uint64_t dfs_pulses;
 	uint64_t dfs_radar_events;
 	uint64_t dfs_test_pulses;
+	uint64_t gnss_samples;
+	uint64_t gnss_jam_events;
+	uint64_t gnss_spoof_events;
+	uint64_t bus_events;
+	uint64_t bus_rejected;
 	uint64_t cat_hits[SW_CAT_COUNT];
 	int threat_score;
 	enum sw_threat_level threat_level;
@@ -359,6 +463,15 @@ struct sw_engine {
 	int dfs_hist_count;
 	uint64_t dfs_last_radar_ms;
 	uint16_t dfs_last_radar_freq;
+
+	/* GNSS jamming/spoofing fusion + cross-service event bus */
+	atomic_int gnss_connected;
+	atomic_int bus_listening;
+	char gps_url[128];
+	char events_sock[128];
+	struct sw_gnss_state gnss;
+	struct sw_bus_rl bus_rl[SW_BUS_MAX_SOURCES];
+	int n_bus_rl;
 };
 
 /* Helpers */
@@ -385,6 +498,8 @@ void sw_engine_tick(struct sw_engine *e, uint64_t now_ms);
 void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f);
 void sw_engine_on_ble(struct sw_engine *e, const struct sw_ble_adv *a);
 void sw_engine_on_dfs(struct sw_engine *e, const struct sw_dfs_pulse *p);
+void sw_engine_on_gnss(struct sw_engine *e, const struct sw_gnss_sample *g);
+void sw_engine_on_bus_event(struct sw_engine *e, const struct sw_bus_event *ev);
 void sw_engine_clear(struct sw_engine *e);
 int sw_engine_load_rules_file(struct sw_engine *e, const char *path);
 int sw_engine_save_custom_rules(struct sw_engine *e);
@@ -400,6 +515,8 @@ void sw_json_sightings(struct sw_engine *e, struct sw_sb *sb, int matches_only);
 void sw_json_alerts(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
 void sw_json_rules(struct sw_engine *e, struct sw_sb *sb);
 void sw_json_dfs(struct sw_engine *e, struct sw_sb *sb, uint64_t since_seq);
+void sw_json_snapshot(struct sw_engine *e, struct sw_sb *sb, const char *listen_str,
+		      const char *wifi_src, const char *ble_dev, const char *dfs_dev, int sse_clients);
 
 /* ASTM F3411 / OpenDroneID decoder (rid.c) */
 int sw_rid_parse_msg(const uint8_t *msg, size_t len, struct sw_remote_id *out, const char *transport);
@@ -466,6 +583,34 @@ struct sw_dfs_thread {
 int sw_dfs_start(struct sw_dfs_thread *dt, struct sw_engine *e, const char *dev,
 		 int freq_mhz, int dwell_ms, atomic_int *stopping);
 void sw_dfs_stop(struct sw_dfs_thread *dt);
+
+/* GNSS SSE ingest from w1700k-gpsd /events (gnss_ingest.c) */
+int sw_gnss_parse_sse_json(const char *json, uint64_t ts_ms, struct sw_gnss_sample *out);
+
+struct sw_gnss_thread {
+	struct sw_engine *engine;
+	char url[128];
+	atomic_int *stopping;
+	pthread_t tid;
+	int started;
+};
+
+int sw_gnss_start(struct sw_gnss_thread *gt, struct sw_engine *e, const char *url, atomic_int *stopping);
+void sw_gnss_stop(struct sw_gnss_thread *gt);
+
+/* Cross-service Unix datagram event bus (event_bus.c) */
+int sw_bus_parse_json(const char *json, size_t len, uint64_t ts_ms, struct sw_bus_event *out);
+
+struct sw_bus_thread {
+	struct sw_engine *engine;
+	char sock_path[128];
+	atomic_int *stopping;
+	pthread_t tid;
+	int started;
+};
+
+int sw_bus_start(struct sw_bus_thread *bt, struct sw_engine *e, const char *sock_path, atomic_int *stopping);
+void sw_bus_stop(struct sw_bus_thread *bt);
 
 /* HTTP/SSE server (http.c) */
 struct sw_http_cfg {

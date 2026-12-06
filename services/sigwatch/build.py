@@ -20,8 +20,10 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-sigwatchd'
-SOURCES = ('main.c', 'engine.c', 'rid.c', 'wifi_ingest.c', 'ble_ingest.c', 'dfs_ingest.c', 'http.c')
-CFLAGS = ('-std=gnu11', '-O3', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing')
+SOURCES = ('main.c', 'engine.c', 'rid.c', 'wifi_ingest.c', 'ble_ingest.c',
+           'dfs_ingest.c', 'gnss_ingest.c', 'event_bus.c', 'http.c')
+CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
+          '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
 
@@ -41,7 +43,7 @@ def build(kind):
     out = HERE / 'build' / kind
     if kind == 'unit':
         compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
-        ldflags = ['-static']
+        ldflags = ['-static', '-Wl,--gc-sections']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     web_c = out / 'web_assets.c'

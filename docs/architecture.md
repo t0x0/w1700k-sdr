@@ -54,6 +54,31 @@ reduced to what reception needs, and written from the register headers
 calibration (whose filters sit after the capture tap) are left out; the MAC's
 transmit path stays disabled.
 
+### Warm-Radio Fast Handoff
+
+When switching between on-unit receive-only services (`sniffer`, `esb`, `elrs`,
+`droneid`, `spectrum`, `radar`, `sdr`), `services/common/src/radio.c` avoids
+repeating the ~2.5 s cold `RESET_MT` + firmware download + EEPROM + A-die
+`BRINGUP` sequence whenever the radio is already warm and healthy:
+
+1. **State & Firmware Verification (pre-ioctl):** Checks `/tmp/w1700k-state.json`
+   (or the clean-stop companion `/tmp/w1700k-state.json.warm` written when the
+   prior RX service stopped cleanly) for `loaded: true`, matching `boot_id`,
+   matching SHA-256 of `/usr/share/w1700k/firmware/firmware.json`, idle
+   ownership, and strictly non-TX / non-loopback RX mode.
+2. **Live WM Mailbox Probe:** Verifies `MT7996_PROBE_OWN_WM_MAGIC` (`'OWWM'`),
+   `WM_VERSION`, `WM_STATE_RUNNING`, locked `WM_UNLOCK == 0` (rejecting `'UNLK'`
+   and `'LPBK'`), `RADIO_STATE_UP` + band readiness, idle radio/CTL queues
+   (`REQ == ACK`), and advancing `WM_BEATS_AT` heartbeat via `W1700K_SDR_CTL`.
+3. **Fast Reconfigure (`<200 ms`):** Runs `RATE` + `CAPTURE` + `FILTER` + `TUNE`
+   per required band, then `SELECT`, `GAIN`, and `LOCKS` verification, logging
+   `radio: warm handoff ok in XX ms`.
+4. **Transparent Cold Fallback:** On any state/SHA/boot mismatch, TX/special
+   transition, WM probe anomaly, non-zero fast-path command or unlocked synth,
+   or explicit opt-out (`--cold` / `W1700K_COLD_BRINGUP=1`), the service
+   invalidates the warm marker and transparently executes the exact cold
+   `RESET_MT` + `DOWNLOAD` + `BRINGUP` path.
+
 ## Data path
 
 ```

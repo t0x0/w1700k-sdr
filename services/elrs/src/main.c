@@ -66,7 +66,7 @@ struct options {
 	const char *device, *replay, *write_path, *listen, *load, *eeprom, *status, *state, *gps, *gain_steps;
 	const char *li_table_path;
 	int port, ci16, gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, shed_given, drop_given;
-	int set_clock, gps_only;
+	int set_clock, gps_only, cold;
 	long gps_baud;
 	struct elrs_pipe_cfg pipe;
 };
@@ -229,7 +229,7 @@ static int usage(void)
 		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm] [--workers N]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
 		"       [--li-table FILE] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
-		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
+		"       [--set-clock] [--cold] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
 		"       w1700k-elrsd --replay FILE [--ci16] [--write FILE] [--serve-clients N] [--gps FILE]\n"
 		"       [--gain-steps S:DB[,S:DB]...] [--rate ...] [--lo ...] [--mode all|tlm] [--li-table FILE]\n"
 		"       w1700k-elrsd --gps-only --gps PORT [--gps-baud N] [--set-clock]\n");
@@ -299,6 +299,8 @@ static int parse(int argc, char **argv, struct options *o)
 			o->set_clock = 1;
 		} else if (!strcmp(a, "--gps-only")) {
 			o->gps_only = 1;
+		} else if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 		} else if (!v) {
 			return -1;
 		} else if (!strcmp(a, "--device")) {
@@ -1276,9 +1278,8 @@ static void write_status(struct app_ctx *app)
 
 static void publish_state(const struct options *o, int up)
 {
-	char text[1536], boot[64] = "";
+	char text[1664], boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "";
 	struct timespec t;
-	FILE *f;
 
 	if (!o->state)
 		return;
@@ -1286,15 +1287,12 @@ static void publish_state(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
-	f = fopen("/proc/sys/kernel/random/boot_id", "r");
-	if (f) {
-		if (fscanf(f, "%63s", boot) != 1)
-			boot[0] = 0;
-		fclose(f);
-	}
+	(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+	(void)radio_firmware_sha256(NULL, fw_sha);
 	clock_gettime(CLOCK_BOOTTIME, &t);
 	snprintf(text, sizeof(text),
-		 "{\"boot_id\": \"%s\", \"loaded\": true, \"band\": 0, \"lo_lock\": {}, \"bands\": {"
+		 "{\"boot_id\": \"%s\", \"loaded\": true, \"firmware_sha256\": \"%s\", \"tx\": false, "
+		 "\"band\": 0, \"lo_lock\": {}, \"bands\": {"
 		 "\"0\": {\"lo_hz\": %.0f, \"sample_rate\": %.0f, \"capture_rate\": %.0f}, "
 		 "\"1\": {\"lo_hz\": 5250000000, \"sample_rate\": 320000000, \"capture_rate\": 320000000}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"sample_rate\": 320000000, \"capture_rate\": 320000000}}, "
@@ -1306,26 +1304,43 @@ static void publish_state(const struct options *o, int up)
 		 "\"synth_locked\": [true, true, true], \"session\": \"elrs\", "
 		 "\"busy\": \"sniffing ELRS on the unit (w1700k-elrs stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->pipe.lo_hz, o->pipe.fs, o->pipe.fs, o->pipe.lo_hz,
+		 boot, fw_sha, o->pipe.lo_hz, o->pipe.fs, o->pipe.fs, o->pipe.lo_hz,
 		 o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
 		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
+static int dev_acquire_host(void *ctx)
+{
+	struct device *d = ctx;
+
+	return (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
-	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	uint8_t *file = malloc(16384);
+	FILE *f;
+	size_t n;
 
+	if (!file)
+		return -1;
+	f = fopen(path, "rb");
+	n = f ? fread(file, 1, 16384, f) : 0;
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+	}
+	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++) {
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
+	}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1340,11 +1355,19 @@ static int session(struct app_ctx *app)
 		.filter_mhz = (uint32_t)o->filter_mhz,
 	};
 	struct radio_err err = { "" };
+	struct radio_warm_opts wopts = {
+		.state_path = o->state,
+		.session = "elrs",
+		.force_cold = o->cold,
+		.acquire_host = dev_acquire_host,
+		.hook_ctx = d,
+	};
+	struct radio_warm_info winfo;
 	struct elrs_pipe_cfg cfg = o->pipe;
 	struct elrs_pipe *p = NULL;
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	uint8_t *eeprom = NULL;
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, radio_healthy = 0;
 
 	plan.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna;
 	plan.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf;
@@ -1356,22 +1379,44 @@ static int session(struct app_ctx *app)
 	write_status(app);
 
 	dev_unmap(d);
-	if (system(o->load)) {
-		set_error(app, "firmware load failed (%s)", o->load);
+	if (radio_try_warm(&io, &plan, &wopts, &winfo, &err) != 0) {
+		if (winfo.reason != RADIO_WARM_NO_STATE)
+			say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+		radio_warm_invalidate(&wopts);
+		err.text[0] = '\0';
+		if (system(o->load)) {
+			set_error(app, "firmware load failed (%s)", o->load);
+			return 1;
+		}
+		eeprom = malloc(RADIO_EEPROM_BYTES);
+		if (!eeprom) {
+			set_error(app, "out of memory for EEPROM buffer");
+			return 1;
+		}
+		if (read_eeprom(o->eeprom, eeprom)) {
+			set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
+			free(eeprom);
+			return 1;
+		}
+		if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+			set_error(app, "host ownership: %s", strerror(errno));
+			free(eeprom);
+			return 1;
+		}
+		if (radio_bring_up(&io, &plan, eeprom, &err)) {
+			set_error(app, "%s", err.text);
+			free(eeprom);
+			return 1;
+		}
+		free(eeprom);
+		eeprom = NULL;
+	}
+	if (dev_map(d)) {
+		radio_warm_invalidate(&wopts);
+		set_error(app, "cannot map ring");
 		return 1;
 	}
-	if (read_eeprom(o->eeprom, eeprom)) {
-		set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
-		return 1;
-	}
-	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		set_error(app, "host ownership: %s", strerror(errno));
-		return 1;
-	}
-	if (radio_bring_up(&io, &plan, eeprom, &err) || dev_map(d)) {
-		set_error(app, "%s", err.text[0] ? err.text : "cannot map ring");
-		return 1;
-	}
+	radio_healthy = 1;
 
 	if (d->view.n_slices > d->view.slots + 64) {
 		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) * ELRS_SLICE_SAMPLES / cfg.fs;
@@ -1528,6 +1573,17 @@ static int session(struct app_ctx *app)
 	pthread_mutex_unlock(&app->lock);
 	elrs_pipe_free(p);
 	publish_state(o, 0);
+	{
+		int had_err;
+
+		pthread_mutex_lock(&app->lock);
+		had_err = app->error[0] != '\0';
+		pthread_mutex_unlock(&app->lock);
+		if (again == 0 && radio_healthy && !had_err)
+			radio_warm_mark(&wopts, 1);
+		else
+			radio_warm_invalidate(&wopts);
+	}
 	dev_unmap(d);
 	return again;
 }

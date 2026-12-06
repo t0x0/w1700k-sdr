@@ -74,6 +74,7 @@ run() {
 		exec sleep 5
 	fi
 	[ -c "$DEV" ] || { say "no $DEV: the radio driver is not loaded"; exec sleep 30; }
+	rm -f "${STATE}.warm"
 	set --
 	while IFS= read -r argument; do
 		set -- "$@" "$argument"
@@ -101,7 +102,7 @@ stop() {
 	if ! radio_busy_other && [ -c "$DEV" ] && command -v "$DAEMON" >/dev/null 2>&1; then
 		"$DAEMON" stop >/dev/null 2>&1 || true
 	fi
-	rm -f "$RUN/status.json"
+	rm -f "$RUN/status.json" "${STATE}.warm"
 	if grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
 	return 0
 }
@@ -141,6 +142,7 @@ stop) stop ;;
 status) status ;;
 args) arguments ;;
 bench|autocal|vna|radar|relay|tx|bringup|serve)
+	rm -f "${STATE}.warm"
 	exec "$DAEMON" "$@"
 	;;
 *)

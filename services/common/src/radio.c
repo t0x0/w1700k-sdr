@@ -5,9 +5,15 @@
  * that has run on units: the EEPROM into the WM, BRINGUP, then per band FILTER, SETUP and
  * CAPTURE, the captured band last, SELECT, the gain, and the synthesizers' locks.
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
@@ -18,6 +24,18 @@
 #define STATE_WORDS 12u			/* REQ .. CHUNK1 */
 #define POLL_MS 2
 
+#if defined(__clang__)
+#define RADIO_SMALL __attribute__((minsize))
+#define RADIO_NOINLINE __attribute__((noinline, minsize))
+#elif defined(__GNUC__)
+#define RADIO_SMALL __attribute__((optimize("Os")))
+#define RADIO_NOINLINE __attribute__((noinline, optimize("Os")))
+#else
+#define RADIO_SMALL
+#define RADIO_NOINLINE
+#endif
+
+RADIO_SMALL
 static int fail(struct radio_err *err, const char *fmt, ...)
 {
 	va_list ap;
@@ -29,6 +47,7 @@ static int fail(struct radio_err *err, const char *fmt, ...)
 	return -1;
 }
 
+RADIO_SMALL
 static int rd(const struct radio_io *io, uint32_t addr, uint32_t *out, unsigned int n, struct radio_err *err)
 {
 	for (unsigned int at = 0; at < n; at += IOCTL_WORDS) {
@@ -41,6 +60,7 @@ static int rd(const struct radio_io *io, uint32_t addr, uint32_t *out, unsigned 
 	return 0;
 }
 
+RADIO_SMALL
 static int wr(const struct radio_io *io, const uint32_t *addr, const uint32_t *val, unsigned int n,
 	      struct radio_err *err)
 {
@@ -54,11 +74,13 @@ static int wr(const struct radio_io *io, const uint32_t *addr, const uint32_t *v
 	return 0;
 }
 
+RADIO_SMALL
 int radio_status(const struct radio_io *io, uint32_t *words, struct radio_err *err)
 {
 	return rd(io, WM_STATUS, words, WM_STATUS_WORDS, err);
 }
 
+RADIO_SMALL
 int radio_wait_running(const struct radio_io *io, int timeout_ms, struct radio_err *err)
 {
 	uint32_t st[WM_STATUS_WORDS], first = 0;
@@ -87,6 +109,7 @@ int radio_wait_running(const struct radio_io *io, int timeout_ms, struct radio_e
 
 /* ---- programs for the control interpreter (firmware/stream/ctl.h) ---------------------------- */
 
+RADIO_SMALL
 static int post(const struct radio_io *io, const uint32_t (*ops)[4], unsigned int n, uint32_t *req,
 		struct radio_err *err)
 {
@@ -116,6 +139,7 @@ static int post(const struct radio_io *io, const uint32_t (*ops)[4], unsigned in
 }
 
 /* Until the program is acknowledged: its status, and its first `n` results. */
+RADIO_SMALL
 static int finish(const struct radio_io *io, uint32_t req, uint32_t *res, unsigned int n, int timeout_ms,
 		  uint32_t *status, struct radio_err *err)
 {
@@ -140,6 +164,7 @@ static int finish(const struct radio_io *io, uint32_t req, uint32_t *res, unsign
 	return n ? rd(io, MT7996_PROBE_CTL_RES(0), res, n, err) : 0;
 }
 
+RADIO_SMALL
 static int run(const struct radio_io *io, const uint32_t (*ops)[4], unsigned int n, uint32_t *res,
 	       struct radio_err *err)
 {
@@ -152,6 +177,7 @@ static int run(const struct radio_io *io, const uint32_t (*ops)[4], unsigned int
 	return 0;
 }
 
+RADIO_SMALL
 int radio_put_eeprom(const struct radio_io *io, const uint8_t *image, struct radio_err *err)
 {
 	uint32_t st[WM_STATUS_WORDS], ops[MT7996_PROBE_CTL_MAX][4], back[MT7996_PROBE_CTL_MAX], base;
@@ -188,6 +214,7 @@ int radio_put_eeprom(const struct radio_io *io, const uint8_t *image, struct rad
 	return 0;
 }
 
+RADIO_SMALL
 int radio_rf(const struct radio_io *io, uint32_t command, uint32_t band, uint32_t b, uint32_t c,
 	     uint32_t *outs, struct radio_err *err)
 {
@@ -208,6 +235,7 @@ int radio_rf(const struct radio_io *io, uint32_t command, uint32_t band, uint32_
 
 /* ---- radio commands (firmware/radio/radio_cmd.h) ---------------------------------------------- */
 
+RADIO_SMALL
 int radio_post(const struct radio_io *io, uint32_t op, const uint32_t *args, uint32_t *req, struct radio_err *err)
 {
 	uint32_t st[WM_STATUS_WORDS], addr[6], val[6];
@@ -228,6 +256,7 @@ int radio_post(const struct radio_io *io, uint32_t op, const uint32_t *args, uin
 	return wr(io, addr, val, 6, err);
 }
 
+RADIO_SMALL
 int radio_acked(const struct radio_io *io, uint32_t req, uint32_t *res, struct radio_err *err)
 {
 	uint32_t st[WM_STATUS_WORDS];
@@ -245,6 +274,7 @@ int radio_acked(const struct radio_io *io, uint32_t req, uint32_t *res, struct r
 	return 1;
 }
 
+RADIO_SMALL
 int radio_cmd(const struct radio_io *io, const char *name, uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
 	      uint32_t a3, int timeout_ms, struct radio_err *err)
 {
@@ -268,6 +298,7 @@ int radio_cmd(const struct radio_io *io, const char *name, uint32_t op, uint32_t
 	return res ? fail(err, "%s: %s", name, why.text) : 0;
 }
 
+RADIO_SMALL
 int radio_bring_up(const struct radio_io *io, const struct radio_plan *plan, const uint8_t *eeprom,
 		   struct radio_err *err)
 {
@@ -302,10 +333,533 @@ int radio_bring_up(const struct radio_io *io, const struct radio_plan *plan, con
 	return 0;
 }
 
-int radio_gain(const struct radio_io *io, int lna, int lpf, struct radio_err *err)
+RADIO_SMALL
+int radio_gain_band(const struct radio_io *io, uint32_t band, int lna, int lpf, struct radio_err *err)
 {
-	int rc = lna < 0 ? radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, 0, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, err)
-			 : radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, 0, (uint32_t)lna, (uint32_t)lpf, NULL, err);
+	int rc = lna < 0 ? radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, band, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, err)
+			 : radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, band, (uint32_t)lna, (uint32_t)lpf, NULL, err);
 
 	return rc < 0 ? -1 : 0;
+}
+
+RADIO_SMALL
+int radio_gain(const struct radio_io *io, int lna, int lpf, struct radio_err *err)
+{
+	return radio_gain_band(io, 0, lna, lpf, err);
+}
+
+/* ---- Warm-radio fast handoff (T0-07) --------------------------------------------------------- */
+
+static inline uint32_t sha_rotr(uint32_t x, unsigned int n)
+{
+	return (x >> n) | (x << (32u - n));
+}
+
+RADIO_NOINLINE
+static void sha256_block(uint32_t h[8], const uint8_t b[64])
+{
+	static const uint32_t k[64] = {
+		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+		0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+		0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+		0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+		0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+		0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+	};
+	uint32_t w[64], s[8];
+
+	for (unsigned int i = 0; i < 16u; i++)
+		w[i] = ((uint32_t)b[4u * i] << 24) | ((uint32_t)b[4u * i + 1u] << 16) |
+		       ((uint32_t)b[4u * i + 2u] << 8) | (uint32_t)b[4u * i + 3u];
+	for (unsigned int i = 16u; i < 64u; i++) {
+		uint32_t s0 = sha_rotr(w[i - 15u], 7u) ^ sha_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+		uint32_t s1 = sha_rotr(w[i - 2u], 17u) ^ sha_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+
+		w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+	}
+	memcpy(s, h, sizeof(s));
+	for (unsigned int i = 0; i < 64u; i++) {
+		uint32_t S1 = sha_rotr(s[4], 6u) ^ sha_rotr(s[4], 11u) ^ sha_rotr(s[4], 25u);
+		uint32_t ch = (s[4] & s[5]) ^ ((~s[4]) & s[6]);
+		uint32_t t1 = s[7] + S1 + ch + k[i] + w[i];
+		uint32_t S0 = sha_rotr(s[0], 2u) ^ sha_rotr(s[0], 13u) ^ sha_rotr(s[0], 22u);
+		uint32_t maj = (s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]);
+
+		s[7] = s[6];
+		s[6] = s[5];
+		s[5] = s[4];
+		s[4] = s[3] + t1;
+		s[3] = s[2];
+		s[2] = s[1];
+		s[1] = s[0];
+		s[0] = t1 + S0 + maj;
+	}
+	for (unsigned int i = 0; i < 8u; i++)
+		h[i] += s[i];
+}
+
+RADIO_NOINLINE
+static const char *resolve_fw_json_path(const struct radio_warm_opts *opts)
+{
+	const char *p = opts ? opts->firmware_json : NULL;
+
+	if (!p || !*p)
+		p = getenv("W1700K_FIRMWARE_JSON");
+	return (p && *p) ? p : RADIO_DEFAULT_FIRMWARE_JSON;
+}
+
+RADIO_NOINLINE
+static int resolve_warm_path(const struct radio_warm_opts *opts, char *out, size_t cap)
+{
+	const char *p = opts ? opts->warm_path : NULL;
+
+	if (!p || !*p)
+		p = getenv("W1700K_WARM_STATE");
+	if (p && *p) {
+		size_t len = strlen(p);
+
+		if (len + 1u > cap)
+			return -1;
+		memcpy(out, p, len + 1u);
+		return 0;
+	}
+	if (opts && opts->state_path && opts->state_path[0]) {
+		size_t len = strlen(opts->state_path);
+
+		if (len + 6u > cap)
+			return -1;
+		memcpy(out, opts->state_path, len);
+		memcpy(out + len, ".warm", 6u);
+		return 0;
+	}
+	return -1;
+}
+
+RADIO_SMALL
+int radio_firmware_sha256(const char *firmware_json_path, char out_hex[RADIO_SHA256_HEX_LEN + 1])
+{
+	static const uint32_t iv[8] = {
+		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+	};
+	static const char hex[] = "0123456789abcdef";
+	const char *path = (firmware_json_path && *firmware_json_path) ? firmware_json_path : resolve_fw_json_path(NULL);
+	FILE *f = fopen(path, "rb");
+	uint32_t h[8];
+	uint8_t blk[64];
+	uint64_t total = 0;
+	size_t used = 0, n;
+
+	if (!f)
+		return -1;
+	memcpy(h, iv, sizeof(iv));
+	while ((n = fread(blk + used, 1, 64u - used, f)) > 0) {
+		total += n;
+		used += n;
+		if (used == 64u) {
+			sha256_block(h, blk);
+			used = 0;
+		}
+	}
+	if (ferror(f) || total == 0) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	blk[used++] = 0x80u;
+	if (used > 56u) {
+		memset(blk + used, 0, 64u - used);
+		sha256_block(h, blk);
+		used = 0;
+	}
+	memset(blk + used, 0, 56u - used);
+	total *= 8ull;
+	for (unsigned int i = 0; i < 8u; i++)
+		blk[56u + i] = (uint8_t)(total >> (56u - 8u * i));
+	sha256_block(h, blk);
+	for (unsigned int i = 0; i < 8u; i++)
+		for (unsigned int j = 0; j < 8u; j++)
+			out_hex[8u * i + j] = hex[(h[i] >> (28u - 4u * j)) & 0xfu];
+	out_hex[RADIO_SHA256_HEX_LEN] = '\0';
+	return 0;
+}
+
+RADIO_SMALL
+int radio_read_boot_id(const char *boot_id_path, char *out, size_t cap)
+{
+	const char *path = (boot_id_path && *boot_id_path) ? boot_id_path : "/proc/sys/kernel/random/boot_id";
+	FILE *f;
+	size_t n;
+
+	if (!out || cap < 2u)
+		return -1;
+	out[0] = '\0';
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	n = fread(out, 1, cap - 1u, f);
+	fclose(f);
+	while (n > 0 && (out[n - 1u] <= ' '))
+		n--;
+	out[n] = '\0';
+	return n > 0 ? 0 : -1;
+}
+
+RADIO_SMALL
+int radio_cold_requested(const struct radio_warm_opts *opts)
+{
+	const char *env;
+
+	if (opts && opts->force_cold)
+		return 1;
+	env = getenv("W1700K_COLD_BRINGUP");
+	return env && (!strcmp(env, "1") || !strcmp(env, "true") || !strcmp(env, "yes") || !strcmp(env, "TRUE"));
+}
+
+RADIO_NOINLINE
+static int warm_fail(struct radio_warm_info *info, enum radio_warm_reason reason, struct radio_err *err,
+		     const char *msg)
+{
+	if (info) {
+		info->reason = reason;
+		snprintf(info->detail, sizeof(info->detail), "%s", msg);
+	}
+	if (err && !err->text[0])
+		snprintf(err->text, sizeof(err->text), "%s", msg);
+	return -1;
+}
+
+static int json_delim(char c)
+{
+	return c <= ' ' || c == ',' || c == '}' || c == ']';
+}
+
+/* Locate JSON value for `key` (returns pointer to first non-whitespace char after ':'). */
+RADIO_NOINLINE
+static const char *json_val(const char *json, const char *key)
+{
+	size_t klen = strlen(key);
+	const char *p = json;
+
+	while (p && (p = strchr(p, '"')) != NULL) {
+		if (!strncmp(p + 1, key, klen) && p[1 + klen] == '"') {
+			const char *q = p + 2 + klen;
+
+			while (*q && *q <= ' ')
+				q++;
+			if (*q == ':') {
+				for (q++; *q && *q <= ' '; q++)
+					;
+				return q;
+			}
+		}
+		for (p++; *p && *p != '"'; p++)
+			if (*p == '\\' && p[1])
+				p++;
+		if (*p == '"')
+			p++;
+	}
+	return NULL;
+}
+
+RADIO_NOINLINE
+static int json_get_bool(const char *json, const char *key, int *out)
+{
+	const char *v = json_val(json, key);
+
+	if (!v)
+		return 0;
+	if (!strncmp(v, "true", 4) && json_delim(v[4])) {
+		*out = 1;
+		return 1;
+	}
+	if (!strncmp(v, "false", 5) && json_delim(v[5])) {
+		*out = 0;
+		return 1;
+	}
+	return 0;
+}
+
+RADIO_NOINLINE
+static int json_get_str(const char *json, const char *key, char *out, size_t cap)
+{
+	const char *v = json_val(json, key);
+	size_t o = 0;
+
+	if (!v || *v != '"' || !out || cap == 0)
+		return 0;
+	for (v++; *v && *v != '"'; v++) {
+		if (*v == '\\' && v[1])
+			v++;
+		if (o + 1u >= cap)
+			return 0;
+		out[o++] = *v;
+	}
+	if (*v != '"')
+		return 0;
+	out[o] = '\0';
+	return 1;
+}
+
+RADIO_NOINLINE
+static int session_is_excluded(const char *s)
+{
+	static const char *const bad[] = { "tx", "TX", "w1700k-tx", "loopback", "special" };
+
+	if (!s || !*s)
+		return 0;
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		if (!strcmp(s, bad[i]))
+			return 1;
+	return !strncmp(s, "tx-", 3) || !strncmp(s, "tx_", 3);
+}
+
+RADIO_NOINLINE
+static int read_small_file(const char *path, char *buf, size_t cap)
+{
+	FILE *f = (path && *path && buf && cap >= 2u) ? fopen(path, "r") : NULL;
+	size_t n;
+
+	if (!f)
+		return -1;
+	n = fread(buf, 1, cap - 1u, f);
+	fclose(f);
+	buf[n] = '\0';
+	return n > 0 ? 0 : -1;
+}
+
+RADIO_SMALL
+int radio_warm_check_state(const struct radio_warm_opts *opts, char *fw_sha_out, struct radio_warm_info *info)
+{
+	static const char *const tx_keys[] = { "tx", "loopback", "special" };
+	char want_sha[RADIO_SHA256_HEX_LEN + 1], got_sha[RADIO_SHA256_HEX_LEN + 1];
+	char cur_boot[64], st_boot[64], sess[64], mode[32], warm_path[256], json[4096];
+	const char *busy;
+	int from_warm = 0, flag = 0;
+
+	if (info)
+		memset(info, 0, sizeof(*info));
+	if (radio_cold_requested(opts))
+		return warm_fail(info, RADIO_WARM_FORCED_COLD, NULL, "forced cold");
+	if (opts && session_is_excluded(opts->session))
+		return warm_fail(info, RADIO_WARM_TX_EXCLUDED, NULL, "tx/special excluded");
+	if (radio_firmware_sha256(resolve_fw_json_path(opts), want_sha) != 0)
+		return warm_fail(info, RADIO_WARM_FW_SHA_MISMATCH, NULL, "firmware.json missing");
+	if (opts && opts->state_path && opts->state_path[0] &&
+	    read_small_file(opts->state_path, json, sizeof(json)) == 0) {
+		from_warm = 0;
+	} else if (resolve_warm_path(opts, warm_path, sizeof(warm_path)) == 0 &&
+		   read_small_file(warm_path, json, sizeof(json)) == 0) {
+		from_warm = 1;
+	} else {
+		return warm_fail(info, RADIO_WARM_NO_STATE, NULL, "no warm state");
+	}
+	if (!json_get_bool(json, "loaded", &flag) || !flag)
+		return warm_fail(info, RADIO_WARM_BAD_STATE, NULL, "state not loaded");
+	if (from_warm && (!json_get_bool(json, "clean_stop", &flag) || !flag))
+		return warm_fail(info, RADIO_WARM_BAD_STATE, NULL, "unclean prior stop");
+	for (size_t i = 0; i < sizeof(tx_keys) / sizeof(tx_keys[0]); i++)
+		if (json_get_bool(json, tx_keys[i], &flag) && flag)
+			return warm_fail(info, RADIO_WARM_TX_EXCLUDED, NULL, "tx/special session");
+	if ((json_get_str(json, "firmware_mode", mode, sizeof(mode)) && strcmp(mode, "rx") != 0) ||
+	    (json_get_str(json, "session", sess, sizeof(sess)) && session_is_excluded(sess)))
+		return warm_fail(info, RADIO_WARM_TX_EXCLUDED, NULL, "tx/special session");
+	busy = from_warm ? NULL : json_val(json, "busy");
+	if (busy && (strncmp(busy, "null", 4) != 0 || !json_delim(busy[4])))
+		return warm_fail(info, RADIO_WARM_BUSY, NULL, "radio busy");
+	if (json_get_str(json, "boot_id", st_boot, sizeof(st_boot)) && st_boot[0] &&
+	    radio_read_boot_id(opts ? opts->boot_id_path : NULL, cur_boot, sizeof(cur_boot)) == 0 &&
+	    strcmp(st_boot, cur_boot) != 0)
+		return warm_fail(info, RADIO_WARM_BOOT_MISMATCH, NULL, "boot_id mismatch");
+	if ((!json_get_str(json, "firmware_sha256", got_sha, sizeof(got_sha)) &&
+	     !json_get_str(json, "fw_sha256", got_sha, sizeof(got_sha))) ||
+	    strcmp(got_sha, want_sha) != 0)
+		return warm_fail(info, RADIO_WARM_FW_SHA_MISMATCH, NULL, "firmware SHA mismatch");
+	if (fw_sha_out)
+		memcpy(fw_sha_out, want_sha, RADIO_SHA256_HEX_LEN + 1u);
+	return 0;
+}
+
+RADIO_SMALL
+int radio_warm_probe_wm(const struct radio_io *io, uint32_t required_band_mask, struct radio_warm_info *info,
+			struct radio_err *err)
+{
+	uint32_t st[WM_STATUS_WORDS], ctl_st[2], first_beat;
+	uint32_t occ_a = MT7996_PROBE_OCC_PERIOD, occ_v = 0;
+
+	if (!io || !io->ctl || !io->nap || radio_status(io, st, err))
+		return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM probe read failed");
+	if (st[WM_MAGIC_AT / 4] != MT7996_PROBE_OWN_WM_MAGIC || st[WM_VERSION_AT / 4] != WM_VERSION ||
+	    st[WM_STATE_AT / 4] != WM_STATE_RUNNING)
+		return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM magic/state mismatch");
+	if (st[WM_UNLOCK / 4] != 0u)
+		return warm_fail(info, RADIO_WARM_WM_UNLOCKED, err, "WM unlocked/loopback");
+	if (!(st[WM_RADIO_STATE / 4] & RADIO_STATE_UP))
+		return warm_fail(info, RADIO_WARM_WM_NOT_UP, err, "WM radio not up");
+	for (uint32_t b = 0; b < RADIO_BANDS_MAX; b++)
+		if ((required_band_mask & (1u << b)) && !(st[WM_RADIO_STATE / 4] & RADIO_STATE_CHAN(b)))
+			return warm_fail(info, RADIO_WARM_WM_NOT_UP, err, "WM band not ready");
+	for (int waited = 0; st[WM_RADIO_REQ / 4] != st[WM_RADIO_ACK / 4]; waited += 5) {
+		if (waited >= 50)
+			return warm_fail(info, RADIO_WARM_WM_BUSY, err, "WM stream/cmd active");
+		io->nap(io->ctx, 5);
+		if (radio_status(io, st, err))
+			return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM probe read failed");
+	}
+	if (rd(io, MT7996_PROBE_CTL_REQ, ctl_st, 2, err) || ctl_st[0] != ctl_st[1])
+		return warm_fail(info, RADIO_WARM_WM_BUSY, err, "WM CTL active");
+	first_beat = st[WM_BEATS_AT / 4];
+	for (int waited = 0;; waited += POLL_MS) {
+		if (waited > 0) {
+			if (radio_status(io, st, err) || st[WM_MAGIC_AT / 4] != MT7996_PROBE_OWN_WM_MAGIC ||
+			    st[WM_STATE_AT / 4] != WM_STATE_RUNNING)
+				return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM stopped");
+			if (st[WM_BEATS_AT / 4] != first_beat)
+				break;
+		}
+		if (waited >= 100)
+			return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM heartbeat stalled");
+		io->nap(io->ctx, POLL_MS);
+	}
+	if (wr(io, &occ_a, &occ_v, 1, err))
+		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "OCC clear failed");
+	return 0;
+}
+
+RADIO_SMALL
+int radio_warm_reconfigure(const struct radio_io *io, const struct radio_multi_plan *plan,
+			   struct radio_warm_info *info, struct radio_err *err)
+{
+	uint32_t order[RADIO_BANDS_MAX], count = 0, outs[MT7996_PROBE_CTL_RF_OUT_MAX];
+
+	if (!io || !plan || plan->select_band >= RADIO_BANDS_MAX || !(plan->band_mask & (1u << plan->select_band)))
+		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "invalid warm plan");
+	for (uint32_t b = 0; b < RADIO_BANDS_MAX; b++)
+		if (b != plan->select_band && (plan->band_mask & (1u << b)))
+			order[count++] = b;
+	order[count++] = plan->select_band;
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t b = order[i];
+		const struct radio_band_cfg *c = &plan->band[b];
+
+		if (radio_cmd(io, "rate", RADIO_OP_RATE, b, c->bw, 0, 0, 10000, err) ||
+		    radio_cmd(io, "capture", RADIO_OP_CAPTURE, b, c->bw, 0, 0, 10000, err) ||
+		    radio_rf(io, MT7996_PROBE_CTL_RF_FILTER, b, c->filter_mhz, 0, NULL, err) != 0 ||
+		    radio_rf(io, MT7996_PROBE_CTL_RF_TUNE, b, (uint32_t)c->lo_hz, (uint32_t)(c->lo_hz >> 32),
+			     NULL, err) != 0)
+			return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "fast reconfigure failed");
+	}
+	if (radio_cmd(io, "select", RADIO_OP_SELECT, plan->select_band, 0, 0, 0, 10000, err) ||
+	    radio_gain_band(io, plan->select_band, plan->lna, plan->lpf, err) ||
+	    radio_rf(io, MT7996_PROBE_CTL_RF_LOCKS, 0, 0, 0, outs, err) < 0)
+		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "select/gain/locks failed");
+	if (info)
+		memcpy(info->locks, outs, sizeof(info->locks));
+	if (outs[plan->select_band] & 3u)
+		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "synthesizer unlocked");
+	return 0;
+}
+
+static unsigned int mono_diff_ms(const struct timespec *a, const struct timespec *b)
+{
+	int64_t ns = ((int64_t)b->tv_sec - (int64_t)a->tv_sec) * 1000000000ll +
+		     ((int64_t)b->tv_nsec - (int64_t)a->tv_nsec);
+
+	return ns > 0 ? (unsigned int)(ns / 1000000ll) : 0u;
+}
+
+RADIO_SMALL
+int radio_try_warm_multi(const struct radio_io *io, const struct radio_multi_plan *plan,
+			 const struct radio_warm_opts *opts, struct radio_warm_info *info, struct radio_err *err)
+{
+	struct radio_warm_info local;
+	struct radio_warm_info *out = info ? info : &local;
+	struct timespec t0, t1;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (radio_warm_check_state(opts, NULL, out) != 0)
+		return -1;
+	if (opts && opts->acquire_host && opts->acquire_host(opts->hook_ctx) != 0)
+		return warm_fail(out, RADIO_WARM_ACQUIRE_FAIL, err, "acquire_host failed");
+	if (radio_warm_probe_wm(io, plan ? plan->band_mask : 0u, out, err) != 0)
+		return -1;
+	if (radio_warm_reconfigure(io, plan, out, err) != 0)
+		return -1;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	out->used_warm = 1;
+	out->reason = RADIO_WARM_OK;
+	out->elapsed_ms = mono_diff_ms(&t0, &t1);
+	snprintf(out->detail, sizeof(out->detail), "warm handoff ok in %u ms", out->elapsed_ms);
+	fprintf(stderr, "radio: warm handoff ok in %u ms\n", out->elapsed_ms);
+	return 0;
+}
+
+RADIO_SMALL
+int radio_try_warm(const struct radio_io *io, const struct radio_plan *plan, const struct radio_warm_opts *opts,
+		   struct radio_warm_info *info, struct radio_err *err)
+{
+	struct radio_multi_plan mp;
+
+	if (!plan)
+		return -1;
+	memset(&mp, 0, sizeof(mp));
+	mp.band[0] = (struct radio_band_cfg){ .lo_hz = plan->lo_hz, .bw = plan->bw, .filter_mhz = plan->filter_mhz };
+	mp.band[1] = (struct radio_band_cfg){ .lo_hz = 5250000000ull, .bw = 3, .filter_mhz = 320 };
+	mp.band[2] = (struct radio_band_cfg){ .lo_hz = 6105000000ull, .bw = 3, .filter_mhz = 320 };
+	mp.band_mask = 0x7u;
+	mp.select_band = 0u;
+	mp.lna = plan->lna;
+	mp.lpf = plan->lpf;
+	return radio_try_warm_multi(io, &mp, opts, info, err);
+}
+
+RADIO_SMALL
+int radio_warm_mark(const struct radio_warm_opts *opts, int clean_stop)
+{
+	char path[256], tmp[300], sha[RADIO_SHA256_HEX_LEN + 1], boot[64] = "";
+	char text[512];
+	const char *sess = (opts && opts->session && opts->session[0]) ? opts->session : "rx";
+	FILE *f;
+	int n;
+
+	if (resolve_warm_path(opts, path, sizeof(path)) != 0)
+		return -1;
+	if (session_is_excluded(sess) || radio_firmware_sha256(resolve_fw_json_path(opts), sha) != 0) {
+		unlink(path);
+		return -1;
+	}
+	(void)radio_read_boot_id(opts ? opts->boot_id_path : NULL, boot, sizeof(boot));
+	n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (n < 0 || (size_t)n >= sizeof(tmp))
+		return -1;
+	n = snprintf(text, sizeof(text),
+		     "{\"boot_id\":\"%s\",\"loaded\":true,\"firmware_sha256\":\"%s\","
+		     "\"tx\":false,\"session\":\"%s\",\"clean_stop\":%s,\"bands_ready\":[0,1,2]}\n",
+		     boot, sha, sess, clean_stop ? "true" : "false");
+	if (n < 0 || (size_t)n >= sizeof(text))
+		return -1;
+	f = fopen(tmp, "wb");
+	if (!f)
+		return -1;
+	if (fwrite(text, 1, (size_t)n, f) != (size_t)n || fclose(f) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+RADIO_SMALL
+void radio_warm_invalidate(const struct radio_warm_opts *opts)
+{
+	char path[256];
+
+	if (resolve_warm_path(opts, path, sizeof(path)) == 0)
+		unlink(path);
 }

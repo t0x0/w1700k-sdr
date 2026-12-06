@@ -114,7 +114,7 @@ _Static_assert(sizeof(ladder_less_db) / sizeof(ladder_less_db[0]) == sizeof(ladd
 struct options {
 	const char *device, *replay, *write_path, *listen, *load, *eeprom, *status, *state, *gps, *gain_steps;
 	int port, ci16, gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, shed_given, drop_given;
-	int set_clock, gps_only, triband, mac_dwell_ms;
+	int set_clock, gps_only, triband, mac_dwell_ms, cold;
 	long gps_baud;
 	struct sniff_cfg sniff;
 };
@@ -251,7 +251,7 @@ static int usage(void)
 		"       [--workers N] [--bad-fcs] [--no-phy-records] [--noise-dbm DBM|none] [--cal DB]\n"
 		"       [--open-db DB] [--shed-ms MS] [--beacon-dedup-ms MS] [--triband] [--mac-dwell-ms MS]\n"
 		"       [--drop-ms MS] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
-		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
+		"       [--set-clock] [--cold] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
 		"       w1700k-sniffd --replay FILE [--ci16] [--write FILE] [--serve-clients N] [--gps FILE]\n"
 		"       [--gain-steps S:DB[,S:DB]...] [--rate ...] [--lo ...]\n"
 		"       w1700k-sniffd --gps-only --gps PORT [--gps-baud N] [--set-clock]\n");
@@ -333,6 +333,8 @@ static int parse(int argc, char **argv, struct options *o)
 			o->gps_only = 1;
 		} else if (!strcmp(a, "--triband")) {
 			o->triband = 1;
+		} else if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 		} else if (!v) {
 			return -1;
 		} else if (!strcmp(a, "--mac-dwell-ms")) {
@@ -1238,9 +1240,8 @@ static void report(const struct options *o, const char *state, const char *error
  * controller.py STATE_FILE, kernel/w1700k_sdr/ledd.h): loaded and tuned, and busy with us. */
 static void publish(const struct options *o, int up)
 {
-	char text[1536], boot[64] = "";
+	char text[1664], boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "";
 	struct timespec t;
-	FILE *f;
 
 	if (!o->state)
 		return;
@@ -1248,15 +1249,12 @@ static void publish(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
-	f = fopen("/proc/sys/kernel/random/boot_id", "r");
-	if (f) {
-		if (fscanf(f, "%63s", boot) != 1)
-			boot[0] = 0;
-		fclose(f);
-	}
+	(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+	(void)radio_firmware_sha256(NULL, fw_sha);
 	clock_gettime(CLOCK_BOOTTIME, &t);
 	snprintf(text, sizeof(text),
-		 "{\"boot_id\": \"%s\", \"loaded\": true, \"band\": 0, \"lo_lock\": {}, \"bands\": {"
+		 "{\"boot_id\": \"%s\", \"loaded\": true, \"firmware_sha256\": \"%s\", \"tx\": false, "
+		 "\"band\": 0, \"lo_lock\": {}, \"bands\": {"
 		 "\"0\": {\"lo_hz\": %.0f, \"sample_rate\": %.0f, \"capture_rate\": %.0f}, "
 		 "\"1\": {\"lo_hz\": 5250000000, \"sample_rate\": 320000000, \"capture_rate\": 320000000}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"sample_rate\": 320000000, \"capture_rate\": 320000000}}, "
@@ -1268,28 +1266,45 @@ static void publish(const struct options *o, int up)
 		 "\"synth_locked\": [true, true, true], \"session\": \"sniffer\", "
 		 "\"busy\": \"sniffing 802.11 on the unit (w1700k-sniffer stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->sniff.lo_hz, o->sniff.fs, o->sniff.fs, o->sniff.lo_hz,
+		 boot, fw_sha, o->sniff.lo_hz, o->sniff.fs, o->sniff.fs, o->sniff.lo_hz,
 		 o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
 		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
+static int dev_acquire_host(void *ctx)
+{
+	struct device *d = ctx;
+
+	return (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
-	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	uint8_t *file = malloc(16384);
+	FILE *f;
+	size_t n;
 
+	if (!file)
+		return -1;
+	f = fopen(path, "rb");
+	n = f ? fread(file, 1, 16384, f) : 0;
 	if (f)
 		fclose(f);
 	/* 16 KiB as the calibration partition holds it, the image at its start (chip 0x7990) and
 	 * nothing behind its 7680 bytes; or those bytes alone (host/w1700k/radio.py eeprom_image). */
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+	}
+	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++) {
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
+	}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1302,34 +1317,54 @@ static int session(const struct options *o, struct device *d, struct sink *sink,
 				   .bw = o->sniff.fs == 160e6 ? 2 : o->sniff.fs == 80e6 ? 1 : 0,
 				   .filter_mhz = (uint32_t)o->filter_mhz };
 	struct radio_err err = { "" };
+	struct radio_warm_opts wopts = {
+		.state_path = o->state,
+		.session = "sniffer",
+		.force_cold = o->cold,
+		.acquire_host = dev_acquire_host,
+		.hook_ctx = d,
+	};
+	struct radio_warm_info winfo;
 	struct sniff_cfg cfg = o->sniff;
 	struct sniff *s = NULL;
 	struct mac_mon *mm = NULL;
 	pthread_mutex_t rf_lock = PTHREAD_MUTEX_INITIALIZER;
 	uint8_t eeprom[RADIO_EEPROM_BYTES], block[256];
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, radio_healthy = 0;
 
 	plan.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna;
 	plan.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf;
 	report(o, "loading", "", NULL, NULL, sink, rung);
 	dev_unmap(d);
-	if (system(o->load)) {
-		snprintf(error, size, "the firmware did not load (%s)", o->load);
+	if (radio_try_warm(&io, &plan, &wopts, &winfo, &err) != 0) {
+		if (winfo.reason != RADIO_WARM_NO_STATE)
+			say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+		radio_warm_invalidate(&wopts);
+		err.text[0] = '\0';
+		if (system(o->load)) {
+			snprintf(error, size, "the firmware did not load (%s)", o->load);
+			return 1;
+		}
+		if (read_eeprom(o->eeprom, eeprom)) {
+			snprintf(error, size, "%s is not this unit's calibration", o->eeprom);
+			return 1;
+		}
+		if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+			snprintf(error, size, "host ownership: %s", strerror(errno));
+			return 1;
+		}
+		if (radio_bring_up(&io, &plan, eeprom, &err)) {
+			snprintf(error, size, "%s", err.text);
+			return 1;
+		}
+	}
+	if (dev_map(d)) {
+		radio_warm_invalidate(&wopts);
+		snprintf(error, size, "the stream ring could not be mapped");
 		return 1;
 	}
-	if (read_eeprom(o->eeprom, eeprom)) {
-		snprintf(error, size, "%s is not this unit's calibration", o->eeprom);
-		return 1;
-	}
-	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		snprintf(error, size, "host ownership: %s", strerror(errno));
-		return 1;
-	}
-	if (radio_bring_up(&io, &plan, eeprom, &err) || dev_map(d)) {
-		snprintf(error, size, "%s", err.text[0] ? err.text : "the stream ring could not be mapped");
-		return 1;
-	}
+	radio_healthy = 1;
 	/* What the ring keeps before the radio writes over it, less a fifth, and less what the
 	 * workers need to get through a burst. */
 	{
@@ -1453,6 +1488,10 @@ static int session(const struct options *o, struct device *d, struct sink *sink,
 	pthread_mutex_destroy(&rf_lock);
 	sniff_free(s);
 	publish(o, 0);
+	if (again == 0 && radio_healthy && !error[0])
+		radio_warm_mark(&wopts, 1);
+	else
+		radio_warm_invalidate(&wopts);
 	dev_unmap(d);
 	return again;
 }

@@ -75,6 +75,7 @@ struct sdr_opts {
 	int lna;
 	int lpf;
 	int dry_run;
+	int cold;
 	int lo_given;
 	uint64_t lo_hz;
 };
@@ -409,8 +410,7 @@ static void write_status(const struct sdr_opts *o, const char *state, const char
 
 static void publish_state(const struct sdr_opts *o, const char *packing, int link_mbps, const int locked[3])
 {
-	char boot[64] = "", text[2048];
-	FILE *f;
+	char boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "", text[2048];
 	uint64_t lo[3] = { default_lo_hz(0), default_lo_hz(1), default_lo_hz(2) };
 	int sr[3] = { 320, 320, 320 };
 	int flt[3] = { 320, 320, 320 };
@@ -421,12 +421,8 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 	sr[o->band] = o->rate_msps;
 	flt[o->band] = o->filter_mhz;
 
-	f = fopen("/proc/sys/kernel/random/boot_id", "r");
-	if (f) {
-		if (fscanf(f, "%63s", boot) != 1)
-			boot[0] = '\0';
-		fclose(f);
-	}
+	(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+	(void)radio_firmware_sha256(NULL, fw_sha);
 	char pack_json[32];
 
 	if (packing && *packing)
@@ -445,7 +441,8 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 	}
 
 	snprintf(text, sizeof(text),
-		 "{\"boot_id\": \"%s\", \"loaded\": true, \"band\": %d, \"lo_lock\": {}, \"bands\": {"
+		 "{\"boot_id\": \"%s\", \"loaded\": true, \"firmware_sha256\": \"%s\", \"tx\": false, "
+		 "\"band\": %d, \"lo_lock\": {}, \"bands\": {"
 		 "\"0\": {\"lo_hz\": %llu, \"sample_rate\": %llu, \"capture_rate\": %llu}, "
 		 "\"1\": {\"lo_hz\": %llu, \"sample_rate\": %llu, \"capture_rate\": %llu}, "
 		 "\"2\": {\"lo_hz\": %llu, \"sample_rate\": %llu, \"capture_rate\": %llu}}, "
@@ -456,7 +453,7 @@ static void publish_state(const struct sdr_opts *o, const char *packing, int lin
 		 "\"2\": {\"lo_hz\": %llu, \"agc\": %s, \"lna\": %s, \"lpf\": %s, \"filter_mhz\": %d}}, "
 		 "\"synth_locked\": [%s, %s, %s], \"relocks\": [1, 1, 1], "
 		 "\"session\": \"sdr\", \"busy\": null, \"busy_since\": null}",
-		 boot, o->band,
+		 boot, fw_sha, o->band,
 		 (unsigned long long)lo[0], (unsigned long long)sr[0] * 1000000ull, (unsigned long long)sr[0] * 1000000ull,
 		 (unsigned long long)lo[1], (unsigned long long)sr[1] * 1000000ull, (unsigned long long)sr[1] * 1000000ull,
 		 (unsigned long long)lo[2], (unsigned long long)sr[2] * 1000000ull, (unsigned long long)sr[2] * 1000000ull,
@@ -721,7 +718,7 @@ static int usage(void)
 		"       [--iface IF] [--src-ip IP] [--dst-ip IP] [--dst-mac MAC] [--port N] [--ports N]\n"
 		"       [--band 0|1|2] [--lo HZ] [--rate 40|80|160|320] [--filter 20|40|80|160|320]\n"
 		"       [--packing auto|raw|half|full|split|16|14|8|7] [--piece BYTES] [--gain auto|agc|LNA,LPF]\n"
-		"       [--status FILE] [--state FILE] [--hold FILE] [--dry-run]\n");
+		"       [--status FILE] [--state FILE] [--hold FILE] [--cold] [--dry-run]\n");
 	return 2;
 }
 
@@ -733,6 +730,10 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 
 		if (!strcmp(a, "--dry-run")) {
 			o->dry_run = 1;
+			continue;
+		}
+		if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 			continue;
 		}
 		if (!v)
@@ -850,6 +851,13 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 	return 0;
 }
 
+static int dev_acquire_host_fd(void *ctx)
+{
+	int fd = *(int *)ctx;
+
+	return (ioctl(fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int run_session(const struct sdr_opts *o)
 {
 	int link_mbps = 10000, mtu = 9216;
@@ -867,47 +875,100 @@ static int run_session(const struct sdr_opts *o)
 
 	char mac_buf[32] = "";
 	const char *dst_mac = o->dst_mac;
+	struct radio_err rerr = { "" };
+	int locked[3] = { 0, 0, 0 };
+	int fd = -1, warm_ok = 0;
+	struct radio_warm_opts wopts = {
+		.state_path = o->state_path,
+		.session = "sdr",
+		.force_cold = o->cold,
+		.acquire_host = dev_acquire_host_fd,
+		.hook_ctx = &fd,
+	};
+	struct radio_warm_info winfo;
 
 	write_status(o, "loading", packing, "", link_mbps, mtu, "");
-	if (run_load(o->load_bin) != 0) {
-		say("firmware load failed (%s load)", o->load_bin);
-		write_status(o, "error", packing, "", link_mbps, mtu, "firmware load failed");
-		return 1;
-	}
 
-	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
+	if (radio_warm_check_state(&wopts, NULL, &winfo) == 0) {
+		fd = open(o->device, O_RDWR | O_CLOEXEC);
+		struct w1700k_sdr_info info = { 0 };
 
-	if (!eeprom || read_eeprom(o->eeprom_path, eeprom) != 0) {
-		free(eeprom);
-		say("cannot read calibration EEPROM %s", o->eeprom_path);
-		write_status(o, "error", packing, "", link_mbps, mtu, "cannot read calibration EEPROM");
-		return 1;
-	}
+		if (fd >= 0 && ioctl(fd, W1700K_SDR_GET_INFO, &info) == 0 &&
+		    info.abi_version == W1700K_SDR_ABI_VERSION) {
+			const struct radio_io wio = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &fd };
+			struct radio_multi_plan mp = {
+				.band = {
+					[0] = { .lo_hz = default_lo_hz(0), .bw = 3, .filter_mhz = 320 },
+					[1] = { .lo_hz = default_lo_hz(1), .bw = 3, .filter_mhz = 320 },
+					[2] = { .lo_hz = default_lo_hz(2), .bw = 3, .filter_mhz = 320 },
+				},
+				.band_mask = 0x7u,
+				.select_band = (uint32_t)o->band,
+				.lna = o->agc ? -1 : o->lna,
+				.lpf = o->agc ? 0 : o->lpf,
+			};
 
-	int fd = open(o->device, O_RDWR | O_CLOEXEC);
-	struct w1700k_sdr_info info = { 0 };
-
-	if (fd < 0 || ioctl(fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
-		free(eeprom);
-		say("%s: %s", o->device, strerror(errno));
-		if (fd >= 0)
+			mp.band[o->band].lo_hz = o->lo_hz;
+			mp.band[o->band].bw = rate_code_of(o->rate_msps);
+			mp.band[o->band].filter_mhz = (uint32_t)o->filter_mhz;
+			if (radio_try_warm_multi(&wio, &mp, &wopts, &winfo, &rerr) == 0) {
+				locked[0] = (winfo.locks[0] & 3u) == 0;
+				locked[1] = (winfo.locks[1] & 3u) == 0;
+				locked[2] = (winfo.locks[2] & 3u) == 0;
+				warm_ok = 1;
+			}
+		}
+		if (!warm_ok && fd >= 0) {
 			close(fd);
-		write_status(o, "error", packing, "", link_mbps, mtu, "cannot open radio device");
-		return 1;
+			fd = -1;
+		}
+	}
+
+	if (!warm_ok) {
+		if (winfo.reason != RADIO_WARM_NO_STATE)
+			say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+		radio_warm_invalidate(&wopts);
+		rerr.text[0] = '\0';
+		if (run_load(o->load_bin) != 0) {
+			say("firmware load failed (%s load)", o->load_bin);
+			write_status(o, "error", packing, "", link_mbps, mtu, "firmware load failed");
+			return 1;
+		}
+
+		uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
+
+		if (!eeprom || read_eeprom(o->eeprom_path, eeprom) != 0) {
+			free(eeprom);
+			say("cannot read calibration EEPROM %s", o->eeprom_path);
+			write_status(o, "error", packing, "", link_mbps, mtu, "cannot read calibration EEPROM");
+			return 1;
+		}
+
+		fd = open(o->device, O_RDWR | O_CLOEXEC);
+		struct w1700k_sdr_info info = { 0 };
+
+		if (fd < 0 || ioctl(fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
+			free(eeprom);
+			say("%s: %s", o->device, strerror(errno));
+			if (fd >= 0)
+				close(fd);
+			write_status(o, "error", packing, "", link_mbps, mtu, "cannot open radio device");
+			return 1;
+		}
+
+		const struct radio_io cio = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &fd };
+		int bu_rc = bring_up_all_bands(&cio, o, eeprom, locked, &rerr);
+
+		free(eeprom);
+		if (bu_rc != 0) {
+			say("radio bring-up failed: %s", rerr.text);
+			close(fd);
+			write_status(o, "error", packing, "", link_mbps, mtu, rerr.text);
+			return 1;
+		}
 	}
 
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &fd };
-	struct radio_err rerr = { "" };
-	int locked[3] = { 0, 0, 0 };
-	int bu_rc = bring_up_all_bands(&io, o, eeprom, locked, &rerr);
-
-	free(eeprom);
-	if (bu_rc != 0) {
-		say("radio bring-up failed: %s", rerr.text);
-		close(fd);
-		write_status(o, "error", packing, "", link_mbps, mtu, rerr.text);
-		return 1;
-	}
 
 	if (!dst_mac && (!uses_sender(packing, o->piece) || !strcmp(packing, "split"))) {
 		if (resolve_dst_mac(o->src_ip, o->dst_ip, o->iface, mac_buf, sizeof(mac_buf)))
@@ -1068,17 +1129,29 @@ static int run_session(const struct sdr_opts *o)
 	}
 
 	/* Wait for WM STREAM ack so the radio is cleanly back at rest. */
-	for (int w = 0; w < 6000 && radio_acked(&io, sreq, &sres, &rerr) == 0; w += 100)
+	int acked = 0;
+
+	for (int w = 0; w < 6000; w += 100) {
+		if (radio_acked(&io, sreq, &sres, &rerr) != 0) {
+			acked = 1;
+			break;
+		}
 		usleep(100000);
+	}
 	close(fd);
 
 	if (state_owned_by_sdr(o->state_path))
 		unlink(o->state_path);
 	if (stopping) {
+		if (acked)
+			radio_warm_mark(&wopts, 1);
+		else
+			radio_warm_invalidate(&wopts);
 		if (o->status_path)
 			unlink(o->status_path);
 		return 0;
 	}
+	radio_warm_invalidate(&wopts);
 	write_status(o, "error", packing, transport, link_mbps, mtu, "stream ended unexpectedly");
 	return 1;
 }

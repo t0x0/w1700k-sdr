@@ -83,7 +83,7 @@ struct options {
 	double lo_band0, lo_band1;
 	enum replay_fmt fmt;
 	int gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, drop_given;
-	int set_clock, gps_only;
+	int set_clock, gps_only, cold;
 	long gps_baud;
 	struct did_pipe_cfg pipe;
 };
@@ -259,7 +259,7 @@ static int usage(void)
 		"       [--rate MSPS] [--lo HZ] [--filter MHZ] [--gain auto|agc|LNA,LPF] [--workers N]\n"
 		"       [--icfo-bins N] [--turbo-iters N] [--open-db DB] [--noise-dbm DBM|none] [--cal DB]\n"
 		"       [--drop-ms MS] [--expire-ms MS] [--pump-cpu N] [--gps PORT] [--gps-baud N]\n"
-		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
+		"       [--set-clock] [--cold] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
 		"       w1700k-droneidd --replay FILE [--ci16|--cf32] [--write FILE] [--write-json FILE]\n"
 		"       [--serve-clients N] [--gps FILE] [--gain-steps S:DB[,S:DB]...] [--rate MSPS] [--lo HZ]\n"
 		"       w1700k-droneidd --gps-only --gps PORT [--gps-baud N] [--set-clock]\n");
@@ -331,6 +331,8 @@ static int parse(int argc, char **argv, struct options *o)
 			o->set_clock = 1;
 		} else if (!strcmp(a, "--gps-only")) {
 			o->gps_only = 1;
+		} else if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 		} else if (!v) {
 			return -1;
 		} else if (!strcmp(a, "--device")) {
@@ -1445,9 +1447,8 @@ static void write_status(struct app_ctx *app)
 
 static void publish_state(const struct options *o, int up)
 {
-	char text[1536], boot[64] = "";
+	char text[1664], boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "";
 	struct timespec t;
-	FILE *f;
 
 	if (!o->state)
 		return;
@@ -1455,18 +1456,15 @@ static void publish_state(const struct options *o, int up)
 		unlink(o->state);
 		return;
 	}
-	f = fopen("/proc/sys/kernel/random/boot_id", "r");
-	if (f) {
-		if (fscanf(f, "%63s", boot) != 1)
-			boot[0] = 0;
-		fclose(f);
-	}
+	(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+	(void)radio_firmware_sha256(NULL, fw_sha);
 	clock_gettime(CLOCK_BOOTTIME, &t);
 	double b0_lo = o->lo_band0 > 0.0 ? o->lo_band0 : DEFAULT_LO_BAND0;
 	double b1_lo = o->lo_band1 > 0.0 ? o->lo_band1 : DEFAULT_LO_BAND1;
 
 	snprintf(text, sizeof(text),
-		 "{\"boot_id\": \"%s\", \"loaded\": true, \"band\": %d, \"lo_lock\": {}, \"bands\": {"
+		 "{\"boot_id\": \"%s\", \"loaded\": true, \"firmware_sha256\": \"%s\", \"tx\": false, "
+		 "\"band\": %d, \"lo_lock\": {}, \"bands\": {"
 		 "\"0\": {\"lo_hz\": %.0f, \"sample_rate\": %.0f, \"capture_rate\": %.0f}, "
 		 "\"1\": {\"lo_hz\": %.0f, \"sample_rate\": %.0f, \"capture_rate\": %.0f}, "
 		 "\"2\": {\"lo_hz\": 6105000000, \"sample_rate\": 320000000, \"capture_rate\": 320000000}}, "
@@ -1478,27 +1476,44 @@ static void publish_state(const struct options *o, int up)
 		 "\"synth_locked\": [true, true, true], \"session\": \"droneid\", "
 		 "\"busy\": \"tracking DJI DroneID on the unit (w1700k-droneid stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->band, b0_lo, o->pipe.fs, o->pipe.fs, b1_lo, o->pipe.fs, o->pipe.fs,
+		 boot, fw_sha, o->band, b0_lo, o->pipe.fs, o->pipe.fs, b1_lo, o->pipe.fs, o->pipe.fs,
 		 b0_lo, o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
 		 b1_lo, o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
 		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
+static int dev_acquire_host(void *ctx)
+{
+	struct device *d = ctx;
+
+	return (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
-	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	uint8_t *file = malloc(16384);
+	FILE *f;
+	size_t n;
 
+	if (!file)
+		return -1;
+	f = fopen(path, "rb");
+	n = f ? fread(file, 1, 16384, f) : 0;
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+	}
+	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++) {
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
+	}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1516,10 +1531,18 @@ static int session(struct app_ctx *app)
 	struct device *d = app->dev;
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = d };
 	struct radio_err err = { "" };
+	struct radio_warm_opts wopts = {
+		.state_path = o->state,
+		.session = "droneid",
+		.force_cold = o->cold,
+		.acquire_host = dev_acquire_host,
+		.hook_ctx = d,
+	};
+	struct radio_warm_info winfo;
 	struct did_pipe *p = NULL;
 	uint8_t eeprom[RADIO_EEPROM_BYTES];
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1;
+	int rung = 0, quiet = 0, streaming = 0, again = 1, radio_healthy = 0;
 	int band1_ready = 0;
 
 	pthread_mutex_lock(&app->lock);
@@ -1548,58 +1571,83 @@ static int session(struct app_ctx *app)
 	write_status(app);
 
 	dev_unmap(d);
-	if (system(o->load)) {
-		set_error(app, "firmware load failed (%s)", o->load);
-		return 1;
-	}
-	if (read_eeprom(o->eeprom, eeprom)) {
-		set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
-		return 1;
-	}
-	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		set_error(app, "host ownership: %s", strerror(errno));
-		return 1;
-	}
-	if (radio_bring_up(&io, &plan, eeprom, &err)) {
-		set_error(app, "%s", err.text);
-		return 1;
-	}
-	/* Always configure Band 1 (5.8 GHz) alongside Band 0 (2.4 GHz) so dual-band auto-dwell
-	 * and live Web UI band switching work cleanly without reloading firmware. */
 	{
-		uint64_t lo = (uint64_t)lo1;
-		uint32_t outs[MT7996_PROBE_CTL_RF_OUT_MAX];
+		struct radio_multi_plan mp = {
+			.band = {
+				[0] = { .lo_hz = (uint64_t)lo0, .bw = bw, .filter_mhz = (uint32_t)cur_filter_mhz },
+				[1] = { .lo_hz = (uint64_t)lo1, .bw = bw, .filter_mhz = (uint32_t)cur_filter_mhz },
+				[2] = { .lo_hz = 6105000000ull, .bw = 3, .filter_mhz = 320 },
+			},
+			.band_mask = 0x7u,
+			.select_band = (uint32_t)active_band,
+			.lna = plan.lna,
+			.lpf = plan.lpf,
+		};
 
-		if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1, (uint32_t)cur_filter_mhz, 0, NULL, &err) < 0 ||
-		    radio_cmd(&io, "setup1", RADIO_OP_SETUP, 1, (uint32_t)lo, (uint32_t)(lo >> 32), bw, 60000, &err) ||
-		    radio_cmd(&io, "capture1", RADIO_OP_CAPTURE, 1, bw, 0, 0, 60000, &err) ||
-		    set_band_gain(&io, 1, plan.lna, plan.lpf, &err) ||
-		    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 0, 0, 0, outs, &err) < 0) {
-			if (init_band_mode == BAND_5G8) {
+		if (radio_try_warm_multi(&io, &mp, &wopts, &winfo, &err) == 0) {
+			band1_ready = (winfo.locks[1] & 3u) == 0;
+			(void)set_band_gain(&io, active_band == BAND_5G8 ? 0u : 1u, plan.lna, plan.lpf, &err);
+		} else {
+			if (winfo.reason != RADIO_WARM_NO_STATE)
+				say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+			radio_warm_invalidate(&wopts);
+			err.text[0] = '\0';
+			if (system(o->load)) {
+				set_error(app, "firmware load failed (%s)", o->load);
+				return 1;
+			}
+			if (read_eeprom(o->eeprom, eeprom)) {
+				set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
+				return 1;
+			}
+			if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+				set_error(app, "host ownership: %s", strerror(errno));
+				return 1;
+			}
+			if (radio_bring_up(&io, &plan, eeprom, &err)) {
 				set_error(app, "%s", err.text);
 				return 1;
 			}
-			say("band 1 (5.8 GHz) setup failed (%s); staying on 2.4 GHz", err.text);
-		} else if (outs[1] & 3u) {
-			if (init_band_mode == BAND_5G8) {
-				set_error(app, "band 1 synthesizer is not in lock at %.3f MHz", (double)lo / 1e6);
+			/* Always configure Band 1 (5.8 GHz) alongside Band 0 (2.4 GHz) so dual-band auto-dwell
+			 * and live Web UI band switching work cleanly without reloading firmware. */
+			{
+				uint64_t lo = (uint64_t)lo1;
+				uint32_t outs[MT7996_PROBE_CTL_RF_OUT_MAX];
+
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1, (uint32_t)cur_filter_mhz, 0, NULL, &err) < 0 ||
+				    radio_cmd(&io, "setup1", RADIO_OP_SETUP, 1, (uint32_t)lo, (uint32_t)(lo >> 32), bw, 60000, &err) ||
+				    radio_cmd(&io, "capture1", RADIO_OP_CAPTURE, 1, bw, 0, 0, 60000, &err) ||
+				    set_band_gain(&io, 1, plan.lna, plan.lpf, &err) ||
+				    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 0, 0, 0, outs, &err) < 0) {
+					if (init_band_mode == BAND_5G8) {
+						set_error(app, "%s", err.text);
+						return 1;
+					}
+					say("band 1 (5.8 GHz) setup failed (%s); staying on 2.4 GHz", err.text);
+				} else if (outs[1] & 3u) {
+					if (init_band_mode == BAND_5G8) {
+						set_error(app, "band 1 synthesizer is not in lock at %.3f MHz", (double)lo / 1e6);
+						return 1;
+					}
+					say("band 1 synthesizer not in lock at %.3f MHz; staying on 2.4 GHz", (double)lo / 1e6);
+				} else {
+					band1_ready = 1;
+				}
+			}
+			if (radio_cmd(&io, active_band == BAND_5G8 ? "select1" : "select0",
+				      RADIO_OP_SELECT, (uint32_t)active_band, 0, 0, 0, 60000, &err) ||
+			    set_band_gain(&io, (uint32_t)active_band, plan.lna, plan.lpf, &err)) {
+				set_error(app, "%s", err.text);
 				return 1;
 			}
-			say("band 1 synthesizer not in lock at %.3f MHz; staying on 2.4 GHz", (double)lo / 1e6);
-		} else {
-			band1_ready = 1;
 		}
 	}
-	if (radio_cmd(&io, active_band == BAND_5G8 ? "select1" : "select0",
-		      RADIO_OP_SELECT, (uint32_t)active_band, 0, 0, 0, 60000, &err) ||
-	    set_band_gain(&io, (uint32_t)active_band, plan.lna, plan.lpf, &err)) {
-		set_error(app, "%s", err.text);
-		return 1;
-	}
 	if (dev_map(d)) {
+		radio_warm_invalidate(&wopts);
 		set_error(app, "cannot map ring");
 		return 1;
 	}
+	radio_healthy = 1;
 
 	if (d->view.n_slices > d->view.slots + 64) {
 		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) * DID_SLICE_SAMPLES / cfg.fs;
@@ -1811,6 +1859,17 @@ static int session(struct app_ctx *app)
 	pthread_mutex_unlock(&app->lock);
 	did_pipe_free(p);
 	publish_state(o, 0);
+	{
+		int had_err;
+
+		pthread_mutex_lock(&app->lock);
+		had_err = app->error[0] != '\0';
+		pthread_mutex_unlock(&app->lock);
+		if (again == 0 && radio_healthy && !had_err)
+			radio_warm_mark(&wopts, 1);
+		else
+			radio_warm_invalidate(&wopts);
+	}
 	dev_unmap(d);
 	return again;
 }

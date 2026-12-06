@@ -658,6 +658,8 @@ static int do_bringup(struct dev *d, const struct radio_io *io, uint32_t bw)
 {
 	uint8_t ee[RADIO_EEPROM_BYTES];
 	struct radio_err err = { "" };
+	/* TX/loopback sessions must never leave a warm-handoff marker for RX services. */
+	unlink("/tmp/w1700k-state.json.warm");
 	if (system("/usr/sbin/w1700k-sniffer load")) {
 		fprintf(stderr, "w1700k-sniffer load failed\n");
 		return -1;
@@ -705,6 +707,7 @@ static int do_bringup(struct dev *d, const struct radio_io *io, uint32_t bw)
 static int ensure_radio_up(struct dev *d, const struct radio_io *io, uint32_t bw)
 {
 	uint32_t magic = 0;
+	unlink("/tmp/w1700k-state.json.warm");
 	if (!io->ctl(io->ctx, NULL, NULL, 0, WM_STATUS + WM_MAGIC_AT, &magic, 1) && magic == WM_MAGIC)
 		return 0;
 	return do_bringup(d, io, bw);

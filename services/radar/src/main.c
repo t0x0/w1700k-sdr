@@ -54,6 +54,7 @@ struct options {
 	int port;
 	int pump_cpu;
 	int demo;
+	int cold;
 	int replay_dual;
 	struct radar_config cfg;
 };
@@ -724,7 +725,7 @@ static void write_atomic_str(const char *path, const char *data, size_t len)
 		unlink(tmp);
 }
 
-static void write_status_file(struct app_ctx *app)
+static void write_status_only(struct app_ctx *app)
 {
 	if (app->o.status_path && *app->o.status_path) {
 		char *jbuf = malloc(24576);
@@ -737,17 +738,27 @@ static void write_status_file(struct app_ctx *app)
 			free(jbuf);
 		}
 	}
+}
+
+static void write_status_file(struct app_ctx *app)
+{
+	write_status_only(app);
 	if (app->o.state_path && *app->o.state_path && !app->o.demo) {
 		struct radar_config cfg;
+		char boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "";
 
+		(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+		(void)radio_firmware_sha256(NULL, fw_sha);
 		pthread_mutex_lock(&app->lock);
 		cfg = app->cfg;
 		pthread_mutex_unlock(&app->lock);
-		char sbuf[512];
+		char sbuf[768];
 		int n = snprintf(sbuf, sizeof(sbuf),
-				 "{\"session\":\"radar\",\"owner\":\"w1700k-radar\",\"pid\":%ld,"
-				 "\"port\":%d,\"band\":%d,\"channel\":%d,\"lo_hz\":%llu,\"dual_rx\":%s}\n",
-				 (long)getpid(), app->o.port, cfg.band, cfg.channel,
+				 "{\"boot_id\":\"%s\",\"loaded\":true,\"firmware_sha256\":\"%s\",\"tx\":false,"
+				 "\"session\":\"radar\",\"owner\":\"w1700k-radar\",\"pid\":%ld,"
+				 "\"port\":%d,\"band\":%d,\"channel\":%d,\"lo_hz\":%llu,\"dual_rx\":%s,"
+				 "\"busy\":\"running radar on the unit\"}\n",
+				 boot, fw_sha, (long)getpid(), app->o.port, cfg.band, cfg.channel,
 				 (unsigned long long)llround(cfg.freq_mhz * 1e6),
 				 cfg.dual_rx ? "true" : "false");
 
@@ -958,14 +969,29 @@ static int run_replay(struct app_ctx *app)
 
 /* ---- Live Radio Session ----------------------------------------------------------------------- */
 
+static int dev_acquire_host(void *ctx)
+{
+	struct device *d = ctx;
+
+	return (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int run_live_session(struct app_ctx *app)
 {
 	struct device *d = &app->dev;
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = d };
 	struct radio_err err = { "" };
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	struct radio_warm_opts wopts = {
+		.state_path = app->o.state_path,
+		.session = "radar",
+		.force_cold = app->o.cold,
+		.acquire_host = dev_acquire_host,
+		.hook_ctx = d,
+	};
+	struct radio_warm_info winfo;
+	uint8_t *eeprom = NULL;
 	uint32_t stream_req = 0;
-	int streaming = 0, quiet_ticks = 0;
+	int streaming = 0, quiet_ticks = 0, radio_healthy = 0;
 
 	pthread_mutex_lock(&app->lock);
 	struct radar_config cfg = app->cfg;
@@ -974,37 +1000,72 @@ static int run_live_session(struct app_ctx *app)
 	app->error_str[0] = '\0';
 	app->gain_rung = 0;
 	pthread_mutex_unlock(&app->lock);
-	write_status_file(app);
+	write_status_only(app);
 
 	dev_unmap(d);
-	if (system(app->o.load) != 0) {
+	{
+		struct radio_multi_plan mp = {
+			.band = {
+				[0] = { .lo_hz = (uint64_t)llround(radar_channel_freq_mhz(0, cfg.band == 0 ? cfg.channel : 6) * 1e6), .bw = 0, .filter_mhz = 40 },
+				[1] = { .lo_hz = (uint64_t)llround(radar_channel_freq_mhz(1, cfg.band == 1 ? cfg.channel : 36) * 1e6), .bw = 0, .filter_mhz = 40 },
+				[2] = { .lo_hz = (uint64_t)llround(radar_channel_freq_mhz(2, cfg.band == 2 ? cfg.channel : 37) * 1e6), .bw = 0, .filter_mhz = 40 },
+			},
+			.band_mask = 0x7u,
+			.select_band = (uint32_t)cfg.band,
+			.lna = cfg.gain_auto ? gain_ladder[0][0] : cfg.lna,
+			.lpf = cfg.gain_auto ? gain_ladder[0][1] : cfg.lpf,
+		};
+
+		if (radio_try_warm_multi(&io, &mp, &wopts, &winfo, &err) != 0) {
+			if (winfo.reason != RADIO_WARM_NO_STATE)
+				say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+			radio_warm_invalidate(&wopts);
+			err.text[0] = '\0';
+			if (system(app->o.load) != 0) {
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "firmware load failed");
+				pthread_mutex_unlock(&app->lock);
+				return 1;
+			}
+			eeprom = malloc(RADIO_EEPROM_BYTES);
+			if (!eeprom || read_eeprom(app->o.eeprom, eeprom) != 0) {
+				free(eeprom);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "cannot read EEPROM %s", app->o.eeprom);
+				pthread_mutex_unlock(&app->lock);
+				return 1;
+			}
+			if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
+				free(eeprom);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "acquire host: %s", strerror(errno));
+				pthread_mutex_unlock(&app->lock);
+				return 1;
+			}
+			if (radio_bring_up_multiband(&io, &cfg, eeprom, &err) != 0) {
+				free(eeprom);
+				pthread_mutex_lock(&app->lock);
+				snprintf(app->state_str, sizeof(app->state_str), "error");
+				snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "bringup failed");
+				pthread_mutex_unlock(&app->lock);
+				return 1;
+			}
+			free(eeprom);
+			eeprom = NULL;
+		}
+	}
+	if (dev_map(d) != 0) {
+		radio_warm_invalidate(&wopts);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
-		snprintf(app->error_str, sizeof(app->error_str), "firmware load failed");
+		snprintf(app->error_str, sizeof(app->error_str), "cannot map ring");
 		pthread_mutex_unlock(&app->lock);
 		return 1;
 	}
-	if (read_eeprom(app->o.eeprom, eeprom) != 0) {
-		pthread_mutex_lock(&app->lock);
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		snprintf(app->error_str, sizeof(app->error_str), "cannot read EEPROM %s", app->o.eeprom);
-		pthread_mutex_unlock(&app->lock);
-		return 1;
-	}
-	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
-		pthread_mutex_lock(&app->lock);
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		snprintf(app->error_str, sizeof(app->error_str), "acquire host: %s", strerror(errno));
-		pthread_mutex_unlock(&app->lock);
-		return 1;
-	}
-	if (radio_bring_up_multiband(&io, &cfg, eeprom, &err) != 0 || dev_map(d) != 0) {
-		pthread_mutex_lock(&app->lock);
-		snprintf(app->state_str, sizeof(app->state_str), "error");
-		snprintf(app->error_str, sizeof(app->error_str), "%s", err.text[0] ? err.text : "bringup failed");
-		pthread_mutex_unlock(&app->lock);
-		return 1;
-	}
+	radio_healthy = 1;
 
 	app->csi = radar_csi_new(cfg.dual_rx, RADAR_RAW_FS_HZ, on_csi_obs, app);
 	if (!app->csi) {
@@ -1014,6 +1075,7 @@ static int run_live_session(struct app_ctx *app)
 
 	if (stream_start(d, &io, cfg.dual_rx, &stream_req, &err) != 0) {
 		say("stream_start failed: %s", err.text);
+		radio_warm_invalidate(&wopts);
 		radar_csi_free(app->csi);
 		app->csi = NULL;
 		dev_unmap(d);
@@ -1025,6 +1087,7 @@ static int run_live_session(struct app_ctx *app)
 	atomic_store(&app->csi_reset_req, 0);
 	if (start_dsp_thread(app) != 0) {
 		say("cannot create DSP thread");
+		radio_warm_invalidate(&wopts);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state_str, sizeof(app->state_str), "error");
 		snprintf(app->error_str, sizeof(app->error_str), "cannot create DSP thread");
@@ -1041,6 +1104,7 @@ static int run_live_session(struct app_ctx *app)
 	app->stats.eff_lna = cfg.gain_auto ? gain_ladder[0][0] : cfg.lna;
 	app->stats.eff_lpf = cfg.gain_auto ? gain_ladder[0][1] : cfg.lpf;
 	pthread_mutex_unlock(&app->lock);
+	write_status_file(app);
 
 	double dt_slice = (cfg.dual_rx ? 1024.0 : 2048.0) / RADAR_RAW_FS_HZ;
 	double next_tick = mono_s();
@@ -1212,6 +1276,17 @@ static int run_live_session(struct app_ctx *app)
 		stream_stop(d, &io, stream_req);
 	radar_csi_free(app->csi);
 	app->csi = NULL;
+	{
+		int had_err;
+
+		pthread_mutex_lock(&app->lock);
+		had_err = app->error_str[0] != '\0';
+		pthread_mutex_unlock(&app->lock);
+		if (g_stop && radio_healthy && !had_err)
+			radio_warm_mark(&wopts, 1);
+		else
+			radio_warm_invalidate(&wopts);
+	}
 	dev_unmap(d);
 	return 0;
 }
@@ -1297,11 +1372,13 @@ static int parse_args(int argc, char **argv, struct options *o)
 			o->replay_dual = 1;
 		} else if (!strcmp(a, "--demo")) {
 			o->demo = 1;
+		} else if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
 			printf("usage: w1700k-radard [--device DEV] [--listen ADDR] [--port 57023] "
 			       "[--band 2g4|5g|6g] [--channel CH] [--mode detail|range] "
 			       "[--dual-rx|--single-rx] [--doppler-span 25] [--sensitivity 1.0] "
-			       "[--gain auto|LNA,LPF] [--pump-cpu 1] [--status FILE] [--state FILE] "
+			       "[--gain auto|LNA,LPF] [--pump-cpu 1] [--cold] [--status FILE] [--state FILE] "
 			       "[--replay FILE [--replay-dual]] [--demo]\n");
 			exit(0);
 		} else {

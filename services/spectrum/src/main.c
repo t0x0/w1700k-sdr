@@ -44,6 +44,7 @@ struct options {
 	const char *state_path;
 	int port;
 	int demo;
+	int cold;
 	struct spec_config cfg;
 };
 
@@ -231,10 +232,25 @@ static int read_eeprom(const char *path, uint8_t buf[RADIO_EEPROM_BYTES])
 	return 0;
 }
 
+static int dev_acquire_host(void *ctx)
+{
+	struct device *d = ctx;
+
+	return (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) ? -1 : 0;
+}
+
 static int bring_up_all_bands(struct app_state *app)
 {
 	uint8_t eeprom[RADIO_EEPROM_BYTES];
 	struct radio_err err = { "" };
+	struct radio_warm_opts wopts = {
+		.state_path = app->o.state_path,
+		.session = "spectrum",
+		.force_cold = app->o.cold,
+		.acquire_host = dev_acquire_host,
+		.hook_ctx = &app->dev,
+	};
+	struct radio_warm_info winfo;
 	const struct spec_band_plan *p0 = spec_band_plan(0);
 	struct radio_plan plan = {
 		.lo_hz = p0->steps[0].lo_hz,
@@ -244,18 +260,28 @@ static int bring_up_all_bands(struct app_state *app)
 		.lpf = app->cfg.gain.agc ? 0 : app->cfg.gain.lpf,
 	};
 
-	if (run_load_cmd(app->o.load) < 0)
-		return -1;
-	if (!app->o.eeprom || read_eeprom(app->o.eeprom, eeprom) < 0)
-		return -1;
-	/* radio_bring_up configures Band 1 @ 320 Msps (5250 MHz), Band 2 @ 320 Msps (6105 MHz),
-	 * and Band 0 @ plan (160 Msps, 2448 MHz), then locks synthesizers and selects Band 0. */
-	if (radio_bring_up(&app->io, &plan, eeprom, &err) < 0) {
-		say("radio bring-up failed: %s", err.text);
-		pthread_mutex_lock(&app->lock);
-		snprintf(app->error_str, sizeof(app->error_str), "%s", err.text);
-		pthread_mutex_unlock(&app->lock);
-		return -1;
+	if (radio_try_warm(&app->io, &plan, &wopts, &winfo, &err) != 0) {
+		if (winfo.reason != RADIO_WARM_NO_STATE)
+			say("warm handoff skipped (%s); using cold bring-up", winfo.detail);
+		radio_warm_invalidate(&wopts);
+		err.text[0] = '\0';
+		if (run_load_cmd(app->o.load) < 0)
+			return -1;
+		if (!app->o.eeprom || read_eeprom(app->o.eeprom, eeprom) < 0)
+			return -1;
+		if (dev_acquire_host(&app->dev) < 0) {
+			say("host ownership: %s", strerror(errno));
+			return -1;
+		}
+		/* radio_bring_up configures Band 1 @ 320 Msps (5250 MHz), Band 2 @ 320 Msps (6105 MHz),
+		 * and Band 0 @ plan (160 Msps, 2448 MHz), then locks synthesizers and selects Band 0. */
+		if (radio_bring_up(&app->io, &plan, eeprom, &err) < 0) {
+			say("radio bring-up failed: %s", err.text);
+			pthread_mutex_lock(&app->lock);
+			snprintf(app->error_str, sizeof(app->error_str), "%s", err.text);
+			pthread_mutex_unlock(&app->lock);
+			return -1;
+		}
 	}
 	app->cap.cur_band = 0;
 	app->cap.cur_lo[0] = p0->steps[0].lo_hz;
@@ -366,7 +392,7 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 	return pos + tail;
 }
 
-static void write_status_and_state(struct app_state *app)
+static void write_status_only(struct app_state *app)
 {
 	if (app->o.status_path) {
 		char buf[4096];
@@ -375,17 +401,25 @@ static void write_status_and_state(struct app_state *app)
 		if (n > 0)
 			write_file_atomic(app->o.status_path, buf);
 	}
+}
+
+static void write_status_and_state(struct app_state *app)
+{
+	write_status_only(app);
 	if (app->o.state_path && app->o.state_path[0] && !app->o.demo) {
-		char sbuf[512];
+		char sbuf[768], boot[64] = "", fw_sha[RADIO_SHA256_HEX_LEN + 1] = "";
 		uint32_t bands_mask;
 
+		(void)radio_read_boot_id(NULL, boot, sizeof(boot));
+		(void)radio_firmware_sha256(NULL, fw_sha);
 		pthread_mutex_lock(&app->lock);
 		bands_mask = app->cfg.bands_mask;
 		pthread_mutex_unlock(&app->lock);
 		snprintf(sbuf, sizeof(sbuf),
-			 "{\"session\":\"spectrum\",\"owner\":\"w1700k-spectrum\",\"pid\":%ld,"
-			 "\"port\":%d,\"bands_mask\":%u}\n",
-			 (long)getpid(), spec_http_bound_port(app->http), bands_mask);
+			 "{\"boot_id\":\"%s\",\"loaded\":true,\"firmware_sha256\":\"%s\",\"tx\":false,"
+			 "\"session\":\"spectrum\",\"owner\":\"w1700k-spectrum\",\"pid\":%ld,"
+			 "\"port\":%d,\"bands_mask\":%u,\"busy\":\"sweeping spectrum on the unit\"}\n",
+			 boot, fw_sha, (long)getpid(), spec_http_bound_port(app->http), bands_mask);
 		write_file_atomic(app->o.state_path, sbuf);
 	}
 }
@@ -1119,12 +1153,14 @@ static int parse_args(int argc, char **argv, struct options *o)
 
 		if (!strcmp(a, "--demo")) {
 			o->demo = 1;
+		} else if (!strcmp(a, "--cold")) {
+			o->cold = 1;
 		} else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
 			fprintf(stderr,
 				"usage: w1700k-specd [--device DEV] [--listen IP] [--port 57022]\n"
 				"       [--bands 2g4,5g,6g|all|1..7] [--perf 1..7]\n"
 				"       [--rate 0|1..60] [--avg 1|2|4]\n"
-				"       [--gain agc|LNA,LPF] [--load CMD] [--eeprom FILE]\n"
+				"       [--gain agc|LNA,LPF] [--cold] [--load CMD] [--eeprom FILE]\n"
 				"       [--status FILE] [--state FILE] [--demo]\n");
 			return 1;
 		} else if (!v) {
@@ -1244,9 +1280,9 @@ int main(int argc, char **argv)
 			app.cap.mem_read = dev_mem_read;
 			app.cap.mem_ctx = &app.dev;
 		}
-		write_status_and_state(&app);
+		write_status_only(&app);
 		if (bring_up_all_bands(&app) < 0) {
-			write_status_and_state(&app);
+			write_status_only(&app);
 			close(app.dev.fd);
 			spec_http_free(app.http);
 			spec_dsp_free(app.dsp);
@@ -1285,8 +1321,19 @@ int main(int argc, char **argv)
 		if (build_status_json(&app, sbuf, sizeof(sbuf)) > 0)
 			write_file_atomic(app.o.status_path, sbuf);
 	}
-	if (app.o.state_path && app.o.state_path[0] && !app.o.demo)
+	if (app.o.state_path && app.o.state_path[0] && !app.o.demo) {
+		struct radio_warm_opts wopts = {
+			.state_path = app.o.state_path,
+			.session = "spectrum",
+			.force_cold = app.o.cold,
+		};
+
 		unlink(app.o.state_path);
+		if (app.stats.capture_errors == 0)
+			radio_warm_mark(&wopts, 1);
+		else
+			radio_warm_invalidate(&wopts);
+	}
 	if (app.dev.fd >= 0)
 		close(app.dev.fd);
 	spec_http_free(app.http);

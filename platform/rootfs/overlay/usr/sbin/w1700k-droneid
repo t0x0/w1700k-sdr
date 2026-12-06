@@ -108,10 +108,12 @@ stop() {
 	: > "$HOLD"
 	rm -f "$RUN/wanted"
 	n=0
+	killed=0
 	while pids=$(pidof "$DAEMON"); do
 		if [ "$n" -eq 0 ] || [ "$n" -eq 30 ] || [ "$n" -eq 60 ]; then
 			kill -TERM $pids 2>/dev/null || true
 		elif [ "$n" -ge 100 ]; then
+			killed=1
 			kill -KILL $pids 2>/dev/null || true
 		fi
 		[ "$n" -lt 150 ] || die "$DAEMON does not end"
@@ -119,6 +121,7 @@ stop() {
 		n=$((n + 1))
 	done
 	rm -f "$RUN/status.json"
+	[ "$killed" = 0 ] || rm -f "${STATE}.warm"
 	if grep -q 'w1700k-droneid' "$STATE" 2>/dev/null || grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
 	return 0
 }

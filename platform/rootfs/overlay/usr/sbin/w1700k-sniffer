@@ -123,12 +123,14 @@ stop() {
 	: > "$HOLD"
 	rm -f "$RUN/wanted"
 	n=0
+	killed=0
 	while pids=$(pidof "$DAEMON"); do
 		# TERM: it stops the stream and gives the radio back. KILL after ten seconds: the
 		# driver's release then stops the stream itself.
 		if [ "$n" -eq 0 ] || [ "$n" -eq 30 ] || [ "$n" -eq 60 ]; then
 			kill -TERM $pids 2>/dev/null || true
 		elif [ "$n" -ge 100 ]; then
+			killed=1
 			kill -KILL $pids 2>/dev/null || true
 		fi
 		[ "$n" -lt 150 ] || die "$DAEMON does not end"
@@ -136,6 +138,7 @@ stop() {
 		n=$((n + 1))
 	done
 	rm -f "$RUN/status.json"
+	[ "$killed" = 0 ] || rm -f "${STATE}.warm"
 	# The front LED and the host's controller read this record: it was the sniffer's.
 	if grep -q 'w1700k-sniffer' "$STATE" 2>/dev/null || grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null; then rm -f "$STATE"; fi
 	return 0
@@ -200,6 +203,7 @@ load() {
 	done || exit 1
 
 	# Host ownership, RESET_MT, ownership again (the reset revokes it).
+	rm -f "${STATE}.warm"
 	mt7996-probe "$DEV" 0x00901000 4 --acquire > /dev/null || die 'host ownership was not given'
 	mt7996-download "$DEV" --reset > /dev/null || die 'RESET_MT failed'
 	mt7996-probe "$DEV" 0x00901000 4 --acquire > /dev/null || die 'host ownership was not given after the reset'

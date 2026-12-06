@@ -384,6 +384,23 @@ static void test_jpeg_mcu_splice_black_and_transcode(void)
 	free(tc2);
 	free(tc3);
 
+	/* Mid-MCU truncated slice transcode must never leave half-emitted MCU blocks */
+	int trunc_ok = 0;
+
+	for (size_t tlen = 1; tlen < len_a; tlen++) {
+		uint8_t *tct = NULL;
+		size_t tct_len = 0;
+
+		if (esbv_transcode_slice_420(row_a, tlen, 30, 55, 30, 66, &tct, &tct_len)) {
+			CHECK(esbv_validate_jpeg_scan(tct, tct_len));
+			esbv_count_clean_mcus_420(tct, tct_len, 32, &mcus, &rem, &inv);
+			CHECK(!inv && mcus == 30 && rem <= 7);
+			free(tct);
+			trunc_ok++;
+		}
+	}
+	CHECK(trunc_ok > 10);
+
 	/* Header builder + scan extraction round-trip */
 	uint8_t hdr[700];
 	size_t hlen = esbv_build_jpeg_header(480, 272, 30, 55, hdr, sizeof(hdr));

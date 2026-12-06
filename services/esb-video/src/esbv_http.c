@@ -38,6 +38,8 @@ extern const size_t esbv_web_index_html_len;
 #define HTTP_REQ_MAX            4096
 #define HTTP_SSE_BUF_CAP        (256 * 1024)
 #define HTTP_PING_MS            15000
+#define HTTP_IDLE_TIMEOUT_MS    10000
+#define HTTP_STALL_TIMEOUT_MS   15000
 #define PKT_FLUSH_INTERVAL_MS   120
 #define SNAP_PUSH_INTERVAL_MS   500
 #define MAX_PKT_BATCH_PER_TICK  40
@@ -86,6 +88,7 @@ struct http_client {
 	char *sse_buf;
 	size_t sse_len;
 	uint64_t last_tx_ms;
+	uint64_t last_activity_ms;
 
 	/* MJPEG state */
 	char mjpg_dev_id[24];
@@ -113,6 +116,11 @@ struct esbv_server {
 	struct esbv_packet pending_all[MAX_PKT_BATCH_PER_TICK];
 	int pending_all_count;
 	int sse_client_count;
+
+	/* Poll-thread-only scratch buffers (keeps stack frames < 8 KiB on musl) */
+	struct esbv_packet scratch_recent[GLOBAL_RECENT_LIMIT];
+	struct esbv_packet scratch_vid_batch[MAX_PKT_BATCH_PER_TICK];
+	struct esbv_packet scratch_all_batch[MAX_PKT_BATCH_PER_TICK];
 
 	struct http_client cli[HTTP_MAX_CLIENTS];
 	uint64_t last_pkt_flush_ms;
@@ -558,8 +566,8 @@ static int parse_video_params_query(const char *query, struct esbv_video_params 
 
 /* ---- HTTP response & SSE helpers ---- */
 
-static void queue_resp(struct http_client *c, int code, const char *status,
-		       const char *ctype, const void *body, size_t body_len)
+static int queue_resp(struct http_client *c, int code, const char *status,
+		      const char *ctype, const void *body, size_t body_len)
 {
 	char hdr[512];
 	int hlen = snprintf(hdr, sizeof(hdr),
@@ -573,11 +581,13 @@ static void queue_resp(struct http_client *c, int code, const char *status,
 			    "Connection: close\r\n\r\n",
 			    code, status, ctype, body_len);
 	if (hlen < 0 || (size_t)hlen >= sizeof(hdr))
-		return;
+		return 0;
+	if (body_len > SIZE_MAX - (size_t)hlen)
+		return 0;
 	uint8_t *buf = malloc((size_t)hlen + body_len);
 
 	if (!buf)
-		return;
+		return 0;
 	memcpy(buf, hdr, (size_t)hlen);
 	if (body_len && body)
 		memcpy(buf + hlen, body, body_len);
@@ -585,6 +595,25 @@ static void queue_resp(struct http_client *c, int code, const char *status,
 	c->out_buf = buf;
 	c->out_len = (size_t)hlen + body_len;
 	c->out_sent = 0;
+	return 1;
+}
+
+static void reply_or_close(struct esbv_server *s, int idx, int code, const char *status,
+			   const char *ctype, const void *body, size_t body_len)
+{
+	if (!queue_resp(&s->cli[idx], code, status, ctype, body, body_len))
+		close_client(s, idx);
+}
+
+static void reply_sbuf_or_close(struct esbv_server *s, int idx, const struct esbv_sbuf *b)
+{
+	if (!b || b->oom || !b->data) {
+		reply_or_close(s, idx, 500, "Internal Server Error",
+			       "application/json; charset=utf-8",
+			       "{\"error\":\"out of memory\"}\n", 26);
+		return;
+	}
+	reply_or_close(s, idx, 200, "OK", "application/json; charset=utf-8", b->data, b->len);
 }
 
 static void sse_append(struct http_client *c, const char *data, size_t len, uint64_t now)
@@ -593,6 +622,8 @@ static void sse_append(struct http_client *c, const char *data, size_t len, uint
 		return;
 	if (c->sse_len + len > HTTP_SSE_BUF_CAP)
 		return;
+	if (c->sse_len == 0)
+		c->last_activity_ms = now;
 	memcpy(c->sse_buf + c->sse_len, data, len);
 	c->sse_len += len;
 	c->last_tx_ms = now;
@@ -610,6 +641,8 @@ static void sse_send_event(struct http_client *c, const char *ev_name,
 
 	if (!c->sse_buf || total > HTTP_SSE_BUF_CAP || c->sse_len + total > HTTP_SSE_BUF_CAP)
 		return;
+	if (c->sse_len == 0)
+		c->last_activity_ms = now;
 	memcpy(c->sse_buf + c->sse_len, prefix, (size_t)plen);
 	c->sse_len += (size_t)plen;
 	memcpy(c->sse_buf + c->sse_len, json, json_len);
@@ -695,8 +728,6 @@ static void broadcast_snapshots(struct esbv_server *s, uint64_t now)
 
 static void flush_packets_sse(struct esbv_server *s, uint64_t now)
 {
-	struct esbv_packet vid_batch[MAX_PKT_BATCH_PER_TICK];
-	struct esbv_packet all_batch[MAX_PKT_BATCH_PER_TICK];
 	int vid_n = 0, all_n = 0;
 
 	pthread_mutex_lock(&s->mu);
@@ -709,9 +740,11 @@ static void flush_packets_sse(struct esbv_server *s, uint64_t now)
 	vid_n = s->pending_vid_count;
 	all_n = s->pending_all_count;
 	if (vid_n > 0)
-		memcpy(vid_batch, s->pending_vid, (size_t)vid_n * sizeof(vid_batch[0]));
+		memcpy(s->scratch_vid_batch, s->pending_vid,
+		       (size_t)vid_n * sizeof(s->scratch_vid_batch[0]));
 	if (all_n > 0)
-		memcpy(all_batch, s->pending_all, (size_t)all_n * sizeof(all_batch[0]));
+		memcpy(s->scratch_all_batch, s->pending_all,
+		       (size_t)all_n * sizeof(s->scratch_all_batch[0]));
 	s->pending_vid_count = 0;
 	s->pending_all_count = 0;
 	pthread_mutex_unlock(&s->mu);
@@ -723,11 +756,11 @@ static void flush_packets_sse(struct esbv_server *s, uint64_t now)
 
 	if (vid_n > 0) {
 		esbv_sbuf_init(&vid_b, 4096);
-		packets_array_to_json(vid_batch, vid_n, &vid_b);
+		packets_array_to_json(s->scratch_vid_batch, vid_n, &vid_b);
 	}
 	if (all_n > 0) {
 		esbv_sbuf_init(&all_b, 4096);
-		packets_array_to_json(all_batch, all_n, &all_b);
+		packets_array_to_json(s->scratch_all_batch, all_n, &all_b);
 	}
 	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
 		struct http_client *c = &s->cli[i];
@@ -807,9 +840,10 @@ static int serve_disk_file(struct http_client *c, const char *web_dir, const cha
 	size_t rd = sz ? fread(buf, 1, sz, fp) : 0;
 
 	fclose(fp);
-	queue_resp(c, 200, "OK", content_type_for_path(rel), buf, rd);
+	int ok = queue_resp(c, 200, "OK", content_type_for_path(rel), buf, rd);
+
 	free(buf);
-	return 1;
+	return ok;
 }
 
 static void handle_request(struct esbv_server *s, int idx)
@@ -818,7 +852,7 @@ static void handle_request(struct esbv_server *s, int idx)
 	char method[16] = "", path[256] = "";
 
 	if (sscanf(c->req, "%15s %255s", method, path) != 2) {
-		queue_resp(c, 400, "Bad Request", "text/plain", "bad request\n", 12);
+		reply_or_close(s, idx, 400, "Bad Request", "text/plain", "bad request\n", 12);
 		return;
 	}
 	char *qmark = strchr(path, '?');
@@ -830,7 +864,7 @@ static void handle_request(struct esbv_server *s, int idx)
 	}
 
 	if (strcmp(method, "OPTIONS") == 0) {
-		queue_resp(c, 204, "No Content", "text/plain", "", 0);
+		reply_or_close(s, idx, 204, "No Content", "text/plain", "", 0);
 		return;
 	}
 
@@ -844,7 +878,7 @@ static void handle_request(struct esbv_server *s, int idx)
 		esbv_sbuf_puts(&b, "{\"ok\":true,\"source\":");
 		esbv_source_status_to_json(&b, &st);
 		esbv_sbuf_puts(&b, "}\n");
-		queue_resp(c, 200, "OK", "application/json; charset=utf-8", b.data, b.len);
+		reply_sbuf_or_close(s, idx, &b);
 		esbv_sbuf_free(&b);
 		return;
 	}
@@ -856,7 +890,7 @@ static void handle_request(struct esbv_server *s, int idx)
 		esbv_sbuf_init(&b, 4096);
 		build_snapshot_json(s, include_all, &b);
 		esbv_sbuf_putc(&b, '\n');
-		queue_resp(c, 200, "OK", "application/json; charset=utf-8", b.data, b.len);
+		reply_sbuf_or_close(s, idx, &b);
 		esbv_sbuf_free(&b);
 		return;
 	}
@@ -877,7 +911,7 @@ static void handle_request(struct esbv_server *s, int idx)
 		}
 		esbv_sbuf_puts(&b, "]\n");
 		free(devs);
-		queue_resp(c, 200, "OK", "application/json; charset=utf-8", b.data, b.len);
+		reply_sbuf_or_close(s, idx, &b);
 		esbv_sbuf_free(&b);
 		return;
 	}
@@ -906,7 +940,6 @@ static void handle_request(struct esbv_server *s, int idx)
 			packets_array_to_json(pkts, cnt, &b);
 			free(pkts);
 		} else {
-			struct esbv_packet tmp[GLOBAL_RECENT_LIMIT];
 			int n = 0;
 
 			pthread_mutex_lock(&s->mu);
@@ -916,13 +949,13 @@ static void handle_request(struct esbv_server *s, int idx)
 			for (int i = 0; i < n; i++) {
 				int ridx = (r->head - 1 - i + GLOBAL_RECENT_LIMIT) %
 					   GLOBAL_RECENT_LIMIT;
-				tmp[i] = r->buf[ridx];
+				s->scratch_recent[i] = r->buf[ridx];
 			}
 			pthread_mutex_unlock(&s->mu);
-			packets_array_to_json(tmp, n, &b);
+			packets_array_to_json(s->scratch_recent, n, &b);
 		}
 		esbv_sbuf_putc(&b, '\n');
-		queue_resp(c, 200, "OK", "application/json; charset=utf-8", b.data, b.len);
+		reply_sbuf_or_close(s, idx, &b);
 		esbv_sbuf_free(&b);
 		return;
 	}
@@ -949,6 +982,7 @@ static void handle_request(struct esbv_server *s, int idx)
 		c->kind = CLI_SSE;
 		c->include_all = include_all;
 		c->last_tx_ms = now;
+		c->last_activity_ms = now;
 		pthread_mutex_lock(&s->mu);
 		s->sse_client_count++;
 		pthread_mutex_unlock(&s->mu);
@@ -965,7 +999,6 @@ static void handle_request(struct esbv_server *s, int idx)
 		esbv_sbuf_free(&snap);
 
 		/* Immediate chronological backlog */
-		struct esbv_packet backlog[GLOBAL_RECENT_LIMIT];
 		int bcnt = 0;
 
 		pthread_mutex_lock(&s->mu);
@@ -975,14 +1008,14 @@ static void handle_request(struct esbv_server *s, int idx)
 		int start = (r->head - r->count + GLOBAL_RECENT_LIMIT) % GLOBAL_RECENT_LIMIT;
 
 		for (int i = 0; i < bcnt; i++)
-			backlog[i] = r->buf[(start + i) % GLOBAL_RECENT_LIMIT];
+			s->scratch_recent[i] = r->buf[(start + i) % GLOBAL_RECENT_LIMIT];
 		pthread_mutex_unlock(&s->mu);
 
 		if (bcnt > 0) {
 			struct esbv_sbuf pb;
 
 			esbv_sbuf_init(&pb, 8192);
-			packets_array_to_json(backlog, bcnt, &pb);
+			packets_array_to_json(s->scratch_recent, bcnt, &pb);
 			if (pb.data && pb.len > 0 && !pb.oom)
 				sse_send_event(c, "packets", pb.data, pb.len, now);
 			esbv_sbuf_free(&pb);
@@ -994,12 +1027,13 @@ static void handle_request(struct esbv_server *s, int idx)
 		char dev_id[64] = "";
 
 		if (!query_get(query, "device_id", dev_id, sizeof(dev_id)) || !dev_id[0]) {
-			queue_resp(c, 400, "Bad Request", "text/plain", "missing device_id\n", 18);
+			reply_or_close(s, idx, 400, "Bad Request", "text/plain",
+				       "missing device_id\n", 18);
 			return;
 		}
 		if (!esbv_video_mgr_has_stream(s->video_mgr, dev_id)) {
-			queue_resp(c, 404, "Not Found", "text/plain",
-				   "no video stream for device\n", 27);
+			reply_or_close(s, idx, 404, "Not Found", "text/plain",
+				       "no video stream for device\n", 27);
 			return;
 		}
 		struct esbv_video_params vp;
@@ -1011,11 +1045,11 @@ static void handle_request(struct esbv_server *s, int idx)
 						 has_custom ? &vp : NULL,
 						 &jpg, &jpg_len, NULL) || !jpg || jpg_len == 0) {
 			free(jpg);
-			queue_resp(c, 404, "Not Found", "text/plain",
-				   "no decoded frame available yet\n", 31);
+			reply_or_close(s, idx, 404, "Not Found", "text/plain",
+				       "no decoded frame available yet\n", 31);
 			return;
 		}
-		queue_resp(c, 200, "OK", "image/jpeg", jpg, jpg_len);
+		reply_or_close(s, idx, 200, "OK", "image/jpeg", jpg, jpg_len);
 		free(jpg);
 		return;
 	}
@@ -1024,7 +1058,8 @@ static void handle_request(struct esbv_server *s, int idx)
 		char dev_id[64] = "";
 
 		if (!query_get(query, "device_id", dev_id, sizeof(dev_id)) || !dev_id[0]) {
-			queue_resp(c, 400, "Bad Request", "text/plain", "missing device_id\n", 18);
+			reply_or_close(s, idx, 400, "Bad Request", "text/plain",
+				       "missing device_id\n", 18);
 			return;
 		}
 		static const char mjpg_hdr[] =
@@ -1040,6 +1075,7 @@ static void handle_request(struct esbv_server *s, int idx)
 		c->mjpg_has_custom = parse_video_params_query(query, &c->mjpg_params);
 		c->kind = CLI_MJPEG;
 		c->mjpg_last_seq = 0;
+		c->last_activity_ms = esbv_mono_ms();
 
 		esbv_video_mgr_sub_add(s->video_mgr, c->mjpg_dev_id);
 
@@ -1050,9 +1086,14 @@ static void handle_request(struct esbv_server *s, int idx)
 		if (esbv_video_mgr_latest_frame(s->video_mgr, c->mjpg_dev_id, 1,
 						c->mjpg_has_custom ? &c->mjpg_params : NULL,
 						&jpg, &jpg_len, &seq) && jpg && jpg_len > 0) {
-			queue_mjpg_frame(c, jpg, jpg_len, mjpg_hdr);
-			c->mjpg_last_seq = seq;
+			int ok = queue_mjpg_frame(c, jpg, jpg_len, mjpg_hdr);
+
 			free(jpg);
+			if (!ok) {
+				close_client(s, idx);
+				return;
+			}
+			c->mjpg_last_seq = seq;
 		} else {
 			free(jpg);
 			size_t hlen = sizeof(mjpg_hdr) - 1;
@@ -1087,20 +1128,21 @@ static void handle_request(struct esbv_server *s, int idx)
 			}
 		}
 		broadcast_snapshots(s, esbv_mono_ms());
-		queue_resp(c, 200, "OK", "application/json; charset=utf-8", "{\"reset\":true}\n", 15);
+		reply_or_close(s, idx, 200, "OK", "application/json; charset=utf-8",
+			       "{\"reset\":true}\n", 15);
 		return;
 	}
 
 	if (strcmp(method, "GET") == 0 && strncmp(path, "/api/", 5) != 0) {
 		if (s->web_dir[0] && serve_disk_file(c, s->web_dir, path))
 			return;
-		queue_resp(c, 200, "OK", "text/html; charset=utf-8",
-			   esbv_web_index_html, esbv_web_index_html_len);
+		reply_or_close(s, idx, 200, "OK", "text/html; charset=utf-8",
+			       esbv_web_index_html, esbv_web_index_html_len);
 		return;
 	}
 
-	queue_resp(c, 404, "Not Found", "application/json; charset=utf-8",
-		   "{\"error\":\"not found\"}\n", 22);
+	reply_or_close(s, idx, 404, "Not Found", "application/json; charset=utf-8",
+		       "{\"error\":\"not found\"}\n", 22);
 }
 
 static size_t parse_content_length(const char *req, const char *hdr_end)
@@ -1119,7 +1161,7 @@ static size_t parse_content_length(const char *req, const char *hdr_end)
 	return 0;
 }
 
-static void pump_mjpeg_clients(struct esbv_server *s)
+static void pump_mjpeg_clients(struct esbv_server *s, uint64_t now)
 {
 	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
 		struct http_client *c = &s->cli[i];
@@ -1139,8 +1181,10 @@ static void pump_mjpeg_clients(struct esbv_server *s)
 		if (esbv_video_mgr_latest_frame(s->video_mgr, c->mjpg_dev_id, 0,
 						c->mjpg_has_custom ? &c->mjpg_params : NULL,
 						&jpg, &jpg_len, &seq) && jpg && jpg_len > 0) {
-			if (queue_mjpg_frame(c, jpg, jpg_len, NULL))
+			if (queue_mjpg_frame(c, jpg, jpg_len, NULL)) {
 				c->mjpg_last_seq = seq;
+				c->last_activity_ms = now;
+			}
 		}
 		free(jpg);
 	}
@@ -1161,7 +1205,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 		broadcast_snapshots(s, now);
 		s->last_snap_push_ms = now;
 	}
-	pump_mjpeg_clients(s);
+	pump_mjpeg_clients(s, now);
 
 	struct pollfd pfds[HTTP_MAX_CLIENTS + 2];
 	int map_idx[HTTP_MAX_CLIENTS + 2];
@@ -1181,6 +1225,21 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 
 		if (c->fd < 0)
 			continue;
+		/* Reap idle HTTP requests (10s header/write timeout) and stalled MJPEG/SSE writers (15s) */
+		if (c->kind == CLI_HTTP && now - c->last_activity_ms >= HTTP_IDLE_TIMEOUT_MS) {
+			close_client(s, i);
+			continue;
+		}
+		if (c->kind == CLI_MJPEG && c->out_sent < c->out_len &&
+		    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
+			close_client(s, i);
+			continue;
+		}
+		if (c->kind == CLI_SSE && c->sse_len > 0 &&
+		    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
+			close_client(s, i);
+			continue;
+		}
 		if (c->kind == CLI_SSE && c->sse_len == 0 && now - c->last_tx_ms >= HTTP_PING_MS)
 			sse_append(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
@@ -1197,6 +1256,8 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 
 	if (rc <= 0)
 		return rc;
+
+	uint64_t ev_now = esbv_mono_ms();
 
 	for (int k = 0; k < nfds; k++) {
 		if (!pfds[k].revents)
@@ -1233,6 +1294,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 				memset(&s->cli[slot], 0, sizeof(s->cli[slot]));
 				s->cli[slot].fd = cfd;
+				s->cli[slot].last_activity_ms = ev_now;
 			}
 			continue;
 		}
@@ -1263,6 +1325,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 						close_client(s, idx);
 					continue;
 				}
+				c->last_activity_ms = ev_now;
 				c->req_len += (size_t)n;
 				c->req[c->req_len] = '\0';
 				const char *hdr_end = strstr(c->req, "\r\n\r\n");
@@ -1272,8 +1335,8 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 					size_t hlen = (size_t)((hdr_end + 4) - c->req);
 
 					if (clen > sizeof(c->req) - 1 - hlen) {
-						queue_resp(c, 413, "Payload Too Large",
-							   "text/plain", "too large\n", 10);
+						reply_or_close(s, idx, 413, "Payload Too Large",
+							       "text/plain", "too large\n", 10);
 					} else if (c->req_len >= hlen + clen) {
 						c->req[hlen + clen] = '\0';
 						handle_request(s, idx);
@@ -1281,8 +1344,8 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 							continue;
 					}
 				} else if (c->req_len >= sizeof(c->req) - 1) {
-					queue_resp(c, 413, "Payload Too Large",
-						   "text/plain", "too large\n", 10);
+					reply_or_close(s, idx, 413, "Payload Too Large",
+						       "text/plain", "too large\n", 10);
 				}
 			}
 		}
@@ -1292,6 +1355,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 				ssize_t n = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
 				if (n > 0) {
+					c->last_activity_ms = ev_now;
 					if ((size_t)n < c->sse_len)
 						memmove(c->sse_buf, c->sse_buf + n,
 							c->sse_len - (size_t)n);
@@ -1303,6 +1367,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 				ssize_t n = send(c->fd, c->out_buf + c->out_sent,
 						 c->out_len - c->out_sent, MSG_NOSIGNAL);
 				if (n > 0) {
+					c->last_activity_ms = ev_now;
 					c->out_sent += (size_t)n;
 					if (c->out_sent >= c->out_len) {
 						if (c->kind == CLI_HTTP) {

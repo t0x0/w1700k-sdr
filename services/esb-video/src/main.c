@@ -64,9 +64,15 @@ static void write_status_atomic(const char *path, struct esbv_server *srv)
 		FILE *fp = fopen(tmp, "wb");
 
 		if (fp) {
-			(void)fwrite(b.data, 1, b.len, fp);
-			fclose(fp);
-			(void)rename(tmp, path);
+			size_t written = fwrite(b.data, 1, b.len, fp);
+			int cerr = fclose(fp);
+
+			if (written == b.len && cerr == 0) {
+				if (rename(tmp, path) != 0)
+					(void)unlink(tmp);
+			} else {
+				(void)unlink(tmp);
+			}
 		}
 	}
 	esbv_sbuf_free(&b);

@@ -1053,40 +1053,49 @@ int esbv_transcode_slice_420(const uint8_t *src, size_t src_len,
 
 	for (int m = 0; m < copy_mcus; m++) {
 		int ok_mcu = 1;
+		int tmp_y = s_y, tmp_cb = s_cb, tmp_cr = s_cr;
+		int mcu_coeff[6][64];
 
 		for (int bi = 0; bi < 6; bi++) {
 			const struct huff_table *dc_tbl = (bi < 4) ? &huff_dc_lum : &huff_dc_chr;
 			const struct huff_table *ac_tbl = (bi < 4) ? &huff_ac_lum : &huff_ac_chr;
 			const uint8_t *qs = (bi < 4) ? qs_l : qs_c;
 			const uint8_t *qd = (bi < 4) ? qd_l : qd_c;
-			int *sp = (bi < 4) ? &s_y : (bi == 4 ? &s_cb : &s_cr);
-			int *dp = (bi < 4) ? &d_y : (bi == 4 ? &d_cb : &d_cr);
-			int coeff[64];
+			int *sp = (bi < 4) ? &tmp_y : (bi == 4 ? &tmp_cb : &tmp_cr);
 
-			if (!decode_block_64(&br, dc_tbl, ac_tbl, sp, coeff)) {
+			if (!decode_block_64(&br, dc_tbl, ac_tbl, sp, mcu_coeff[bi])) {
 				ok_mcu = 0;
 				break;
 			}
 			if (!same_q) {
 				for (int k = 0; k < 64; k++) {
-					if (coeff[k] != 0) {
-						int nc = round_div_signed(coeff[k] * (int)qs[k],
+					if (mcu_coeff[bi][k] != 0) {
+						int nc = round_div_signed(mcu_coeff[bi][k] * (int)qs[k],
 									  (int)qd[k]);
 						if (nc > 1023)
 							nc = 1023;
 						else if (nc < -1023)
 							nc = -1023;
-						coeff[k] = nc;
+						mcu_coeff[bi][k] = nc;
 					}
 				}
-			}
-			if (!encode_block_64(&bw, dc_tbl, ac_tbl, dp, coeff)) {
-				free(bw.out);
-				return 0;
 			}
 		}
 		if (!ok_mcu)
 			break;
+		s_y = tmp_y;
+		s_cb = tmp_cb;
+		s_cr = tmp_cr;
+		for (int bi = 0; bi < 6; bi++) {
+			const struct huff_table *dc_tbl = (bi < 4) ? &huff_dc_lum : &huff_dc_chr;
+			const struct huff_table *ac_tbl = (bi < 4) ? &huff_ac_lum : &huff_ac_chr;
+			int *dp = (bi < 4) ? &d_y : (bi == 4 ? &d_cb : &d_cr);
+
+			if (!encode_block_64(&bw, dc_tbl, ac_tbl, dp, mcu_coeff[bi])) {
+				free(bw.out);
+				return 0;
+			}
+		}
 		decoded++;
 	}
 

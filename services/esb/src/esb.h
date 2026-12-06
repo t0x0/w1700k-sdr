@@ -180,6 +180,8 @@ void esb_detect_reset(struct esb_detect *d);
 void esb_detect_set_lo(struct esb_detect *d, double lo_hz, int ch_min, int ch_max, int ch_strict);
 /* Restrict burst detection to a subset of channels (126-bit mask); lo==0 && hi==0 scans all usable. */
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
+/* Inform detector of confirmed/tracked channels (126-bit mask) for skirt-bypass & local CFAR. */
+void esb_detect_set_tracked(struct esb_detect *d, uint64_t lo, uint64_t hi);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
 void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
@@ -371,6 +373,8 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
+/* Pure scheduling helper: returns 1 if an unproductive burst should be dropped under load. */
+int esb_pipe_unprod_drop(int dead_ch, int active_nb, int q_tot, uint64_t cb, unsigned int *mask_out);
 
 /* ---- HTTP/1.1 + SSE server (esb_http.c) ------------------------------------------------------- */
 

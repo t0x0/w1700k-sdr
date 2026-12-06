@@ -79,6 +79,8 @@ struct esb_detect {
 	int esb_bin_lo, esb_bin_hi;	/* shifted FFT bin range covering ESB 2400..2525 MHz (+-1.25 MHz) */
 	_Atomic uint64_t focus_lo, focus_hi;	/* 126-bit dynamic track mask (0,0 = all usable) */
 	uint64_t cur_focus_lo, cur_focus_hi;
+	_Atomic uint64_t tracked_lo, tracked_hi; /* 126-bit confirmed/tracked channels (active even unfocused) */
+	uint64_t cur_tracked_lo, cur_tracked_hi;
 	int focused;
 	int scan_ch[ESB_NCHAN];		/* currently scanned channel subset (usable_ch or focused) */
 	int n_scan;
@@ -853,13 +855,132 @@ void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi)
 	atomic_store_explicit(&d->focus_hi, hi, memory_order_release);
 }
 
+void esb_detect_set_tracked(struct esb_detect *d, uint64_t lo, uint64_t hi)
+{
+	if (!d)
+		return;
+	atomic_store_explicit(&d->tracked_lo, lo, memory_order_relaxed);
+	atomic_store_explicit(&d->tracked_hi, hi, memory_order_release);
+}
+
 static inline int focus_bit(uint64_t lo, uint64_t hi, int ch)
 {
 	return ch < 64 ? (int)((lo >> ch) & 1ull) : (int)((hi >> (ch - 64)) & 1ull);
 }
 
+static inline int is_tracked_ch(const struct esb_detect *d, int ch)
+{
+	return focus_bit(d->cur_tracked_lo, d->cur_tracked_hi, ch) ||
+	       (d->focused && focus_bit(d->cur_focus_lo, d->cur_focus_hi, ch));
+}
+
+static inline float ch_bin_peak(const struct esb_detect *d, const float *p, int ch)
+{
+	if (ch < 0 || ch >= ESB_NCHAN)
+		return 0.0f;
+	int lo = d->bin_lo[ch];
+
+	if (lo < 1 || lo + 1 >= d->n - 1)
+		return 0.0f;
+	return d->bin_w0[ch] * p[lo] + d->bin_w1[ch] * p[lo + 1];
+}
+
+/* Local quiet-neighbor OS-CFAR floor-lift ratio around channel `ch`:
+ * averages 8 adjacent 2-bin pairs spanning +-3.1..+-7.5 MHz (safely outside ch's mainlobe)
+ * and takes the calibrated trimmed mean of the lowest half (4 pairs = 8 bins = 16-DoF
+ * single-RX / 32-DoF dual-RX), remaining immune to an entire jammed side while giving a
+ * tight variance-reduced floor estimate that rejects whole-band broadband lift cleanly. */
+static float local_cfar_lift(const struct esb_detect *d, const float *p, int ch)
+{
+	static const int offs[8] = { -12, -10, -8, -6, 5, 7, 9, 11 };
+	const int c = d->centre[ch];
+	const int n = d->n;
+	float loc[8];
+	int k = 0;
+
+	for (int i = 0; i < 8; i++) {
+		int b = c + offs[i];
+
+		if (b < 1 || b + 1 >= n - 1)
+			continue;
+		float v = 0.5f * (p[b] * d->inv_quarter[b] + p[b + 1] * d->inv_quarter[b + 1]);
+		int j = k++;
+
+		for (; j > 0 && loc[j - 1] > v; j--)
+			loc[j] = loc[j - 1];
+		loc[j] = v;
+	}
+	if (k < 4)
+		return 1.0f;
+	int m = k >> 1;
+	float sum = 0.0f;
+
+	for (int i = 0; i < m; i++)
+		sum += loc[i];
+	/* Calibrate lowest-half pair mean to unit median under unlifted AWGN
+	 * (quarter_fac / 0.499 single-RX, quarter_fac / 0.638 dual-RX). */
+	float cal = d->dual_rx ? (d->quarter_fac / 0.638f) : (d->quarter_fac / 0.499f);
+	float est = (sum / (float)m) * cal;
+
+	return est < 1.0f ? 1.0f : est;
+}
+
+/* Detect an independent weak narrowband signal at +-2 MHz from a strong carrier whose
+ * +-1 MHz Blackman-Harris mainlobe shoulder (`ch - dir`) exceeds `pk` at `ch`.
+ * Uses the outer bin `c + dir` (>= 2.5 MHz from the strong carrier, past the 4-term BH
+ * first null) and outer-channel mainlobe presence (`ch + dir`) to distinguish a genuine
+ * narrowband transmitter from a steep monotonic 2M/1M/CW blocker skirt. */
+static int skirt_bypass_adj2(const struct esb_detect *d, const float *p, int ch,
+			     float pk, int tracked, int is_open)
+{
+	const int c = d->centre[ch];
+	const int n = d->n;
+	const float qf = d->quarter_fac;
+	const float c_thr = is_open ? d->keep : d->cfg.open_db;
+	const float out_pk_fac = tracked ? 0.05f : 0.08f;
+
+	for (int dir = -1; dir <= 1; dir += 2) {
+		int in_ch = ch - dir;
+		int src_ch = ch - 2 * dir;
+		int out_ch = ch + dir;
+		int b_out = c + dir;
+
+		if (src_ch < 0 || src_ch >= ESB_NCHAN || out_ch < 0 || out_ch >= ESB_NCHAN)
+			continue;
+		if (b_out < 1 || b_out >= n - 1)
+			continue;
+		if (d->at[in_ch].open)
+			continue;
+		float pk_src = ch_bin_peak(d, p, src_ch);
+		float pk_in = ch_bin_peak(d, p, in_ch);
+		float pk_out = ch_bin_peak(d, p, out_ch);
+
+		/* Only bypass when `in_ch` is strictly a descending shoulder of `src_ch`. */
+		if (!(pk_src > pk_in && pk_in > pk))
+			continue;
+		if (is_open) {
+			if (pk_out > 6.0f * pk)
+				continue;
+		} else {
+			if (pk <= pk_out || (d->at[out_ch].open && pk <= 6.0f * pk_out))
+				continue;
+		}
+		float p_c = p[c];
+		float p_out = p[b_out];
+		float r_c = p_c * d->inv_quarter[c] * qf;
+		float r_out = p_out * d->inv_quarter[b_out] * qf;
+
+		if (r_c >= c_thr && r_out >= d->keep && p_out >= 0.04f * p_c &&
+		    pk_out >= out_pk_fac * pk)
+			return 1;
+	}
+	return 0;
+}
+
 static void sync_focus(struct esb_detect *d)
 {
+	d->cur_tracked_hi = atomic_load_explicit(&d->tracked_hi, memory_order_acquire);
+	d->cur_tracked_lo = atomic_load_explicit(&d->tracked_lo, memory_order_relaxed);
 	uint64_t hi = atomic_load_explicit(&d->focus_hi, memory_order_acquire);
 	uint64_t lo = atomic_load_explicit(&d->focus_lo, memory_order_relaxed);
 
@@ -1279,9 +1400,10 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 
 	if (n_active >= 3) {
 		/* Compensate instantaneous broadband floor lift (reciprocal mixing / TX phase noise /
-		 * ADC quantization noise raised across the entire 160 MHz band during a strong nearby
-		 * transmission). The lower quartile (4th of 16) of strided bins across the whole band
-		 * is ~1.0 under normal noise + Wi-Fi, but tracks any whole-band floor lift directly. */
+		 * ADC quantization noise) using per-channel local quiet-neighbor OS-CFAR gated by
+		 * the whole-band lower quartile (4th of 16 strided bins). Using min(global, local)
+		 * rejects true whole-band floor lifts while preventing localized interferers or
+		 * wideband Wi-Fi from penalizing weak ESB bursts in quiet spectral regions. */
 		float sr[16];
 		int step = n >> 4;
 
@@ -1297,12 +1419,13 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		float lift = sr[4];
 
 		if (lift > 1.5f) {
-			float inv_lift = 1.0f / lift;
 			int keep_n = 0;
 
 			for (int ai = 0; ai < n_active; ai++) {
 				int ch = active_list[ai];
-				float adj_r = active_ratio[ai] * inv_lift;
+				float loc_lift = local_cfar_lift(d, p, ch);
+				float eff_lift = loc_lift < lift ? loc_lift : lift;
+				float adj_r = eff_lift > 1.5f ? (active_ratio[ai] / eff_lift) : active_ratio[ai];
 				int is_sol = adj_r > d->cfg.open_db;
 
 				if (is_sol || (d->at[ch].open && adj_r > d->keep)) {
@@ -1464,20 +1587,17 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			}
 		}
 
-		/* Suppress monotonic shoulders/skirts around narrowband peaks (a single strong 2 Mbps
-		 * burst spans ±1..±3 MHz; only the local spectral peak should open a burst, with 3 dB
-		 * hysteresis so a burst centered at X.5 MHz stays on one channel instead of chattering).
-		 * Also suppress non-monotonic PA spectral regrowth / far sidelobes at ±2..±4 MHz from
-		 * strong -45..-55 dBm transmitters (+9/+12/+16 dB below peak) so adjacent hopping
-		 * channels (e.g. ±2..±3 MHz apart) don't open simultaneous ghost bursts and double DDC load. */
-		static const float skirt_thr[5] = { 0.0f, 0.0f, 8.0f, 16.0f, 40.0f };
-
+		/* Suppress monotonic +-1 MHz shoulders around narrowband peaks while preserving weak
+		 * independent ESB bursts at +-2..+-4 MHz from strong transmitters (eliminating the
+		 * old 9 MHz static skirt_thr blind swath; 4-term Blackman-Harris sidelobes are already
+		 * <= -92 dB past +-2.5 MHz). At +-2 MHz, skirt_bypass_adj2() verifies clean outer-bin
+		 * signal energy past the strong carrier's mainlobe null so genuine weak transmitters
+		 * open cleanly while steep monotonic 2M/1M/CW skirts remain suppressed. */
 		for (int ai = 0; ai < n_active; ai++) {
 			int ch = active_list[ai];
 
 			if (suppressed[ch])
 				continue;
-			float r = ratio[ch];
 			float pk = peak[ch];
 			float pkl = 0.0f, pkr = 0.0f;
 
@@ -1500,11 +1620,14 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				}
 			}
 
+			int tracked = is_tracked_ch(d, ch);
+
 			/* Use 6x (+7.8 dB) +-1 MHz open-channel hysteresis so a 2 Mbps transmitter with
 			 * +-170 kHz CFO (e.g. ch 94) stays locked on its true channel instead of chattering
 			 * and opening duplicate ghost bursts on +-1 MHz (ch 95). */
 			if (d->at[ch].open) {
-				if (pkl > 6.0f * pk || pkr > 6.0f * pk) {
+				if ((pkl > 6.0f * pk || pkr > 6.0f * pk) &&
+				    !skirt_bypass_adj2(d, p, ch, pk, tracked, 1)) {
 					suppressed[ch] = 1;
 					continue;
 				}
@@ -1512,18 +1635,10 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				int adj_open = (ch > 0 && d->at[ch - 1].open && pk <= 6.0f * pkl) ||
 					       (ch + 1 < ESB_NCHAN && d->at[ch + 1].open && pk <= 6.0f * pkr);
 
-				if (adj_open || pkl > pk || pkr >= pk) {
+				if ((adj_open || pkl > pk || pkr >= pk) &&
+				    !skirt_bypass_adj2(d, p, ch, pk, tracked, 0)) {
 					suppressed[ch] = 1;
 					continue;
-				}
-			}
-			for (int off = 2; off <= 4; off++) {
-				float thr = skirt_thr[off];
-
-				if ((ch >= off && !suppressed[ch - off] && ratio[ch - off] > thr * r) ||
-				    (ch + off < ESB_NCHAN && !suppressed[ch + off] && ratio[ch + off] > thr * r)) {
-					suppressed[ch] = 1;
-					break;
 				}
 			}
 		}
@@ -1550,8 +1665,22 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			o->n_active++;
 			o->strong |= ratio[best] > d->cfg.strong_db;
 			o->power += sig[best];
-			if (do_floor)
+			if (do_floor) {
 				any_busy = 1;
+				/* Protect +-2 bins (+-1.25 MHz) around strong (>+20 dB) carriers so their
+				 * mainlobe shoulders cannot inflate the noise floor of +-2 MHz neighbor channels. */
+				if (ratio[best] > 100.0f) {
+					int b_lo = d->centre[best] - 2;
+					int b_hi = d->centre[best] + 2;
+
+					if (b_lo < 0)
+						b_lo = 0;
+					if (b_hi >= n)
+						b_hi = n - 1;
+					for (int b = b_lo; b <= b_hi; b++)
+						busy[b] = 1;
+				}
+			}
 			float p0_ch = 0.0f, p1_ch = 0.0f;
 
 			for (int b = d->centre[best] - HALF_BINS; b <= d->centre[best] + HALF_BINS; b++) {

@@ -420,6 +420,44 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('ALL PASS', run.stdout)
 
+    def test_detector_cfar_dead_ch_and_weak_segments_under_asan(self):
+        cc = shutil.which('gcc') or shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('no C compiler found')
+        with tempfile.TemporaryDirectory(prefix='w1700k-esb-det-') as tmp:
+            exe = Path(tmp) / 'esb_detect_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-Wstack-usage=16384',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ESB_SRC}',
+                f'-I{ROOT / "services/common/src"}',
+                f'-I{ROOT / "services/common/third_party/minmea"}',
+                f'-I{ROOT / "include"}',
+                f'-I{ROOT / "include/uapi"}',
+                f'-I{ROOT / "firmware"}',
+                str(ROOT / 'tests/esb_detect_check.c'),
+                str(ESB_SRC / 'esb_detect.c'),
+                str(ESB_SRC / 'esb_pipe.c'),
+                str(ESB_SRC / 'esb_ddc.c'),
+                str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'),
+                str(ESB_SRC / 'esb_track.c'),
+                str(ESB_SRC / 'esb_capture.c'),
+                str(ROOT / 'services/common/src/gps.c'),
+                str(ROOT / 'services/common/third_party/minmea/minmea.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and ('libasan' in comp.stderr or 'Wstack-usage' in comp.stderr):
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=') and x != '-fno-sanitize-recover=all'
+                       and not x.startswith('-Wstack-usage=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL PASS', run.stdout)
+
 
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
@@ -968,6 +1006,78 @@ class WidebandReplayTest(unittest.TestCase):
         devs_ism = json.loads(j_ism.read_text())['devices']
         self.assertEqual([d['addr'] for d in devs_ism], [addr_ism.hex()])
         self.assertEqual(devs_ism[0]['channels'], [40])
+
+    def test_strong_blocker_plus_weak_esb_at_pm2_pm3_pm4_mhz_replay(self):
+        """Weak ESB bursts at +-2..+-4 MHz adjacent to a simultaneous strong blocker must be
+        detected and decoded cleanly (eliminating the old 9 MHz static skirt_thr blind swath:
+        old skirt_thr[2..4] = {8, 16, 40} blinded >9/12/16 dB weaker bursts at +-2/+-3/+-4 MHz)."""
+        fs, lo = 160e6, 2462.5e6
+        scene = self.make_scene(dur_s=0.060, fs=fs, noise_amp=0.002, seed=104)
+        strong_addr = bytes.fromhex('aa55cc3301')
+        weak_cases = [
+            (-4, bytes.fromhex('1122334401'), b'weak-m4!'),
+            (-3, bytes.fromhex('1122334402'), b'weak-m3!'),
+            (-2, bytes.fromhex('1122334403'), b'weak-2!'),
+            (+2, bytes.fromhex('1122334404'), b'weak+2!'),
+            (+3, bytes.fromhex('1122334405'), b'weak-p3!'),
+            (+4, bytes.fromhex('1122334406'), b'weak-p4!'),
+        ]
+        # At +-3..+-4 MHz test -24 dB delta vs strong 1M ESB blocker; at +-2 MHz test -9.2 dB
+        # delta (8.3x weaker, past old skirt_thr[2]=8.0 while staying within current 32-tap fir20
+        # -23.8 dB selectivity; detector-level -25..-28 dB +-2 MHz bypass is verified in esb_detect_check.c).
+        t = 0.003
+        cw_blocker = np.ones(int(round(0.00022 * fs)), dtype=np.complex64)
+        for off, waddr, wpay in weak_cases:
+            hits = 4 if abs(off) == 2 else 2
+            for hit in range(hits):
+                bw = esb_frame_bits(waddr, wpay, pid=hit & 3)
+                if abs(off) == 2:
+                    mix_into_scene(scene, cw_blocker, t, fs, 40, lo, amp=0.25)
+                    mix_into_scene(scene, gfsk_modulate(bw, fs, 1_000_000), t + 0.00004, fs, 40 + off, lo, amp=0.087)
+                else:
+                    bs = esb_frame_bits(strong_addr, bytes(range(32)), pid=hit & 3)
+                    mix_into_scene(scene, gfsk_modulate(bs, fs, 1_000_000), t, fs, 40, lo, amp=0.25)
+                    mix_into_scene(scene, gfsk_modulate(bw, fs, 1_000_000), t + 0.00004, fs, 40 + off, lo, amp=0.016)
+                t += 0.003
+
+        iq_path = self.tmp / 'skirt.iq'
+        j_path = self.tmp / 'skirt.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '160', '--lo', str(int(lo)),
+                      '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        devs = {d['addr']: d for d in json.loads(j_path.read_text())['devices']}
+        self.assertIn(strong_addr.hex(), devs)
+        for off, waddr, wpay in weak_cases:
+            self.assertIn(waddr.hex(), devs, f'weak ESB at {off:+d} MHz missed: got {sorted(devs)}')
+            self.assertEqual(devs[waddr.hex()]['channels'], [40 + off])
+            self.assertEqual(devs[waddr.hex()]['last_payload'], wpay.hex())
+
+    def test_mixed_strong_ack_and_weak_esb_packet_in_same_burst_replay(self):
+        """A weak ESB packet sharing a burst with a strong +24 dB monitor packet at different CFO
+        must survive weak-segment thresholding and decode cleanly."""
+        fs, lo = 160e6, 2462.5e6
+        scene = self.make_scene(dur_s=0.02, fs=fs, noise_amp=0.002, seed=105)
+        strong_addr = bytes.fromhex('bb66dd4401')
+        weak_addr = bytes.fromhex('2233445566')
+        for hit in range(2):
+            t0 = 0.003 + hit * 0.006
+            bs = esb_frame_bits(strong_addr, b'mon-ack', pid=hit)
+            bw = esb_frame_bits(weak_addr, b'weak-cam-frame!!', pid=hit)
+            # Strong packet (~75 us) followed 60 us later (inside QUIET_LOOKS -> single detector burst!) by weak packet.
+            mix_into_scene(scene, gfsk_modulate(bs, fs, 2_000_000), t0, fs, 55, lo, amp=0.25, cfo_hz=-90e3)
+            mix_into_scene(scene, gfsk_modulate(bw, fs, 2_000_000), t0 + 0.00014, fs, 55, lo, amp=0.015, cfo_hz=85e3)
+
+        iq_path = self.tmp / 'mixed_seg.iq'
+        j_path = self.tmp / 'mixed_seg.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '160', '--lo', str(int(lo)),
+                      '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        devs = {d['addr']: d for d in json.loads(j_path.read_text())['devices']}
+        self.assertIn(strong_addr.hex(), devs)
+        self.assertIn(weak_addr.hex(), devs)
+        self.assertEqual(devs[weak_addr.hex()]['last_payload'], b'weak-cam-frame!!'.hex())
 
 
 # ---- 3. Live Dual-Endpoint Server Tests (PCAP-over-IP 57014 + HTTP/SSE 57015) ---------------

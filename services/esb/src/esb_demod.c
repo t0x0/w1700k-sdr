@@ -67,7 +67,7 @@ static inline float32x4_t neon_atan2f(float32x4_t y, float32x4_t x)
 }
 #endif
 
-static void seg_estimate(const float *freq, const float *pwr, int lo, int hi,
+static void seg_estimate(const float *freq, const float *pwr, int lo, int hi, float noise_floor,
 			 int *act_first_out, int *act_last_out,
 			 double *mean_freq_out, float *mean_pwr_out, float *p_thr_out)
 {
@@ -77,7 +77,18 @@ static void seg_estimate(const float *freq, const float *pwr, int lo, int hi,
 		if (pwr[i] > peak_p)
 			peak_p = pwr[i];
 
-	float p_thr = 0.20f * peak_p;
+	/* Anchor envelope threshold to noise_floor instead of aggressive 0.20*peak_p so fading
+	 * dips, PA ramp-up preambles, and low-SNR CRC tails are never trimmed prematurely. */
+	float p_thr = 0.08f * peak_p;
+
+	if (noise_floor > 0.0f) {
+		float nf_thr = 2.0f * noise_floor;
+
+		if (nf_thr > p_thr)
+			p_thr = nf_thr;
+		if (p_thr > 0.40f * peak_p)
+			p_thr = 0.40f * peak_p;
+	}
 	float p_sum = 0.0f, f_sum = 0.0f;
 	float f_min = 1e9f, f_max = -1e9f;
 	int active_n = 0, valid_f_n = 0, act_first = lo, act_last = hi;
@@ -233,18 +244,18 @@ int esb_demod_prep(const cf *iq, int nsamp, float *freq, float *pwr,
 	}
 
 	if (mean_freq || mean_pwr || p_thr_out || act_first_out || act_last_out)
-		seg_estimate(freq, pwr, 0, nf, act_first_out, act_last_out, mean_freq, mean_pwr, p_thr_out);
+		seg_estimate(freq, pwr, 0, nf, 0.0f, act_first_out, act_last_out, mean_freq, mean_pwr, p_thr_out);
 	return nf;
 }
 
-static void seg_push_or_merge(const float *freq, const float *pwr, int rs, int re,
+static void seg_push_or_merge(const float *freq, const float *pwr, int rs, int re, float noise_floor,
 			      struct esb_demod_seg *segs, int *n_segs, int max_segs)
 {
 	if (re - rs < 160)
 		return;
 	struct esb_demod_seg cur;
 
-	seg_estimate(freq, pwr, rs, re, &cur.first, &cur.last, &cur.mean_freq, &cur.mean_pwr, &cur.p_thr);
+	seg_estimate(freq, pwr, rs, re, noise_floor, &cur.first, &cur.last, &cur.mean_freq, &cur.mean_pwr, &cur.p_thr);
 	if (cur.last - cur.first < 120)
 		return;
 	if (*n_segs > 0) {
@@ -319,11 +330,12 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 		p_min = p_max;
 	if (noise_floor > 0.0f && noise_floor < p_min)
 		p_min = noise_floor;
+	float eff_floor = (noise_floor > 0.0f && p_min < noise_floor) ? p_min : noise_floor;
 
-	int use_quiet = (p_max > 6.0f * p_min && p_max > 0.0f);
-	float q_thr = (p_min > 0.0f) ? (3.5f * p_min) : (1e-6f * p_max);
+	int use_quiet = (p_max > 4.0f * p_min && p_max > 0.0f);
+	float q_thr = (p_min > 0.0f) ? (2.0f * p_min) : (1e-6f * p_max);
 	int n_segs = 0;
-	int in_run = 0, run_start = 0, last_act = 0, quiet_run = 0;
+	int in_run = 0, run_start = 0, last_act = 0, quiet_run = 0, run_from_step = 0;
 	double run_p_sum = 0.0;
 	int run_blks = 0;
 
@@ -334,13 +346,16 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 		if (is_q) {
 			quiet_run++;
 			if (in_run && quiet_run >= 2) {
-				int rs = run_start * blk_sz;
-				int re = (last_act + 1) * blk_sz;
+				int rs = (!run_from_step && run_start > 0) ? (run_start - 1) * blk_sz : run_start * blk_sz;
+				int re = (last_act + 2) * blk_sz;
 
+				if (n_segs > 0 && rs < segs[n_segs - 1].last)
+					rs = segs[n_segs - 1].last;
 				if (re > nf)
 					re = nf;
-				seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+				seg_push_or_merge(freq, pwr, rs, re, eff_floor, segs, &n_segs, max_segs);
 				in_run = 0;
+				run_from_step = 0;
 				run_p_sum = 0.0;
 				run_blks = 0;
 			}
@@ -352,11 +367,14 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 			float avg = (float)(run_p_sum / (double)run_blks);
 
 			if (mp > 6.3f * avg || avg > 6.3f * mp) {
-				int rs = run_start * blk_sz;
+				int rs = (!run_from_step && run_start > 0) ? (run_start - 1) * blk_sz : run_start * blk_sz;
 				int re = b * blk_sz;
 
-				seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+				if (n_segs > 0 && rs < segs[n_segs - 1].last)
+					rs = segs[n_segs - 1].last;
+				seg_push_or_merge(freq, pwr, rs, re, eff_floor, segs, &n_segs, max_segs);
 				run_start = b;
+				run_from_step = 1;
 				run_p_sum = 0.0;
 				run_blks = 0;
 			}
@@ -364,6 +382,7 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 		if (!in_run) {
 			in_run = 1;
 			run_start = b;
+			run_from_step = 0;
 			run_p_sum = 0.0;
 			run_blks = 0;
 		}
@@ -372,15 +391,17 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 		last_act = b;
 	}
 	if (in_run) {
-		int rs = run_start * blk_sz;
-		int re = (last_act + 1) * blk_sz;
+		int rs = (!run_from_step && run_start > 0) ? (run_start - 1) * blk_sz : run_start * blk_sz;
+		int re = (last_act + 2) * blk_sz;
 
+		if (n_segs > 0 && rs < segs[n_segs - 1].last)
+			rs = segs[n_segs - 1].last;
 		if (re > nf)
 			re = nf;
-		seg_push_or_merge(freq, pwr, rs, re, segs, &n_segs, max_segs);
+		seg_push_or_merge(freq, pwr, rs, re, eff_floor, segs, &n_segs, max_segs);
 	}
 	if (n_segs == 0) {
-		seg_estimate(freq, pwr, 0, nf, &segs[0].first, &segs[0].last,
+		seg_estimate(freq, pwr, 0, nf, eff_floor, &segs[0].first, &segs[0].last,
 			     &segs[0].mean_freq, &segs[0].mean_pwr, &segs[0].p_thr);
 		n_segs = 1;
 	}

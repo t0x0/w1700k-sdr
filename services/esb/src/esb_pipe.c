@@ -161,6 +161,7 @@ struct esb_pipe {
 	_Atomic uint32_t ch_win_bursts[ESB_NCHAN];
 	_Atomic uint32_t ch_win_pkts[ESB_NCHAN];
 	_Atomic int64_t ch_last_pkt[ESB_NCHAN];
+	_Atomic int64_t ch_last_unconf[ESB_NCHAN];
 	_Atomic int64_t ch_last_2m[ESB_NCHAN];
 	_Atomic int64_t ch_last_slow[ESB_NCHAN];
 
@@ -504,7 +505,13 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	if (meta.has_fix)
 		atomic_fetch_add(&p->located, 1);
 
-	if (conf_state > 0) {
+	if (conf_state == 0) {
+		/* Record recent unconfirmed CRC-16 hits within +-550 kHz CFO so a weak device
+		 * collecting its 2nd hit for confirmation is never throttled by dead_ch. */
+		if (sc->b->channel >= 0 && sc->b->channel < ESB_NCHAN && pkt->crc_len == 2 &&
+		    fabs(sc->cfo_hz) <= 550000.0)
+			atomic_store_explicit(&p->ch_last_unconf[sc->b->channel], pkt_sample, memory_order_relaxed);
+	} else if (conf_state > 0) {
 		atomic_fetch_add(&p->packets_confirmed, 1);
 		/* Only promote a channel to the high-priority queue (and hop-follow set) on
 		 * confirmed CRC-16 packets within +-550 kHz CFO so stray BLE/Wi-Fi hits AND
@@ -519,7 +526,7 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 			/* Instant FHSS hop wake-up: if a previously dead/quiet channel decodes a
 			 * confirmed CRC-16 packet, reset stale zero-packet history so the channel
 			 * promotes immediately into q_hi instead of staying trapped in dead_ch. */
-			if ((prev_wp + 1u) * 20u < cur_wb) {
+			if ((prev_wp + 1u) * 50u < cur_wb) {
 				atomic_store_explicit(&p->ch_win_bursts[c], 1, memory_order_relaxed);
 				atomic_store_explicit(&p->ch_win_pkts[c], 2, memory_order_relaxed);
 			}
@@ -794,7 +801,7 @@ static void *worker_main(void *arg)
 
 	/* Keep workers at default nice 0 and off pump_cpu so they never contend with the nice -20 pump. */
 	exclude_pump_cpu(p->cfg.pump_cpu);
-	const int64_t lo_max_lag = (int64_t)llround(0.008 * p->cfg.fs);
+	const int64_t lo_max_lag = (int64_t)llround(0.032 * p->cfg.fs);
 	const int64_t batch_min_len = (int64_t)llround(0.0005 * p->cfg.fs);
 	const int can_batch = (p->cfg.fs >= 150000000.0 && p->cfg.drop_s < 1e8);
 	unsigned int rr = 0;
@@ -843,9 +850,9 @@ static void *worker_main(void *arg)
 				continue;
 			}
 		}
-		/* Serve q_hi with 15:1 priority, reserving 1-in-16 slots for q_lo so newly arriving
-		 * devices on any channel are discovered while dedicating ~94% of capacity to q_hi. */
-		if (p->q_hi_count > 0 && (p->q_lo_count == 0 || ((++rr) & 15u) != 0)) {
+		/* Serve q_hi with 7:1 priority, reserving 1-in-8 slots for q_lo so weak/unconfirmed
+		 * transmitters are discovered promptly while dedicating 87.5% of capacity to q_hi. */
+		if (p->q_hi_count > 0 && (p->q_lo_count == 0 || ((++rr) & 7u) != 0)) {
 			j = p->q_hi[p->q_hi_head];
 			p->q_hi_head = (p->q_hi_head + 1) % BURST_QUEUE;
 			p->q_hi_count--;
@@ -932,6 +939,27 @@ static void *worker_main(void *arg)
 	return NULL;
 }
 
+/* Non-productive / dead_ch throttling decision (live mode only):
+ * - When workers have idle headroom (q_tot < 4), NEVER drop bursts (eliminates the old
+ *   75-97% dead_ch starvation trap on intermittent/weak channels).
+ * - Under light/moderate load (q_tot < 24), active narrowband bursts (>= 0.5 ms) on dead_ch
+ *   probe 1-in-2 (mask=1), while short clutter (< 0.5 ms) probes 1-in-4 (q_tot < 16) or
+ *   1-in-16 (q_tot >= 16), protecting workers from Wi-Fi/BLE floods without locking out weak links. */
+int esb_pipe_unprod_drop(int dead_ch, int active_nb, int q_tot, uint64_t cb, unsigned int *mask_out)
+{
+	unsigned int dead_mask = (active_nb && q_tot < 24) ? 1u
+				 : (q_tot < 16 ? 3u : (active_nb ? 7u : 15u));
+	unsigned int mask = dead_ch ? dead_mask : (active_nb ? 1u : 7u);
+
+	if (mask_out)
+		*mask_out = dead_mask;
+	if (dead_ch && q_tot >= 4 && (cb & dead_mask) != 0)
+		return 1;
+	if (q_tot >= 16 && cb >= 8 && (cb & mask) != 0)
+		return 1;
+	return 0;
+}
+
 static void on_burst(void *ctx, const struct esb_burst *b)
 {
 	struct esb_pipe *p = ctx;
@@ -949,17 +977,20 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		int c = b->channel;
 		int64_t win = (int64_t)llround(45.0 * p->cfg.fs);
 		int64_t hot_win = (int64_t)llround(0.25 * p->cfg.fs);
+		int64_t unconf_win = (int64_t)llround(5.0 * p->cfg.fs);
 		int64_t lp = atomic_load_explicit(&p->ch_last_pkt[c], memory_order_relaxed);
+		int64_t lu = atomic_load_explicit(&p->ch_last_unconf[c], memory_order_relaxed);
 		/* Track demodulated (non-dropped) bursts in ch_win_bursts so dropped probe bursts
 		 * never poison the yield ratio and trap newly hopped FHSS channels in dead_ch! */
 		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
+		int unconf_recent = (lu > 0 && b->last - lu <= unconf_win);
 
 		cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
-		productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 20 || wp * 20 >= wb);
+		productive = (p->cfg.drop_s < 1e8) && (lp > 0) && (b->last - lp <= win) && (wb < 50 || wp * 50u >= wb);
 		high_yield = (wb < 8 || wp >= wb * 2);
 		med_yield = (wb < 8 || wp * 2 >= wb);
-		dead_ch = (!productive && wb >= 16 && wp * 20 < wb);
+		dead_ch = (!productive && !unconf_recent && wb >= 16 && wp * 50u < wb);
 		ch_hot = (lp > 0 && b->last - lp <= hot_win);
 	}
 
@@ -1019,21 +1050,18 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			}
 		}
 	} else {
-		/* Live-mode early throttling of non-ESB channels (no confirmed packet in last 30s):
-		 * - Fresh/quiet channels (!dead_ch) promote sustained (>= 1.0 ms) narrowband bursts
-		 *   >= +9 dB SNR (8x floor) immediately into q_hi so weaker (-80 dBm) FHSS video hop
-		 *   channels lock on their very first burst.
-		 * - Proven zero-packet Wi-Fi/BLE/DC channels (dead_ch: >=16 demodulated bursts with
-		 *   <5% yield) probe 1-in-4 on sustained (>=1 ms) bursts when workers have headroom
-		 *   (so new FHSS hops wake up in <10 ms), and 1-in-16 / 1-in-32 on short clutter. */
-		int long_nb = (double)(b->last - b->first) >= 0.0010 * p->cfg.fs;
+		/* Live-mode adaptive scheduling of non-productive / discovery channels:
+		 * - Active narrowband bursts (>= 0.5 ms) on fresh/quiet channels promote at >= +9 dB
+		 *   (8x floor) and short bursts at >= +12 dB (16x floor) into q_hi (<= 2/ch, < 24 tot).
+		 * - Zero-yield channels (dead_ch: >= 16 demodulated bursts with < 2% yield and no
+		 *   recent unconfirmed CRC-16 hit) are NEVER throttled when workers are idle (q_tot < 4)
+		 *   and probe 1-in-2 on >= 0.5 ms bursts under moderate load (q_tot < 24). */
+		int active_nb = (double)(b->last - b->first) >= 0.0005 * p->cfg.fs;
 		int q_tot = p->q_lo_count + p->q_hi_count;
-		unsigned int dead_mask = (long_nb && q_tot < 16) ? 3u : (q_tot < 16 ? 15u : 31u);
-		unsigned int mask = dead_ch ? dead_mask : (long_nb ? 3u : 15u);
+		unsigned int dead_mask = 1u;
 
 		if (p->cfg.drop_s < 1e8 &&
-		    ((dead_ch && (cb & dead_mask) != 0) ||
-		     (q_tot >= 16 && cb >= 8 && (cb & mask) != 0))) {
+		    esb_pipe_unprod_drop(dead_ch, active_nb, q_tot, cb, &dead_mask)) {
 			atomic_fetch_add_explicit(&p->bursts_dropped, 1, memory_order_relaxed);
 			if (b->channel >= 0 && b->channel < ESB_NCHAN)
 				atomic_fetch_add_explicit(&p->ch_dropped[b->channel], 1, memory_order_relaxed);
@@ -1055,7 +1083,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 
 		if (p->cfg.drop_s < 1e8 && (!dead_ch || (cb & dead_mask) == 0) &&
 		    p->q_hi_count < hi_lim && ch_q < 2 &&
-		    b->floor > 0.0f && b->power >= (long_nb ? 8.0f : 64.0f) * b->floor) {
+		    b->floor > 0.0f && b->power >= (active_nb ? 8.0f : 16.0f) * b->floor) {
 			p->q_hi[p->q_hi_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q };
 			p->q_hi_tail = (p->q_hi_tail + 1) % BURST_QUEUE;
 			p->q_hi_count++;
@@ -1083,15 +1111,13 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 }
 
 /* Adaptive Hop-Follow + Periodic/Instant-Chase Discovery state machine:
- * - Tracks every channel with a confirmed CRC-16 packet in the last 5 minutes (learned hop set).
- * - Focuses the detector & workers exclusively on those channels (~90% of airtime, 0 clutter).
- * - Opens all 126 channels for 350 ms every 3.5 s to discover newly arriving devices.
- * - Immediately opens a 300 ms hop-chase discovery window if any active hot channel goes silent
- *   for > 120 ms (catching devices hopping to a brand-new channel in < 20 ms). */
+ * - Tracks every channel with a confirmed CRC-16 packet in the last 45 s (and publishes
+ *   confirmed channels to esb_detect_set_tracked() even when --no-follow is active).
+ * - Retains low-yield weak channels down to 2% yield (>= 50 bursts before eviction).
+ * - Focuses the detector & workers onto tracked channels (~94% of airtime, 0 clutter) with
+ *   periodic 250 ms full-band discovery windows and instant hop-chase on silence > 180 ms. */
 static void follow_tick(struct esb_pipe *p, int64_t newest)
 {
-	if (!p->cfg.follow || p->cfg.drop_s >= 1e8)
-		return;
 	const int64_t keep_samp = (int64_t)llround(45.0 * p->cfg.fs);
 	const int64_t hot_samp = (int64_t)llround(2.0 * p->cfg.fs);
 	const int64_t silence_samp = (int64_t)llround(0.18 * p->cfg.fs);
@@ -1109,11 +1135,12 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 
 		if (lp <= 0 || newest - lp > keep_samp)
 			continue;
-		/* Exclude low-yield Wi-Fi/BLE clutter channels that happened to catch 1 stray packet. */
+		/* Exclude only extreme < 2% yield clutter channels after >= 50 bursts so weak
+		 * intermittent links stay tracked in follow_set and detector skirt-bypass. */
 		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
 
-		if (wb >= 16 && wp * 10u < wb)
+		if (wb >= 50 && wp * 50u < wb)
 			continue;
 		if (c < 64)
 			lo |= 1ull << c;
@@ -1123,14 +1150,18 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 
 		int64_t age = newest - lp;
 
-		/* Only trigger instant hop-chase when a sustained high-yield stream (>= 20 window pkts)
-		 * suddenly goes silent for > 180 ms (prevents intermittent channels from holding discovery open). */
-		if (wp >= 20 && (wb < 20 || wp * 5u >= wb) &&
+		/* Trigger instant hop-chase when an active stream (>= 10 window pkts, >= 10% yield)
+		 * suddenly goes silent for > 180 ms. */
+		if (wp >= 10 && (wb < 20 || wp * 10u >= wb) &&
 		    age > silence_samp && age <= hot_samp && p->follow_chased_pkt[c] != lp) {
 			p->follow_chased_pkt[c] = lp;
 			need_chase = 1;
 		}
 	}
+
+	esb_detect_set_tracked(p->det, lo, hi);
+	if (!p->cfg.follow || p->cfg.drop_s >= 1e8)
+		return;
 
 	int new_ch = ((lo & ~p->follow_lo) != 0) || ((hi & ~p->follow_hi) != 0);
 
@@ -1466,6 +1497,7 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 		atomic_store_explicit(&p->ch_win_bursts[c], 0, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_win_pkts[c], 0, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_last_pkt[c], INT64_MIN / 2, memory_order_relaxed);
+		atomic_store_explicit(&p->ch_last_unconf[c], INT64_MIN / 2, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_last_2m[c], INT64_MIN / 2, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_last_slow[c], INT64_MIN / 2, memory_order_relaxed);
 		p->follow_chased_pkt[c] = 0;
@@ -1479,6 +1511,7 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	p->follow_lo = 0;
 	p->follow_hi = 0;
 	esb_detect_set_focus(p->det, 0, 0);
+	esb_detect_set_tracked(p->det, 0, 0);
 	for (int i = 0; i < p->cfg.workers; i++)
 		atomic_store_explicit(&p->workers[i].inflight_first, INT64_MAX, memory_order_relaxed);
 

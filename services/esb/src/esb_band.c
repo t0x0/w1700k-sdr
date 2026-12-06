@@ -13,7 +13,9 @@
  *     (b) --follow is actively locked onto channels all within +-40 MHz of LO
  *         (<-0.7 dB ripple), reverting to 320 MHz during full-band discovery.
  */
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
@@ -60,6 +62,7 @@ const char *esb_filter_reason_name(enum esb_filter_reason r)
 	case ESB_FILTER_CLIP:     return "clip";
 	case ESB_FILTER_FOLLOW:   return "follow";
 	case ESB_FILTER_SWEEP160: return "sweep160";
+	case ESB_FILTER_FOCUS:    return "focus";
 	}
 	return "static";
 }
@@ -658,4 +661,300 @@ void esb_gain_ctrl_step(struct esb_gain_ctrl *g, const struct esb_gain_sample *s
 		act->less_db[c] = r.less_db;
 	}
 	act->eff_less_db = esb_gain_effective_less_db(nc, act->less_db);
+}
+
+/* ---- On-demand Weak-Signal Focus / Target Lock ------------------------------------------------ */
+
+int esb_focus_mode_parse(const char *s, enum esb_focus_mode *out)
+{
+	if (!s || !*s || !out)
+		return -1;
+	if (!strcasecmp(s, "off")) {
+		*out = ESB_FOCUS_OFF;
+		return 0;
+	}
+	if (!strcasecmp(s, "auto")) {
+		*out = ESB_FOCUS_AUTO;
+		return 0;
+	}
+	if (!strcasecmp(s, "narrow")) {
+		*out = ESB_FOCUS_NARROW;
+		return 0;
+	}
+	if (!strcasecmp(s, "wide")) {
+		*out = ESB_FOCUS_WIDE;
+		return 0;
+	}
+	return -1;
+}
+
+const char *esb_focus_mode_name(enum esb_focus_mode m)
+{
+	switch (m) {
+	case ESB_FOCUS_OFF:    return "off";
+	case ESB_FOCUS_AUTO:   return "auto";
+	case ESB_FOCUS_NARROW: return "narrow";
+	case ESB_FOCUS_WIDE:   return "wide";
+	}
+	return "off";
+}
+
+const char *esb_focus_profile_name(enum esb_focus_profile p)
+{
+	switch (p) {
+	case ESB_FOCUS_PROF_NONE:      return "none";
+	case ESB_FOCUS_PROF_TIGHT_20M: return "tight_20m";
+	case ESB_FOCUS_PROF_MED_40M:   return "medium_40m";
+	case ESB_FOCUS_PROF_WIDE_160M: return "wide_160m";
+	}
+	return "none";
+}
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F')
+		return 10 + (c - 'A');
+	return -1;
+}
+
+int esb_focus_parse_addr(const char *s, uint8_t out[ESB_ADDR_MAX], int *len_out, int *prefix_out)
+{
+	if (!s || !*s || !out || !len_out)
+		return -1;
+
+	const char *slash = strchr(s, '/');
+	size_t addr_str_len = slash ? (size_t)(slash - s) : strlen(s);
+	int parsed_prefix = 0;
+
+	if (slash) {
+		if (strcmp(slash + 1, "38") == 0)
+			parsed_prefix = 38;
+		else if (strcmp(slash + 1, "40") == 0)
+			parsed_prefix = 40;
+		else
+			return -1;
+	}
+
+	uint8_t tmp[ESB_ADDR_MAX];
+	int nbytes = 0;
+	int seen_colon = 0;
+	size_t i = 0;
+
+	while (i < addr_str_len) {
+		if (s[i] == ':') {
+			/* Colon only allowed between byte pairs (not leading/trailing/double). */
+			if (nbytes == 0 || i + 1 >= addr_str_len || s[i + 1] == ':')
+				return -1;
+			seen_colon = 1;
+			i++;
+			continue;
+		}
+		if (seen_colon && nbytes > 0 && s[i - 1] != ':')
+			return -1;
+		if (i + 1 >= addr_str_len || nbytes >= ESB_ADDR_MAX)
+			return -1;
+		int hi = hex_nibble(s[i]);
+		int lo = hex_nibble(s[i + 1]);
+
+		if (hi < 0 || lo < 0)
+			return -1;
+		tmp[nbytes++] = (uint8_t)((hi << 4) | lo);
+		i += 2;
+	}
+
+	if (nbytes < ESB_ADDR_MIN || nbytes > ESB_ADDR_MAX)
+		return -1;
+	if (parsed_prefix == 38 && nbytes < 5)
+		return -1;
+
+	memset(out, 0, ESB_ADDR_MAX);
+	memcpy(out, tmp, (size_t)nbytes);
+	*len_out = nbytes;
+	if (prefix_out && parsed_prefix > 0)
+		*prefix_out = parsed_prefix;
+	return 0;
+}
+
+void esb_focus_format_addr(const uint8_t *addr, int len, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!addr || len <= 0)
+		return;
+	if (len > ESB_ADDR_MAX)
+		len = ESB_ADDR_MAX;
+	size_t pos = 0;
+
+	for (int i = 0; i < len && pos + 2 < cap; i++) {
+		int w = snprintf(out + pos, cap - pos, "%02x", addr[i]);
+
+		if (w <= 0)
+			break;
+		pos += (size_t)w;
+	}
+}
+
+static double quantize_lo_100khz(double lo_hz)
+{
+	double q = floor(lo_hz / 100000.0 + 0.5) * 100000.0;
+
+	if (q < 2080000000.0)
+		q = 2080000000.0;
+	else if (q > 2740000000.0)
+		q = 2740000000.0;
+	return q;
+}
+
+void esb_focus_select_plan(enum esb_focus_mode mode, uint64_t ch_lo, uint64_t ch_hi,
+			   double cur_lo_hz, int cur_filter_mhz, struct esb_focus_plan *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->open_db = ESB_FOCUS_OPEN_DB;
+
+	if (mode == ESB_FOCUS_OFF) {
+		out->profile = ESB_FOCUS_PROF_NONE;
+		out->lo_hz = cur_lo_hz > 0.0 ? cur_lo_hz : ESB_LO_WIDE_HZ;
+		out->filter_mhz = cur_filter_mhz > 0 ? cur_filter_mhz : 320;
+		out->rate_msps = 160;
+		out->ch_min = 0;
+		out->ch_max = ESB_NCHAN - 1;
+		out->span_mhz = -1;
+		return;
+	}
+
+	int min_ch = -1, max_ch = -1, n_ch = 0;
+
+	for (int c = 0; c < ESB_NCHAN; c++) {
+		int set = c < 64 ? (int)((ch_lo >> c) & 1ull) : (int)((ch_hi >> (c - 64)) & 1ull);
+
+		if (!set)
+			continue;
+		if (min_ch < 0)
+			min_ch = c;
+		max_ch = c;
+		n_ch++;
+	}
+
+	if (n_ch == 0) {
+		/* Target channels not yet observed: keep wideband 320 MHz / 160 Msps discovery
+		 * while running target-only heavy DSP once bursts arrive. */
+		out->profile = ESB_FOCUS_PROF_WIDE_160M;
+		out->lo_hz = ESB_LO_WIDE_HZ;
+		out->filter_mhz = 320;
+		out->rate_msps = 160;
+		out->ch_min = 0;
+		out->ch_max = ESB_NCHAN - 1;
+		out->span_mhz = -1;
+		return;
+	}
+
+	int span = max_ch - min_ch;
+	double f_min = esb_channel_hz(min_ch);
+	double f_max = esb_channel_hz(max_ch);
+
+	out->span_mhz = span;
+
+	if (mode == ESB_FOCUS_WIDE) {
+		out->profile = ESB_FOCUS_PROF_WIDE_160M;
+		out->rate_msps = 160;
+		out->lo_hz = ESB_LO_WIDE_HZ;
+		out->filter_mhz = 320;
+		out->ch_min = 0;
+		out->ch_max = ESB_NCHAN - 1;
+		return;
+	}
+
+	if (span <= 16) {
+		/* Tight cluster (<= 16 MHz): center LO on target (+2.5 MHz off DC if single-ch),
+		 * RF_FILTER=20 MHz (+ ADIE_RCTRIM=31 on single-channel lock), 40 Msps. */
+		out->profile = ESB_FOCUS_PROF_TIGHT_20M;
+		out->rate_msps = 40;
+		out->filter_mhz = 20;
+		if (span == 0) {
+			out->lo_hz = quantize_lo_100khz(f_min + ESB_FOCUS_SINGLE_CH_OFFSET_HZ);
+			out->use_trim31 = 1;
+		} else {
+			double mid = 0.5 * (f_min + f_max);
+
+			/* Avoid landing LO directly on an integer MHz channel (DC notch). */
+			if (fabs(mid - floor(mid / 1e6 + 0.5) * 1e6) < 1e5)
+				mid += 500000.0;
+			out->lo_hz = quantize_lo_100khz(mid);
+			out->use_trim31 = 0;
+		}
+		out->ch_min = min_ch > 2 ? min_ch - 2 : 0;
+		out->ch_max = max_ch + 2 < ESB_NCHAN ? max_ch + 2 : ESB_NCHAN - 1;
+		out->ch_strict = 0;
+	} else if (span <= 36) {
+		/* Medium cluster (17..36 MHz): RF_FILTER=40 MHz + 80 Msps. */
+		double mid = 0.5 * (f_min + f_max);
+
+		if (fabs(mid - floor(mid / 1e6 + 0.5) * 1e6) < 1e5)
+			mid += 500000.0;
+		out->profile = ESB_FOCUS_PROF_MED_40M;
+		out->rate_msps = 80;
+		out->filter_mhz = 40;
+		out->lo_hz = quantize_lo_100khz(mid);
+		out->use_trim31 = 0;
+		out->ch_min = min_ch > 4 ? min_ch - 4 : 0;
+		out->ch_max = max_ch + 4 < ESB_NCHAN ? max_ch + 4 : ESB_NCHAN - 1;
+		out->ch_strict = 0;
+	} else {
+		/* Wideband FHSS (span > 36 MHz): stay at 160 Msps.
+		 * Keep RF_FILTER=320 MHz whenever observed hops span > 80 MHz (preserving OOB hops);
+		 * otherwise center LO on the cluster with RF_FILTER=160 MHz (<0.7 dB flat over +-40 MHz). */
+		out->profile = ESB_FOCUS_PROF_WIDE_160M;
+		out->rate_msps = 160;
+		out->use_trim31 = 0;
+		if (span > 80) {
+			out->lo_hz = ESB_LO_WIDE_HZ;
+			out->filter_mhz = 320;
+		} else {
+			double mid = 0.5 * (f_min + f_max);
+
+			if (fabs(mid - floor(mid / 1e6 + 0.5) * 1e6) < 1e5)
+				mid += 500000.0;
+			out->lo_hz = quantize_lo_100khz(mid);
+			out->filter_mhz = 160;
+		}
+		out->ch_min = 0;
+		out->ch_max = ESB_NCHAN - 1;
+		out->ch_strict = 0;
+	}
+}
+
+void esb_focus_watchdog_init(struct esb_focus_watchdog *w, enum esb_focus_mode mode, int timeout_ms)
+{
+	if (!w)
+		return;
+	memset(w, 0, sizeof(*w));
+	w->active = (mode != ESB_FOCUS_OFF) ? 1 : 0;
+	w->mode = mode;
+	w->timeout_ms = (timeout_ms < 0) ? ESB_FOCUS_WATCHDOG_DEFAULT_MS : timeout_ms;
+}
+
+int esb_focus_watchdog_step(struct esb_focus_watchdog *w, int dt_ms, int target_hit)
+{
+	if (!w || !w->active || w->mode != ESB_FOCUS_AUTO || w->timeout_ms <= 0)
+		return 0;
+	if (target_hit) {
+		w->silent_ms = 0;
+		w->tripped = 0;
+		return 0;
+	}
+	if (dt_ms > 0)
+		w->silent_ms += dt_ms;
+	if (w->silent_ms >= w->timeout_ms) {
+		w->tripped = 1;
+		w->active = 0;
+		return 1;
+	}
+	return 0;
 }

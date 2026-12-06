@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Unit and end-to-end integration tests for native C11 w1700k-esb-videod (services/esb-video/)."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -29,8 +30,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-def http_req(url, method='GET'):
-    req = urllib.request.Request(url, method=method)
+def http_req(url, method='GET', body=None, headers=None):
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, dict(r.headers), r.read()
@@ -551,6 +552,220 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 proc.stdout.close()
                 proc.stderr.close()
                 ln.close()
+
+    def test_focus_relay_ssrf_and_chase3_0x40_validation(self):
+        """Verify loopback-only -esb-control SSRF safety, /api/focus relay, 0x40 MCU gating, and safe SPA."""
+        # 1. SSRF safety: non-loopback -esb-control must be rejected with exit code 2
+        bad = subprocess.run(
+            [str(BIN), '-esb-control', '8.8.8.8:57015', '-source', '127.0.0.1:1'],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+
+        # 2. Mock local w1700k-esbd /api/control on loopback
+        state = {
+            'focus': {
+                'active': False, 'addr': '', 'prefix_bits': 40, 'mode': 'off',
+                'profile': 'none', 'span_mhz': 0, 'sic_attempts': 0, 'sic_recovered': 0,
+                'mmse_irc_used': 0, 'chase3_repaired': 0,
+            },
+        }
+        calls = []
+
+        class MockEsbHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path != '/api/control':
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(state).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                if self.path != '/api/control':
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                n = int(self.headers.get('Content-Length', '0'))
+                raw_in = self.rfile.read(n)
+                try:
+                    req = json.loads(raw_in.decode())
+                except Exception:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                calls.append(req)
+                if req.get('focus_mode') == 'off' or req.get('focus_addr') == '':
+                    state['focus'].update({'active': False, 'addr': '', 'mode': 'off'})
+                elif req.get('focus_addr') == 'invalid':
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"invalid"}')
+                    return
+                else:
+                    state['focus'].update({
+                        'active': True,
+                        'addr': req.get('focus_addr', ''),
+                        'prefix_bits': req.get('focus_prefix_bits', 38),
+                        'mode': req.get('focus_mode', 'auto'),
+                    })
+                raw = json.dumps(state).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        mock_srv = ThreadingHTTPServer(('127.0.0.1', 0), MockEsbHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thr.start()
+
+        # 3. Build a 2-frame PCAP:
+        #    Frame 1: valid 17-row JPEG where packet #8 carries FlagRepaired (0x40 -> flags=0x73)
+        #    Frame 2: same 17-row JPEG where packet #8 carries FlagRepaired (0x40 -> flags=0x73)
+        #             with corrupted Huffman bytes (0xFF 0x00 / 0x00) that must be rejected cleanly
+        row = bytes([0x28, 0xA2, 0x8A, 0x00]) * 30
+        scan = bytearray([0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3])
+        for r in range(17):
+            if r > 0:
+                scan += bytes([0xFF, 0xD0 + ((r - 1) % 8)])
+            scan += row
+        scan += bytes([0xFF, 0xD9])
+
+        def make_frame_pkts(corrupt_repaired=False):
+            out = []
+            total = (len(scan) + 30) // 31
+            for i in range(total):
+                chunk = bytearray(31)
+                part = scan[i * 31:(i + 1) * 31]
+                chunk[:len(part)] = part
+                flags = 0x33
+                if i == 8:
+                    flags |= 0x40  # ESBV_FLAG_REPAIRED
+                    if corrupt_repaired:
+                        for j in range(12):
+                            chunk[j] = 0xFF if (j % 2 == 0) else 0x00
+                pipe = 0xcc + (i & 3)
+                hdr = bytes([
+                    0x01, 20, 0x05, flags, 0x00, 0xba, 0xa1, 0x02,
+                    0x12, 0x34, 0x20, 0x00,
+                    0x56, 0x95, 0xa9, 0xa9, pipe, 0x00,
+                ])
+                out.append(hdr + bytes([1 + (i % 254)]) + bytes(chunk))
+            return out
+
+        aud_hdr = bytes([
+            0x01, 20, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+            0x12, 0x34, 0x20, 0x00, 0x56, 0x95, 0xa9, 0xa9, 0xcc, 0x00,
+        ])
+        f1 = make_frame_pkts(corrupt_repaired=False)
+        f2 = make_frame_pkts(corrupt_repaired=True)
+        flush_pkt = aud_hdr + bytes([200, 0xa5, 0xa5, 0xa5, 0xa5]) + bytes(27)
+
+        def pcap_rec(ts, frame):
+            sec = int(ts)
+            usec = int((ts - sec) * 1_000_000)
+            return struct.pack('<IIII', sec, usec, len(frame), len(frame)) + frame
+
+        pcap_buf = bytearray(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147))
+        for i, fr in enumerate(f1):
+            pcap_buf += pcap_rec(4000.0 + i * 0.000161, fr)
+        for i, fr in enumerate(f2):
+            pcap_buf += pcap_rec(4000.040 + i * 0.000161, fr)
+        pcap_buf += pcap_rec(4000.150, flush_pkt)
+        pcap_bytes = bytes(pcap_buf)
+
+        port = free_port()
+        with tempfile.TemporaryDirectory(prefix='w1700k-esbv-focus-') as td:
+            pcap_path = Path(td) / 'chase3.pcap'
+            pcap_path.write_bytes(pcap_bytes)
+            proc = subprocess.Popen(
+                [str(BIN), '-pcap-file', str(pcap_path), '-listen', f'127.0.0.1:{port}',
+                 '-esb-control', f'127.0.0.1:{mock_port}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                snap = None
+                for _ in range(80):
+                    try:
+                        code, _, body = http_req(base + '/api/snapshot')
+                        if code == 200:
+                            data = json.loads(body.decode())
+                            vs = data.get('video', {}).get('56:95:a9:a9:cc/38', {})
+                            if vs.get('frames_decoded', 0) >= 2:
+                                snap = data
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+
+                self.assertIsNotNone(snap, 'timed out waiting for 2 Chase-3 test frames')
+                vs = snap['video']['56:95:a9:a9:cc/38']
+                self.assertGreaterEqual(vs.get('chase3_accepted', 0), 1)
+                self.assertGreaterEqual(vs.get('chase3_rejected', 0), 1)
+
+                # Verify valid 480x272 JPEG preserved despite bad Chase-3 row in frame 2
+                qdev = urllib.parse.quote('56:95:a9:a9:cc/38', safe='')
+                code, _, jpg = http_req(f'{base}/api/video/frame.jpg?device_id={qdev}')
+                self.assertEqual(code, 200)
+                self.assertEqual(parse_jpeg_sof0(jpg), (480, 272))
+
+                # Test /api/focus GET + POST lock + POST invalid + POST unlock relay
+                code, _, body = http_req(base + '/api/focus')
+                self.assertEqual(code, 200)
+                self.assertFalse(json.loads(body.decode())['focus']['active'])
+
+                code, _, body = http_req(
+                    base + '/api/focus', method='POST',
+                    body=b'{"focus_addr":"5695a9a9cc","focus_prefix_bits":38,"focus_mode":"auto"}',
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(code, 200)
+                res = json.loads(body.decode())
+                self.assertTrue(res['focus']['active'])
+                self.assertEqual(res['focus']['addr'], '5695a9a9cc')
+
+                code, _, _ = http_req(
+                    base + '/api/focus', method='POST',
+                    body=b'{"focus_addr":"invalid"}',
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(code, 400)
+
+                code, _, body = http_req(
+                    base + '/api/focus', method='POST',
+                    body=b'{"focus_addr":"","focus_mode":"off"}',
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(json.loads(body.decode())['focus']['active'])
+                self.assertEqual(len(calls), 3)
+
+                # Verify SPA HTML markers, zero innerHTML, zero external CDNs
+                code, _, html_raw = http_req(base + '/')
+                self.assertEqual(code, 200)
+                html = html_raw.decode()
+                for marker in ('Weak-Signal Lock', './api/focus', 'Chase-3 +', 'ARQ +'):
+                    self.assertIn(marker, html)
+                self.assertNotIn('innerHTML', html)
+                self.assertNotIn('https://', html)
+                self.assertNotIn('http://', html)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+                mock_srv.shutdown()
+                mock_srv.server_close()
 
 
 if __name__ == '__main__':

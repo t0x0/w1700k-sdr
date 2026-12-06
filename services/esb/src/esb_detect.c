@@ -81,6 +81,7 @@ struct esb_detect {
 	uint64_t cur_focus_lo, cur_focus_hi;
 	_Atomic uint64_t tracked_lo, tracked_hi; /* 126-bit confirmed/tracked channels (active even unfocused) */
 	uint64_t cur_tracked_lo, cur_tracked_hi;
+	_Atomic float req_open_db;		/* > 0 when caller requests dynamic open_db update */
 	int focused;
 	int scan_ch[ESB_NCHAN];		/* currently scanned channel subset (usable_ch or focused) */
 	int n_scan;
@@ -866,6 +867,13 @@ void esb_detect_set_tracked(struct esb_detect *d, uint64_t lo, uint64_t hi)
 	atomic_store_explicit(&d->tracked_hi, hi, memory_order_release);
 }
 
+void esb_detect_set_open_db(struct esb_detect *d, float open_db)
+{
+	if (!d || open_db < 1.0f || open_db > 40.0f)
+		return;
+	atomic_store_explicit(&d->req_open_db, open_db, memory_order_release);
+}
+
 static inline int focus_bit(uint64_t lo, uint64_t hi, int ch)
 {
 	return ch < 64 ? (int)((lo >> ch) & 1ull) : (int)((hi >> (ch - 64)) & 1ull);
@@ -982,6 +990,17 @@ static int skirt_bypass_adj2(const struct esb_detect *d, const float *p, int ch,
 
 static void sync_focus(struct esb_detect *d)
 {
+	float req_odb = atomic_exchange_explicit(&d->req_open_db, 0.0f, memory_order_acq_rel);
+
+	if (req_odb >= 1.0f) {
+		d->cfg.open_db = powf(10.0f, req_odb / 10.0f);
+		d->keep = powf(10.0f, (req_odb - KEEP_DB) / 10.0f);
+		if (d->keep < KEEP_MIN)
+			d->keep = KEEP_MIN;
+		if (d->keep > d->cfg.open_db)
+			d->keep = d->cfg.open_db;
+		refresh_ch_qsum(d);
+	}
 	d->cur_tracked_hi = atomic_load_explicit(&d->tracked_hi, memory_order_acquire);
 	d->cur_tracked_lo = atomic_load_explicit(&d->tracked_lo, memory_order_relaxed);
 	uint64_t hi = atomic_load_explicit(&d->focus_hi, memory_order_acquire);

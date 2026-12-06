@@ -452,9 +452,93 @@ int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps,
 			}
 			ka->payload_len = best_pl;
 		}
+		ka->max_chase = 0;
 	}
 	pthread_mutex_unlock(&t->lock);
 	return n;
+}
+
+int esb_track_focus_info(struct esb_tracker *t, const uint8_t *addr, int addr_len, int prefix_bits,
+			 uint64_t *ch_lo, uint64_t *ch_hi, int *rate_bps,
+			 enum esb_kind *kind, int *payload_len)
+{
+	uint64_t lo = 0, hi = 0;
+	uint64_t best_hits = 0;
+	int best_rate = 0, best_pl = -1, matched = 0;
+	enum esb_kind best_kind = ESB_ENHANCED;
+
+	if (ch_lo)
+		*ch_lo = 0;
+	if (ch_hi)
+		*ch_hi = 0;
+	if (rate_bps)
+		*rate_bps = 0;
+	if (kind)
+		*kind = ESB_ENHANCED;
+	if (payload_len)
+		*payload_len = -1;
+	if (!t || !addr || addr_len < ESB_ADDR_MIN || addr_len > ESB_ADDR_MAX)
+		return 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (int i = 0; i < ESB_TRACK_MAX; i++) {
+		const struct esb_device *e = &t->devs[i];
+
+		if (!e->used || !esb_focus_addr_match(e->addr, e->addr_len, addr, addr_len, prefix_bits))
+			continue;
+		matched++;
+		for (int c = 0; c < ESB_NCHAN; c++) {
+			if (e->chan_mask[c >> 3] & (uint8_t)(1u << (c & 7))) {
+				if (c < 64)
+					lo |= (1ull << c);
+				else
+					hi |= (1ull << (c - 64));
+			}
+		}
+		if (e->hits >= best_hits) {
+			best_hits = e->hits;
+			best_rate = e->rate_bps;
+			best_kind = e->kind;
+			if (e->kind == ESB_EXT9) {
+				best_pl = ESB_PAYLOAD_MAX;
+			} else {
+				uint16_t dh = 0;
+
+				best_pl = -1;
+				for (int pl = 0; pl <= ESB_PAYLOAD_MAX; pl++) {
+					if (e->plen_hits[pl] > dh) {
+						dh = e->plen_hits[pl];
+						best_pl = pl;
+					}
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+
+	if (ch_lo)
+		*ch_lo = lo;
+	if (ch_hi)
+		*ch_hi = hi;
+	if (rate_bps)
+		*rate_bps = best_rate;
+	if (kind)
+		*kind = best_kind;
+	if (payload_len)
+		*payload_len = best_pl;
+	return matched;
+}
+
+void esb_track_clone_into(struct esb_tracker *dst, struct esb_tracker *src)
+{
+	if (!dst || !src || dst == src)
+		return;
+	pthread_mutex_lock(&src->lock);
+	pthread_mutex_lock(&dst->lock);
+	memcpy(dst->devs, src->devs, sizeof(dst->devs));
+	track_rebuild_index_locked(dst);
+	pthread_mutex_unlock(&dst->lock);
+	pthread_mutex_unlock(&src->lock);
 }
 
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns)

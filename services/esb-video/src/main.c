@@ -126,6 +126,7 @@ static void usage(void)
 		"  -pcap-file PATH       Optional local PCAP file to replay instead of -source\n"
 		"  -web-dir DIR          Optional directory to serve SPA assets from disk\n"
 		"  -status-file PATH     Optional JSON status file updated every second for Hub\n"
+		"  -esb-control ADDR     Loopback/local w1700k-esbd HTTP control target (default 127.0.0.1:57015)\n"
 		"  -min-payload N        Minimum payload bytes considered video-like (default 24)\n"
 		"  -min-packets N        Minimum packets before classifying a device (default 5)\n"
 		"  -min-confidence N     Minimum confidence score 0-100 for video TX (default 50)\n");
@@ -138,6 +139,7 @@ int main(int argc, char **argv)
 	const char *pcap_file = "";
 	const char *web_dir = "";
 	const char *status_file = "";
+	const char *esb_control = "";
 	struct esbv_classifier_cfg cfg = esbv_classifier_default_cfg();
 
 	for (int i = 1; i < argc; i++) {
@@ -164,6 +166,9 @@ int main(int argc, char **argv)
 		} else if ((m = match_opt(a, "status-file", &val, &i, argc, argv)) != 0) {
 			if (m < 0) { usage(); return 2; }
 			status_file = val;
+		} else if ((m = match_opt(a, "esb-control", &val, &i, argc, argv)) != 0) {
+			if (m < 0) { usage(); return 2; }
+			esb_control = val;
 		} else if ((m = match_opt(a, "min-payload", &val, &i, argc, argv)) != 0) {
 			if (m < 0) { usage(); return 2; }
 			cfg.min_payload_len = atoi(val);
@@ -211,6 +216,13 @@ int main(int argc, char **argv)
 		esbv_source_free(source);
 		esbv_tracker_free(tracker);
 		return 1;
+	}
+	if (esb_control[0] && esbv_server_set_esb_control(srv, esb_control) != 0) {
+		fprintf(stderr, "[http] invalid or non-loopback -esb-control target '%s'\n", esb_control);
+		esbv_server_free(srv);
+		esbv_source_free(source);
+		esbv_tracker_free(tracker);
+		return 2;
 	}
 	bridge.srv = srv;
 

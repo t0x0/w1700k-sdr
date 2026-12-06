@@ -34,6 +34,7 @@
 #define ESBV_FLAG_NO_ACK         0x08u
 #define ESBV_FLAG_HAVE_DBM       0x10u
 #define ESBV_FLAG_VIDEO257       0x20u
+#define ESBV_FLAG_REPAIRED       0x40u
 
 #define ESBV_RATE_250K           0u
 #define ESBV_RATE_1M             1u
@@ -100,6 +101,7 @@ struct esbv_packet {
 	uint8_t addr_len;
 	uint8_t flags;
 	int crc_ok;
+	int repaired;
 	int is_esb;
 	int no_ack;
 	int rate_2mbps;
@@ -275,6 +277,8 @@ struct esbv_video_stats {
 	uint64_t audio_packets;
 	uint64_t arq_recovered_packets;
 	uint64_t arq_repaired_frames;
+	uint64_t chase3_accepted;
+	uint64_t chase3_rejected;
 	double packet_loss_pct;
 	int last_frame_bytes;
 	int last_slices;
@@ -387,6 +391,9 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 				    struct esbv_source *source,
 				    const char *listen_addr,
 				    const char *web_dir);
+/* Configure loopback/local w1700k-esbd control relay target ("127.0.0.1:57015" or bound local IP:port).
+ * Returns 0 on success, -1 if non-loopback/invalid (SSRF-safe). */
+int esbv_server_set_esb_control(struct esbv_server *s, const char *addr);
 void esbv_server_free(struct esbv_server *s);
 int esbv_server_bound_port(const struct esbv_server *s);
 void esbv_server_handle_packet(struct esbv_server *s, struct esbv_packet *pkt);

@@ -116,6 +116,16 @@ struct device {
 	atomic_int done;
 };
 
+struct focus_saved_rf {
+	int valid;
+	enum esb_band_mode band_mode;
+	double lo_hz;
+	int filter_mhz;
+	int rate_msps;
+	int adaptive_filter;
+	float open_db;
+};
+
 struct app_ctx {
 	struct options *o;
 	struct sink *sink;
@@ -124,6 +134,11 @@ struct app_ctx {
 	struct esb_pipe *pipe;
 	struct esb_band_ctrl band;
 	struct esb_gain_ctrl gain;
+	struct esb_focus_target focus;
+	struct esb_focus_plan focus_plan;
+	struct esb_focus_watchdog focus_wd;
+	struct focus_saved_rf focus_saved;
+	int focus_timeout_ms;
 	int per_chain_gain;
 	char state[32];
 	char error[256];
@@ -133,9 +148,15 @@ struct app_ctx {
 	int req_gain_mode, req_lna, req_lpf;
 	int pending_filter;
 	int req_filter_mhz;
+	int pending_trim31;
+	int req_trim31;
 	int pending_lo;
 	double req_lo_hz;
 	int req_ch_min, req_ch_max, req_ch_strict;
+	int pending_rate;
+	int req_rate_msps;
+	int pending_open_db;
+	float req_open_db;
 };
 
 static volatile sig_atomic_t stopping;
@@ -813,6 +834,115 @@ static int build_devices_json(struct app_ctx *app, char *buf, size_t cap)
 	return (int)sb.len;
 }
 
+static void sb_append_focus_json(struct esb_sb *sb, const struct esb_focus_target *ft,
+				 const struct esb_focus_plan *fp, const struct esb_pipe_stats *st,
+				 int timeout_ms, double cur_lo_hz, int cur_filter_mhz, int cur_rate_msps)
+{
+	char addr_hex[16] = "";
+
+	if (ft->active)
+		esb_focus_format_addr(ft->addr, ft->addr_len, addr_hex, sizeof(addr_hex));
+	esb_sb_puts(sb, "\"focus\":{\"active\":");
+	esb_sb_puts(sb, ft->active ? "true" : "false");
+	esb_sb_puts(sb, ",\"addr\":");
+	esb_sb_put_json_str(sb, addr_hex);
+	esb_sb_printf(sb,
+		      ",\"prefix_bits\":%d,\"mode\":\"%s\",\"profile\":\"%s\","
+		      "\"span_mhz\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,\"rate_msps\":%d,"
+		      "\"trim31\":%s,\"watchdog_s\":%d,"
+		      "\"sic_attempts\":%llu,\"sic_recovered\":%llu,"
+		      "\"mmse_irc_used\":%llu,\"chase3_repaired\":%llu}",
+		      ft->active ? ft->prefix_bits : 40,
+		      esb_focus_mode_name(ft->active ? ft->mode : ESB_FOCUS_OFF),
+		      esb_focus_profile_name(ft->active ? fp->profile : ESB_FOCUS_PROF_NONE),
+		      ft->active ? fp->span_mhz : -1,
+		      ft->active ? fp->lo_hz : cur_lo_hz,
+		      ft->active ? fp->filter_mhz : cur_filter_mhz,
+		      ft->active ? fp->rate_msps : cur_rate_msps,
+		      (ft->active && fp->use_trim31) ? "true" : "false",
+		      timeout_ms / 1000,
+		      (unsigned long long)(st ? st->sic_attempts : 0),
+		      (unsigned long long)(st ? st->sic_recovered : 0),
+		      (unsigned long long)(st ? st->mmse_irc_used : 0),
+		      (unsigned long long)(st ? st->chase3_repaired : 0));
+}
+
+static void focus_apply_plan_locked(struct app_ctx *app, const struct esb_focus_plan *plan)
+{
+	app->focus_plan = *plan;
+	app->band.active_lo_hz = plan->lo_hz;
+	app->band.active_filter_mhz = plan->filter_mhz;
+	app->band.active_ch_min = plan->ch_min;
+	app->band.active_ch_max = plan->ch_max;
+	app->band.active_ch_strict = plan->ch_strict;
+	app->band.filter_reason = ESB_FILTER_FOCUS;
+
+	app->req_filter_mhz = plan->filter_mhz;
+	app->pending_filter = 1;
+	app->req_trim31 = plan->use_trim31 ? 1 : 0;
+	app->pending_trim31 = 1;
+	app->req_lo_hz = plan->lo_hz;
+	app->req_ch_min = plan->ch_min;
+	app->req_ch_max = plan->ch_max;
+	app->req_ch_strict = plan->ch_strict;
+	app->pending_lo = 1;
+	app->req_open_db = plan->open_db;
+	app->pending_open_db = 1;
+	if (plan->rate_msps != (int)lrint(app->o->pipe.fs / 1e6)) {
+		app->req_rate_msps = plan->rate_msps;
+		app->pending_rate = 1;
+	}
+	if (app->pipe) {
+		esb_pipe_set_focus(app->pipe, &app->focus);
+		esb_pipe_set_open_db(app->pipe, plan->open_db);
+	}
+}
+
+static void focus_unlock_locked(struct app_ctx *app)
+{
+	int was_active = app->focus.active;
+
+	memset(&app->focus, 0, sizeof(app->focus));
+	memset(&app->focus_plan, 0, sizeof(app->focus_plan));
+	memset(&app->focus_wd, 0, sizeof(app->focus_wd));
+	app->focus.mode = ESB_FOCUS_OFF;
+	app->focus.prefix_bits = 40;
+	app->focus_plan.span_mhz = -1;
+
+	if (was_active && app->focus_saved.valid) {
+		struct focus_saved_rf sv = app->focus_saved;
+
+		app->focus_saved.valid = 0;
+		app->o->band_mode = sv.band_mode;
+		app->o->filter_mhz = sv.filter_mhz;
+		app->o->pipe.lo_hz = sv.lo_hz;
+		app->o->adaptive_filter = sv.adaptive_filter;
+		app->o->pipe.open_db = sv.open_db;
+		esb_band_ctrl_init(&app->band, sv.band_mode, sv.lo_hz, sv.filter_mhz,
+				   sv.adaptive_filter, app->o->sweep_dwell_ms);
+
+		app->req_filter_mhz = app->band.active_filter_mhz;
+		app->pending_filter = 1;
+		app->req_trim31 = 0;
+		app->pending_trim31 = 1;
+		app->req_lo_hz = app->band.active_lo_hz;
+		app->req_ch_min = app->band.active_ch_min;
+		app->req_ch_max = app->band.active_ch_max;
+		app->req_ch_strict = app->band.active_ch_strict;
+		app->pending_lo = 1;
+		app->req_open_db = sv.open_db;
+		app->pending_open_db = 1;
+		if (sv.rate_msps != (int)lrint(app->o->pipe.fs / 1e6)) {
+			app->req_rate_msps = sv.rate_msps;
+			app->pending_rate = 1;
+		}
+	}
+	if (app->pipe) {
+		esb_pipe_set_focus(app->pipe, &app->focus);
+		esb_pipe_set_open_db(app->pipe, app->o->pipe.open_db);
+	}
+}
+
 static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 {
 	struct esb_pipe_stats st = { 0 };
@@ -825,7 +955,11 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	int inc_pay, try_xn, try_leg, crc8, adaptive_filter, sweep_dwell, sweep_dwell_ms;
 	enum esb_band_mode band_mode;
 	enum esb_filter_reason filter_reason;
+	struct esb_focus_target focus_copy;
+	struct esb_focus_plan focus_plan_copy;
+	int focus_timeout_ms;
 	double active_lo_hz;
+	int cur_rate_msps;
 	uint64_t oob_clips, clip_steps, follow_steps, sweep_steps, gain_steps;
 	char state[32], error[256], pcap_listen[64], http_listen[64];
 	struct esb_sb sb;
@@ -851,6 +985,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	adaptive_filter = app->band.adaptive_enabled;
 	sweep_dwell = app->band.sweep_dwell;
 	sweep_dwell_ms = app->band.sweep_dwell_ms;
+	cur_rate_msps = (int)lrint(app->o->pipe.fs / 1e6);
+	focus_copy = app->focus;
+	focus_plan_copy = app->focus_plan;
+	focus_timeout_ms = app->focus_timeout_ms;
 	oob_clips = app->oob_clips_total;
 	clip_steps = app->band.clip_steps;
 	follow_steps = app->band.follow_steps;
@@ -919,16 +1057,17 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
-		      "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
+		      "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"chase3_repaired\":%llu,\"preamble_rescued\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
 		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
-		      "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
+		      "\"irc_attempts\":%llu,\"irc_recovered\":%llu,\"mmse_irc_used\":%llu,"
+		      "\"sic_attempts\":%llu,\"sic_recovered\":%llu,"
 		      "\"mlse_attempts\":%llu,\"mlse_recovered\":%llu,"
 		      "\"top_burst_ch\":[",
 		      ps.listening ? "true" : "false", ps.connected, (unsigned long long)ps.sent,
 		      hs.listening ? "true" : "false", hs.sse_clients,
 		      (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
-		      (int)(app->o->pipe.fs / 1e6), app->o->pipe.dual_rx ? "true" : "false",
+		      cur_rate_msps, app->o->pipe.dual_rx ? "true" : "false",
 		      app->o->pipe.follow ? "true" : "false", st.tracking ? "true" : "false", st.tracked_channels,
 		      esb_band_mode_name(band_mode), active_lo_hz, filter_mhz, active_filter_mhz,
 		      esb_filter_reason_name(filter_reason), adaptive_filter ? "true" : "false",
@@ -946,11 +1085,13 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.packets,
 		      (unsigned long long)st.packets_confirmed, (unsigned long long)st.duplicates,
 		      (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
-		      (unsigned long long)st.preamble_rescued,
+		      (unsigned long long)st.chase3_repaired, (unsigned long long)st.preamble_rescued,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
 		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched,
 		      (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered,
+		      (unsigned long long)st.mmse_irc_used,
+		      (unsigned long long)st.sic_attempts, (unsigned long long)st.sic_recovered,
 		      (unsigned long long)st.mlse_attempts, (unsigned long long)st.mlse_recovered);
 	{
 		int used[ESB_NCHAN] = { 0 };
@@ -974,7 +1115,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 				      (unsigned long long)st.ch_packets[best]);
 		}
 	}
-	esb_sb_printf(&sb, "],\"gps\":%s,\"devices\":%s}\n", gps_buf, devs);
+	esb_sb_puts(&sb, "],");
+	sb_append_focus_json(&sb, &focus_copy, &focus_plan_copy, &st, focus_timeout_ms,
+			     active_lo_hz, active_filter_mhz, cur_rate_msps);
+	esb_sb_printf(&sb, ",\"gps\":%s,\"devices\":%s}\n", gps_buf, devs);
 	free(devs);
 	return (int)sb.len;
 }
@@ -1057,13 +1201,59 @@ static int json_get_int(const char *body, const char *key, long *out)
 
 	if (!p)
 		return 0;
+	if (*p != '-' && !isdigit((unsigned char)*p))
+		return 0;
 	char *end;
+	errno = 0;
 	long v = strtol(p, &end, 10);
 
-	if (end == p)
+	if (end == p || errno == ERANGE)
+		return 0;
+	if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
 		return 0;
 	*out = v;
 	return 1;
+}
+
+static void format_control_resp(struct app_ctx *app, char *resp, size_t resp_cap)
+{
+	struct esb_pipe_stats st = { 0 };
+	struct esb_sb sb;
+
+	pthread_mutex_lock(&app->lock);
+	int gm = app->o->gain_mode;
+	enum esb_band_mode bm = app->band.mode;
+	double lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
+	int f = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
+	int af = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : f;
+	enum esb_filter_reason fr = app->band.filter_reason;
+	int adapt = app->band.adaptive_enabled;
+	int inc_pay = app->o->pipe.include_payload;
+	int xn = app->o->pipe.scan.try_xn297;
+	int leg = app->o->pipe.scan.try_legacy;
+	int crc8 = app->o->pipe.scan.crc8;
+	int cur_rate_msps = (int)lrint(app->o->pipe.fs / 1e6);
+	struct esb_focus_target ft = app->focus;
+	struct esb_focus_plan fp = app->focus_plan;
+	int fto = app->focus_timeout_ms;
+
+	if (app->pipe)
+		esb_pipe_stats(app->pipe, &st);
+	pthread_mutex_unlock(&app->lock);
+
+	esb_sb_init(&sb, resp, resp_cap);
+	esb_sb_printf(&sb,
+		      "{\"ok\":true,\"gain\":\"%s\",\"band_mode\":\"%s\",\"lo_hz\":%.0f,"
+		      "\"filter_mhz\":%d,\"active_filter_mhz\":%d,\"filter_reason\":\"%s\","
+		      "\"adaptive_filter\":%s,\"rate_msps\":%d,"
+		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,",
+		      gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed",
+		      esb_band_mode_name(bm), lo_hz, f, af, esb_filter_reason_name(fr),
+		      adapt ? "true" : "false", cur_rate_msps,
+		      inc_pay ? "true" : "false", xn ? "true" : "false",
+		      leg ? "true" : "false", crc8 ? "true" : "false");
+	sb_append_focus_json(&sb, &ft, &fp, &st, fto, lo_hz, af, cur_rate_msps);
+	esb_sb_puts(&sb, "}\n");
 }
 
 static int on_http_control(void *ctx, const char *method, const char *body, char *resp, size_t resp_cap)
@@ -1074,35 +1264,20 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	long num = 0;
 
 	if (!strcmp(method, "GET")) {
-		pthread_mutex_lock(&app->lock);
-		int gm = app->o->gain_mode;
-		enum esb_band_mode bm = app->band.mode;
-		double lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
-		int f = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
-		int af = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : f;
-		enum esb_filter_reason fr = app->band.filter_reason;
-		int adapt = app->band.adaptive_enabled;
-		int inc_pay = app->o->pipe.include_payload;
-		int xn = app->o->pipe.scan.try_xn297;
-		int leg = app->o->pipe.scan.try_legacy;
-		int crc8 = app->o->pipe.scan.crc8;
-		pthread_mutex_unlock(&app->lock);
-		snprintf(resp, resp_cap,
-			 "{\"ok\":true,\"gain\":\"%s\",\"band_mode\":\"%s\",\"lo_hz\":%.0f,"
-			 "\"filter_mhz\":%d,\"active_filter_mhz\":%d,\"filter_reason\":\"%s\","
-			 "\"adaptive_filter\":%s,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
-			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed",
-			 esb_band_mode_name(bm), lo_hz, f, af, esb_filter_reason_name(fr),
-			 adapt ? "true" : "false",
-			 inc_pay ? "true" : "false", xn ? "true" : "false",
-			 leg ? "true" : "false", crc8 ? "true" : "false");
+		format_control_resp(app, resp, resp_cap);
 		return 200;
 	}
 
-	/* Validate RF control fields before mutating any state. */
+	/* Validate RF and Focus control fields before mutating any state. */
 	int have_bm = 0, have_filter = 0, have_gain = 0;
+	int have_focus_addr = 0, focus_clear = 0, have_focus_prefix = 0, have_focus_mode = 0;
+	int have_focus_timeout = 0;
 	enum esb_band_mode req_bm = ESB_BAND_WIDE;
 	int req_gm = GAIN_AUTO, req_lna = 0, req_lpf = 0;
+	uint8_t req_faddr[ESB_ADDR_MAX] = { 0 };
+	int req_faddr_len = 0, req_fprefix = 40, parsed_fprefix = 0;
+	enum esb_focus_mode req_fmode = ESB_FOCUS_AUTO;
+	long req_ftimeout_s = ESB_FOCUS_WATCHDOG_DEFAULT_MS / 1000;
 
 	if (json_get_str(body, "gain", val, sizeof(val))) {
 		if (!strcmp(val, "auto")) {
@@ -1131,8 +1306,62 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		}
 		have_filter = 1;
 	}
+	if (json_find_val(body, "focus_addr")) {
+		if (!json_get_str(body, "focus_addr", val, sizeof(val))) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_addr must be a hex address string\"}\n");
+			return 400;
+		}
+		have_focus_addr = 1;
+		if (val[0] == '\0') {
+			focus_clear = 1;
+		} else if (esb_focus_parse_addr(val, req_faddr, &req_faddr_len, &parsed_fprefix) != 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_addr must be 3..5 byte hex (optional /38 or /40)\"}\n");
+			return 400;
+		}
+	}
+	if (json_find_val(body, "focus_prefix_bits")) {
+		long pbits = 0;
+
+		if (!json_get_int(body, "focus_prefix_bits", &pbits) || (pbits != 38 && pbits != 40)) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_prefix_bits must be 38 or 40\"}\n");
+			return 400;
+		}
+		req_fprefix = (int)pbits;
+		have_focus_prefix = 1;
+	} else if (parsed_fprefix > 0) {
+		req_fprefix = parsed_fprefix;
+		have_focus_prefix = 1;
+	}
+	if (json_find_val(body, "focus_mode")) {
+		if (!json_get_str(body, "focus_mode", val, sizeof(val)) ||
+		    esb_focus_mode_parse(val, &req_fmode) != 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_mode must be auto, narrow, wide or off\"}\n");
+			return 400;
+		}
+		have_focus_mode = 1;
+		if (req_fmode == ESB_FOCUS_OFF)
+			focus_clear = 1;
+	}
+	if (json_find_val(body, "focus_timeout_s")) {
+		if (!json_get_int(body, "focus_timeout_s", &req_ftimeout_s) ||
+		    req_ftimeout_s < 0 || req_ftimeout_s > 600) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_timeout_s must be 0..600\"}\n");
+			return 400;
+		}
+		have_focus_timeout = 1;
+	}
+	if (have_focus_addr && !focus_clear && req_fprefix == 38 && req_faddr_len < 5) {
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_prefix_bits=38 requires a 5-byte address\"}\n");
+		return 400;
+	}
 
 	pthread_mutex_lock(&app->lock);
+	if (have_focus_mode && !focus_clear && !have_focus_addr && !app->focus.active) {
+		pthread_mutex_unlock(&app->lock);
+		snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"focus_addr required to enable focus mode\"}\n");
+		return 400;
+	}
+
 	int f_pay = -1, f_xn = -1, f_leg = -1, f_crc8 = -1;
 
 	if (json_get_bool(body, "payloads", &bv)) {
@@ -1170,7 +1399,7 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 
 		app->o->adaptive_filter = bv;
 		esb_band_ctrl_set_adaptive(&app->band, bv, &act);
-		if (act.set_filter) {
+		if (!app->focus.active && act.set_filter) {
 			app->req_filter_mhz = act.filter_mhz;
 			app->pending_filter = 1;
 		}
@@ -1178,6 +1407,8 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (have_bm) {
 		struct esb_band_action act;
 
+		if (app->focus.active)
+			focus_unlock_locked(app);
 		app->o->band_mode = req_bm;
 		esb_band_ctrl_set_mode(&app->band, req_bm, have_filter ? (int)num : 0, &act);
 		app->o->filter_mhz = app->band.base_filter_mhz;
@@ -1198,37 +1429,73 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 
 		app->o->filter_mhz = (int)num;
 		esb_band_ctrl_set_filter(&app->band, (int)num, &act);
-		if (act.set_filter) {
+		if (!app->focus.active && act.set_filter) {
 			app->req_filter_mhz = act.filter_mhz;
 			app->pending_filter = 1;
 		}
 	}
+
+	if (have_focus_timeout)
+		app->focus_timeout_ms = (int)(req_ftimeout_s * 1000);
+
+	if (focus_clear) {
+		focus_unlock_locked(app);
+	} else if (have_focus_addr || have_focus_mode || have_focus_prefix) {
+		if (!app->focus.active) {
+			app->focus_saved.valid = 1;
+			app->focus_saved.band_mode = app->band.mode;
+			app->focus_saved.lo_hz = app->band.base_lo_hz > 0.0 ? app->band.base_lo_hz : app->o->pipe.lo_hz;
+			app->focus_saved.filter_mhz = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
+			app->focus_saved.rate_msps = (int)lrint(app->o->pipe.fs / 1e6);
+			app->focus_saved.adaptive_filter = app->band.adaptive_enabled;
+			app->focus_saved.open_db = app->o->pipe.open_db;
+		}
+		if (have_focus_addr) {
+			memcpy(app->focus.addr, req_faddr, ESB_ADDR_MAX);
+			app->focus.addr_len = req_faddr_len;
+		}
+		if (have_focus_prefix)
+			app->focus.prefix_bits = req_fprefix;
+		else if (!app->focus.active)
+			app->focus.prefix_bits = 40;
+		if (have_focus_mode)
+			app->focus.mode = req_fmode;
+		else if (!app->focus.active)
+			app->focus.mode = ESB_FOCUS_AUTO;
+		app->focus.active = 1;
+
+		uint64_t ch_lo = 0, ch_hi = 0;
+		int rate_bps = 0, plen = -1;
+		enum esb_kind kind = ESB_ENHANCED;
+		int matched = 0;
+
+		if (app->pipe)
+			matched = esb_pipe_focus_target_info(app->pipe, app->focus.addr, app->focus.addr_len,
+							     app->focus.prefix_bits, &ch_lo, &ch_hi,
+							     &rate_bps, &kind, &plen);
+		app->focus.ch_lo = ch_lo;
+		app->focus.ch_hi = ch_hi;
+		app->focus.rate_bps = rate_bps;
+		app->focus.kind = kind;
+		app->focus.have_kind = matched > 0 ? 1 : 0;
+		app->focus.payload_len = plen;
+
+		struct esb_focus_plan plan;
+		double cur_lo = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
+		int cur_f = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : app->o->filter_mhz;
+
+		esb_focus_select_plan(app->focus.mode, ch_lo, ch_hi, cur_lo, cur_f, &plan);
+		esb_focus_watchdog_init(&app->focus_wd, app->focus.mode, app->focus_timeout_ms);
+		focus_apply_plan_locked(app, &plan);
+	}
+
 	if (json_get_bool(body, "clear_devices", &bv) && bv) {
 		if (app->pipe)
 			esb_pipe_clear_devices(app->pipe);
 	}
-	int gm = app->o->gain_mode;
-	enum esb_band_mode bm = app->band.mode;
-	double lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
-	int f = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
-	int af = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : f;
-	enum esb_filter_reason fr = app->band.filter_reason;
-	int adapt = app->band.adaptive_enabled;
-	int inc_pay = app->o->pipe.include_payload;
-	int xn = app->o->pipe.scan.try_xn297;
-	int leg = app->o->pipe.scan.try_legacy;
-	int crc8 = app->o->pipe.scan.crc8;
 	pthread_mutex_unlock(&app->lock);
 
-	snprintf(resp, resp_cap,
-		 "{\"ok\":true,\"gain\":\"%s\",\"band_mode\":\"%s\",\"lo_hz\":%.0f,"
-		 "\"filter_mhz\":%d,\"active_filter_mhz\":%d,\"filter_reason\":\"%s\","
-		 "\"adaptive_filter\":%s,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
-		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed",
-		 esb_band_mode_name(bm), lo_hz, f, af, esb_filter_reason_name(fr),
-		 adapt ? "true" : "false",
-		 inc_pay ? "true" : "false", xn ? "true" : "false",
-		 leg ? "true" : "false", crc8 ? "true" : "false");
+	format_control_resp(app, resp, resp_cap);
 	return 200;
 }
 
@@ -1443,6 +1710,11 @@ static int replay(struct app_ctx *app)
 	}
 	pthread_mutex_lock(&app->lock);
 	app->pipe = p;
+	if (app->focus.active) {
+		esb_pipe_set_focus(p, &app->focus);
+		if (app->focus_plan.open_db >= 1.0f)
+			esb_pipe_set_open_db(p, app->focus_plan.open_db);
+	}
 	snprintf(app->state, sizeof(app->state), "replaying");
 	pthread_mutex_unlock(&app->lock);
 
@@ -1476,8 +1748,9 @@ static int replay(struct app_ctx *app)
 
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,\"images\":%llu,"
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
-	       "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
-	       "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
+	       "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"chase3_repaired\":%llu,\"preamble_rescued\":%llu,"
+	       "\"irc_attempts\":%llu,\"irc_recovered\":%llu,\"mmse_irc_used\":%llu,"
+	       "\"sic_attempts\":%llu,\"sic_recovered\":%llu,"
 	       "\"mlse_attempts\":%llu,\"mlse_recovered\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
@@ -1487,8 +1760,10 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.packets, (unsigned long long)st.packets_confirmed,
 	       (unsigned long long)st.duplicates,
 	       (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
-	       (unsigned long long)st.preamble_rescued,
+	       (unsigned long long)st.chase3_repaired, (unsigned long long)st.preamble_rescued,
 	       (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered,
+	       (unsigned long long)st.mmse_irc_used,
+	       (unsigned long long)st.sic_attempts, (unsigned long long)st.sic_recovered,
 	       (unsigned long long)st.mlse_attempts, (unsigned long long)st.mlse_recovered,
 	       st.devices_total, st.devices_confirmed,
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
@@ -1907,9 +2182,18 @@ static int session(struct app_ctx *app)
 	app->pipe = p;
 	pthread_mutex_unlock(&app->lock);
 
-	const uint64_t settle_slices = (uint64_t)ceil(0.0015 * cfg.fs / (double)esb_ring_slice_samples(&d->view));
+	int cur_rate_msps = (int)lrint(cfg.fs / 1e6);
+	uint64_t last_focus_hits = 0;
 
 	while (!stopping) {
+		const uint64_t settle_slices = (uint64_t)ceil(0.0015 * cfg.fs / (double)esb_ring_slice_samples(&d->view));
+		int reconfig_rate = 0;
+		int next_rate_msps = cur_rate_msps;
+		double next_lo_hz = cur_lo_hz;
+		int next_filter_mhz = cur_filter_mhz;
+		int next_trim31 = 0;
+		int next_cmin = cfg.band_ch_min, next_cmax = cfg.band_ch_max, next_cstr = cfg.band_ch_strict;
+		float next_open_db = cfg.open_db;
 		uint64_t from = esb_ring_completed(&d->view);
 
 		if (stream_start(d, &io, &req, &err)) {
@@ -1997,35 +2281,95 @@ static int session(struct app_ctx *app)
 			};
 			struct esb_band_action bact = { 0 };
 			struct esb_gain_action gact = { 0 };
+			struct esb_pipe_stats pst_focus = { 0 };
 			int do_auto_gain = 0;
+			int focus_wd_tripped = 0;
+
+			esb_pipe_stats(p, &pst_focus);
 
 			pthread_mutex_lock(&app->lock);
 			if (t_oob > 0)
 				app->oob_clips_total += (uint64_t)t_oob;
+
+			/* Focus Mode: watchdog + 1 Hz dynamic channel-span refresh while locked. */
+			if (app->focus.active) {
+				int got_hit = pst_focus.focus_target_hits > last_focus_hits ? 1 : 0;
+
+				last_focus_hits = pst_focus.focus_target_hits;
+				if (esb_focus_watchdog_step(&app->focus_wd, dt_ms, got_hit)) {
+					focus_unlock_locked(app);
+					focus_wd_tripped = 1;
+				} else if (is_clip_win && (app->focus.mode == ESB_FOCUS_AUTO ||
+							   app->focus.mode == ESB_FOCUS_NARROW)) {
+					uint64_t ch_lo = 0, ch_hi = 0;
+					int rbps = 0, plen = -1;
+					enum esb_kind kind = ESB_ENHANCED;
+					int m = esb_pipe_focus_target_info(p, app->focus.addr, app->focus.addr_len,
+									   app->focus.prefix_bits, &ch_lo, &ch_hi,
+									   &rbps, &kind, &plen);
+
+					if (m > 0 && (ch_lo != app->focus.ch_lo || ch_hi != app->focus.ch_hi)) {
+						struct esb_focus_plan new_plan;
+
+						app->focus.ch_lo = ch_lo;
+						app->focus.ch_hi = ch_hi;
+						app->focus.rate_bps = rbps;
+						app->focus.kind = kind;
+						app->focus.have_kind = 1;
+						app->focus.payload_len = plen;
+						esb_focus_select_plan(app->focus.mode, ch_lo, ch_hi,
+								      cur_lo_hz, cur_filter_mhz, &new_plan);
+						if (new_plan.profile != app->focus_plan.profile ||
+						    new_plan.rate_msps != app->focus_plan.rate_msps ||
+						    new_plan.filter_mhz != app->focus_plan.filter_mhz ||
+						    fabs(new_plan.lo_hz - app->focus_plan.lo_hz) > 1e5) {
+							focus_apply_plan_locked(app, &new_plan);
+						} else {
+							app->focus_plan = new_plan;
+							esb_pipe_set_focus(p, &app->focus);
+						}
+					}
+				}
+			} else {
+				last_focus_hits = pst_focus.focus_target_hits;
+			}
+
 			int do_gain = app->pending_gain_change;
 			int cur_gm = app->o->gain_mode;
 			int gm = app->req_gain_mode, rlna = app->req_lna, rlpf = app->req_lpf;
 			int do_filter = app->pending_filter, rf_mhz = app->req_filter_mhz;
+			int do_trim31 = app->pending_trim31, trim31_on = app->req_trim31;
 			int do_lo = app->pending_lo;
 			double new_lo = app->req_lo_hz;
 			int new_cmin = app->req_ch_min, new_cmax = app->req_ch_max, new_cstr = app->req_ch_strict;
+			int do_rate = app->pending_rate;
+			int req_rate = app->req_rate_msps;
+			int do_odb = app->pending_open_db;
+			float new_odb = app->req_open_db;
+			int focus_is_active = app->focus.active;
+
 			app->pending_gain_change = 0;
 			app->pending_filter = 0;
+			app->pending_trim31 = 0;
 			app->pending_lo = 0;
+			app->pending_rate = 0;
+			app->pending_open_db = 0;
 
-			esb_band_ctrl_step(&app->band, &bsamp, &bact);
-			if (bact.hold_gain)
-				esb_gain_ctrl_hold(&app->gain, 1000);
-			if (bact.set_filter) {
-				do_filter = 1;
-				rf_mhz = bact.filter_mhz;
-			}
-			if (bact.set_lo) {
-				do_lo = 1;
-				new_lo = bact.lo_hz;
-				new_cmin = bact.ch_min;
-				new_cmax = bact.ch_max;
-				new_cstr = bact.ch_strict;
+			if (!focus_is_active) {
+				esb_band_ctrl_step(&app->band, &bsamp, &bact);
+				if (bact.hold_gain)
+					esb_gain_ctrl_hold(&app->gain, 1000);
+				if (bact.set_filter) {
+					do_filter = 1;
+					rf_mhz = bact.filter_mhz;
+				}
+				if (bact.set_lo) {
+					do_lo = 1;
+					new_lo = bact.lo_hz;
+					new_cmin = bact.ch_min;
+					new_cmax = bact.ch_max;
+					new_cstr = bact.ch_strict;
+				}
 			}
 			if (!do_gain && cur_gm == GAIN_AUTO && is_gain_tick) {
 				struct esb_gain_sample gsamp = {
@@ -2041,11 +2385,36 @@ static int session(struct app_ctx *app)
 			}
 			pthread_mutex_unlock(&app->lock);
 
+			if (focus_wd_tripped)
+				say("focus watchdog: target silent > %ds; restored wideband capture",
+				    app->focus_timeout_ms / 1000);
+
+			/* Sample-rate change (40/80/160 Msps) requires stopping the stream & rebuilding pipe. */
+			if (do_rate && (req_rate == 40 || req_rate == 80 || req_rate == 160) &&
+			    req_rate != cur_rate_msps) {
+				reconfig_rate = 1;
+				next_rate_msps = req_rate;
+				next_lo_hz = do_lo ? new_lo : cur_lo_hz;
+				next_filter_mhz = do_filter ? rf_mhz : cur_filter_mhz;
+				next_trim31 = do_trim31 ? trim31_on : 0;
+				next_cmin = do_lo ? new_cmin : cfg.band_ch_min;
+				next_cmax = do_lo ? new_cmax : cfg.band_ch_max;
+				next_cstr = do_lo ? new_cstr : cfg.band_ch_strict;
+				next_open_db = do_odb ? new_odb : cfg.open_db;
+				break;
+			}
+
+			if (do_odb)
+				esb_pipe_set_open_db(p, new_odb);
 			if (do_filter) {
 				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0)
 					say("filter %d MHz failed: %s", rf_mhz, err.text);
 				else
 					cur_filter_mhz = rf_mhz;
+			}
+			if (do_trim31 && trim31_on && cur_filter_mhz == 20) {
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_TRIM, 0, 31u, 0, NULL, &err) < 0)
+					say("RF_TRIM=31 unsupported/failed (%s); keeping standard 20 MHz filter", err.text);
 			}
 			if (do_lo) {
 				uint64_t lo_u64 = (uint64_t)llround(new_lo);
@@ -2145,9 +2514,9 @@ static int session(struct app_ctx *app)
 			rung = esb_gain_ctrl_max_rung(&app->gain);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			if (is_clip_win || do_filter || do_lo || do_gain || do_auto_gain)
+			if (is_clip_win || do_filter || do_lo || do_gain || do_auto_gain || focus_wd_tripped)
 				write_status(app);
-			if (do_filter || do_lo || do_gain)
+			if (do_filter || do_lo || do_gain || focus_wd_tripped)
 				publish_state(o, cur_lo_hz, cur_filter_mhz, 1);
 		}
 		locator_stream(NULL);
@@ -2159,11 +2528,62 @@ static int session(struct app_ctx *app)
 			again = 0;
 			break;
 		}
-		say("stream ended (pump %d); restarting", d->rc);
 		if (radio_wait_running(&io, 1000, &err)) {
 			set_error(app, "%s", err.text);
 			break;
 		}
+		if (reconfig_rate) {
+			uint32_t bw = next_rate_msps == 160 ? 2u : next_rate_msps == 80 ? 1u : 0u;
+			uint64_t lo_u64 = (uint64_t)llround(next_lo_hz);
+
+			say("focus RF reconfigure: %d Msps, LO %.1f MHz, filter %d MHz%s",
+			    next_rate_msps, next_lo_hz * 1e-6, next_filter_mhz,
+			    next_trim31 ? " (trim=31)" : "");
+			if (radio_cmd(&io, "rate", RADIO_OP_RATE, 0, bw, 0, 0, 5000, &err) ||
+			    radio_cmd(&io, "capture", RADIO_OP_CAPTURE, 0, bw, 0, 0, 5000, &err) ||
+			    radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)next_filter_mhz, 0, NULL, &err) < 0 ||
+			    radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, 0, (uint32_t)lo_u64, (uint32_t)(lo_u64 >> 32), NULL, &err) != 0) {
+				set_error(app, "focus reconfigure failed: %s", err.text);
+				break;
+			}
+			if (next_trim31 && next_filter_mhz == 20) {
+				if (radio_rf(&io, MT7996_PROBE_CTL_RF_TRIM, 0, 31u, 0, NULL, &err) < 0)
+					say("RF_TRIM=31 unsupported (%s); keeping calibrated 20 MHz filter", err.text);
+			}
+			cfg.fs = (double)next_rate_msps * 1e6;
+			cfg.lo_hz = next_lo_hz;
+			cfg.band_ch_min = next_cmin;
+			cfg.band_ch_max = next_cmax;
+			cfg.band_ch_strict = next_cstr;
+			cfg.open_db = next_open_db;
+			if (d->view.n_slices > d->view.slots + 64) {
+				double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) *
+					       (double)esb_ring_slice_samples(&d->view) / cfg.fs;
+
+				if (!o->drop_given || cfg.drop_s > keeps)
+					cfg.drop_s = keeps;
+			}
+			struct esb_pipe *new_p = esb_pipe_new(&cfg, &d->view, emit_pcap, emit_event, app->sink);
+
+			if (!new_p) {
+				set_error(app, "no memory for reconfigured pipeline");
+				break;
+			}
+			esb_pipe_copy_devices_from(new_p, p);
+			pthread_mutex_lock(&app->lock);
+			o->pipe.fs = cfg.fs;
+			app->pipe = new_p;
+			esb_pipe_set_focus(new_p, &app->focus);
+			pthread_mutex_unlock(&app->lock);
+			esb_pipe_free(p);
+			p = new_p;
+			cur_rate_msps = next_rate_msps;
+			cur_lo_hz = next_lo_hz;
+			cur_filter_mhz = next_filter_mhz;
+			write_status(app);
+			continue;
+		}
+		say("stream ended (pump %d); restarting", d->rc);
 	}
 
 	if (stopping)
@@ -2275,6 +2695,10 @@ int main(int argc, char **argv)
 			   o.adaptive_filter, o.sweep_dwell_ms);
 	esb_gain_ctrl_init(&app.gain, o.pipe.dual_rx ? ESB_GAIN_CHAINS : 1);
 	app.per_chain_gain = o.pipe.dual_rx ? 1 : 0;
+	app.focus.prefix_bits = 40;
+	app.focus.mode = ESB_FOCUS_OFF;
+	app.focus_plan.span_mhz = -1;
+	app.focus_timeout_ms = ESB_FOCUS_WATCHDOG_DEFAULT_MS;
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);

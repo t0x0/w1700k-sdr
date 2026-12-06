@@ -106,6 +106,10 @@ struct esbv_server {
 
 	int listen_fd;
 	int bound_port;
+	uint32_t listen_ip_be;
+	uint32_t esb_ctrl_ip_be;
+	int esb_ctrl_port;
+	int esb_ctrl_explicit;
 	int wake_pipe[2];
 
 	pthread_mutex_t mu;
@@ -220,6 +224,9 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 	s->source = source;
 	s->started_at_ms = esbv_now_utc_ms();
 	s->listen_fd = -1;
+	s->esb_ctrl_ip_be = htonl(INADDR_LOOPBACK);
+	s->esb_ctrl_port = 57015;
+	s->esb_ctrl_explicit = 0;
 	s->wake_pipe[0] = s->wake_pipe[1] = -1;
 	if (web_dir && web_dir[0])
 		snprintf(s->web_dir, sizeof(s->web_dir), "%s", web_dir);
@@ -259,9 +266,12 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 	sa.sin_port = htons((uint16_t)port);
 	if (!ip[0] || strcmp(ip, "0.0.0.0") == 0) {
 		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+		s->listen_ip_be = 0;
 	} else if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) {
 		close(fd);
 		goto fail;
+	} else {
+		s->listen_ip_be = sa.sin_addr.s_addr;
 	}
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 16) < 0) {
 		close(fd);
@@ -305,6 +315,205 @@ void esbv_server_free(struct esbv_server *s)
 int esbv_server_bound_port(const struct esbv_server *s)
 {
 	return s ? s->bound_port : 0;
+}
+
+int esbv_server_set_esb_control(struct esbv_server *s, const char *addr)
+{
+	if (!s || !addr || !addr[0])
+		return -1;
+	const char *colon = strrchr(addr, ':');
+
+	if (!colon || colon == addr || !colon[1])
+		return -1;
+	char host[64];
+	size_t hlen = (size_t)(colon - addr);
+
+	if (hlen >= sizeof(host))
+		return -1;
+	memcpy(host, addr, hlen);
+	host[hlen] = '\0';
+
+	char *end = NULL;
+	long port = strtol(colon + 1, &end, 10);
+
+	if (end == colon + 1 || *end != '\0' || port < 1 || port > 65535)
+		return -1;
+
+	struct in_addr ia;
+
+	if (strcmp(host, "localhost") == 0) {
+		ia.s_addr = htonl(INADDR_LOOPBACK);
+	} else if (inet_pton(AF_INET, host, &ia) != 1) {
+		return -1;
+	}
+
+	/* Strictly enforce loopback (127.0.0.0/8) or this daemon's own bound local IPv4 address. */
+	uint32_t host_ip = ntohl(ia.s_addr);
+	int is_loopback = ((host_ip >> 24) == 127u);
+	int is_bound_local = (s->listen_ip_be != 0 && ia.s_addr == s->listen_ip_be);
+
+	if (!is_loopback && !is_bound_local)
+		return -1;
+
+	s->esb_ctrl_ip_be = ia.s_addr;
+	s->esb_ctrl_port = (int)port;
+	s->esb_ctrl_explicit = 1;
+	return 0;
+}
+
+static int connect_local_nb(uint32_t ip_be, int port, int timeout_ms)
+{
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return -1;
+	int one = 1;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	sa.sin_addr.s_addr = ip_be;
+
+	int rc = connect(fd, (const struct sockaddr *)&sa, sizeof(sa));
+
+	if (rc == 0)
+		return fd;
+	if (errno != EINPROGRESS) {
+		close(fd);
+		return -1;
+	}
+	struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+
+	if (poll(&pfd, 1, timeout_ms) <= 0) {
+		close(fd);
+		return -1;
+	}
+	int err = 0;
+	socklen_t elen = sizeof(err);
+
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int relay_esb_control(struct esbv_server *s, int is_post, const char *body, size_t body_len,
+			     int *status_out, struct esbv_sbuf *resp_body)
+{
+	int fd = connect_local_nb(s->esb_ctrl_ip_be, s->esb_ctrl_port, 250);
+
+	if (fd < 0 && !s->esb_ctrl_explicit && s->listen_ip_be != 0 &&
+	    s->listen_ip_be != s->esb_ctrl_ip_be)
+		fd = connect_local_nb(s->listen_ip_be, s->esb_ctrl_port, 250);
+	if (fd < 0)
+		return -1;
+
+	char req[1536];
+	int rlen;
+
+	if (is_post) {
+		rlen = snprintf(req, sizeof(req),
+				"POST /api/control HTTP/1.1\r\n"
+				"Host: 127.0.0.1\r\n"
+				"Content-Type: application/json\r\n"
+				"Content-Length: %zu\r\n"
+				"Connection: close\r\n\r\n",
+				body_len);
+	} else {
+		rlen = snprintf(req, sizeof(req),
+				"GET /api/control HTTP/1.1\r\n"
+				"Host: 127.0.0.1\r\n"
+				"Connection: close\r\n\r\n");
+	}
+	if (rlen <= 0 || (size_t)rlen + (is_post ? body_len : 0) >= sizeof(req)) {
+		close(fd);
+		return -1;
+	}
+	if (is_post && body_len > 0) {
+		memcpy(req + rlen, body, body_len);
+		rlen += (int)body_len;
+	}
+
+	uint64_t deadline = esbv_mono_ms() + 500;
+	size_t sent = 0;
+
+	while (sent < (size_t)rlen) {
+		uint64_t now = esbv_mono_ms();
+
+		if (now >= deadline) {
+			close(fd);
+			return -1;
+		}
+		ssize_t n = send(fd, req + sent, (size_t)rlen - sent, MSG_NOSIGNAL);
+
+		if (n > 0) {
+			sent += (size_t)n;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+
+			if (poll(&pfd, 1, (int)(deadline - now)) <= 0) {
+				close(fd);
+				return -1;
+			}
+		} else {
+			close(fd);
+			return -1;
+		}
+	}
+
+	char *raw = malloc(8192);
+
+	if (!raw) {
+		close(fd);
+		return -1;
+	}
+	size_t got = 0;
+
+	while (got < 8191) {
+		uint64_t now = esbv_mono_ms();
+
+		if (now >= deadline)
+			break;
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		int prc = poll(&pfd, 1, (int)(deadline - now));
+
+		if (prc <= 0)
+			break;
+		ssize_t n = recv(fd, raw + got, 8191 - got, 0);
+
+		if (n > 0)
+			got += (size_t)n;
+		else if (n == 0)
+			break;
+		else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+			break;
+	}
+	close(fd);
+	raw[got] = '\0';
+
+	int code = 502;
+
+	if (sscanf(raw, "HTTP/%*d.%*d %d", &code) != 1) {
+		free(raw);
+		return -1;
+	}
+	const char *sep = strstr(raw, "\r\n\r\n");
+
+	if (!sep) {
+		free(raw);
+		return -1;
+	}
+	const char *bptr = sep + 4;
+	size_t blen = got - (size_t)(bptr - raw);
+
+	esbv_sbuf_append(resp_body, bptr, blen);
+	*status_out = code;
+	free(raw);
+	return 0;
 }
 
 void esbv_server_handle_packet(struct esbv_server *s, struct esbv_packet *pkt)
@@ -1109,6 +1318,64 @@ static void handle_request(struct esbv_server *s, int idx)
 			c->out_len = hlen;
 			c->out_sent = 0;
 		}
+		return;
+	}
+
+	if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
+	    strcmp(path, "/api/focus") == 0) {
+		int is_post = (strcmp(method, "POST") == 0);
+		const char *body = "";
+		size_t blen = 0;
+
+		if (is_post) {
+			const char *hdr_end = strstr(c->req, "\r\n\r\n");
+
+			if (hdr_end) {
+				body = hdr_end + 4;
+				blen = c->req_len - (size_t)(body - c->req);
+			}
+			while (blen > 0 && (*body == ' ' || *body == '\t')) {
+				body++;
+				blen--;
+			}
+			while (blen > 0 && (body[blen - 1] == ' ' || body[blen - 1] == '\t' ||
+					    body[blen - 1] == '\r' || body[blen - 1] == '\n'))
+				blen--;
+			int bad_body = (blen < 2 || blen > 1024 || body[0] != '{' || body[blen - 1] != '}');
+
+			for (size_t bi = 0; !bad_body && bi < blen; bi++) {
+				unsigned char ch = (unsigned char)body[bi];
+
+				if (ch < 0x20u || ch == 0x7fu)
+					bad_body = 1;
+			}
+			if (bad_body) {
+				const char *err = "{\"ok\":false,\"error\":\"invalid JSON focus payload\"}\n";
+
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8", err, strlen(err));
+				return;
+			}
+		}
+
+		int up_code = 502;
+		struct esbv_sbuf rb;
+
+		esbv_sbuf_init(&rb, 512);
+		if (relay_esb_control(s, is_post, body, blen, &up_code, &rb) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"w1700k-esbd control unreachable\"}\n";
+
+			esbv_sbuf_free(&rb);
+			reply_or_close(s, idx, 502, "Bad Gateway",
+				       "application/json; charset=utf-8", err, strlen(err));
+			return;
+		}
+		const char *reason = (up_code == 200) ? "OK"
+				   : (up_code == 400) ? "Bad Request" : "Bad Gateway";
+
+		reply_or_close(s, idx, up_code, reason, "application/json; charset=utf-8",
+			       rb.data ? rb.data : "{}\n", rb.data ? rb.len : 3);
+		esbv_sbuf_free(&rb);
 		return;
 	}
 

@@ -523,6 +523,7 @@ int esbv_parse_esb_frame(const uint8_t *raw, size_t raw_len, struct esbv_packet 
 	out->addr_len = addr_len;
 	out->flags = flags;
 	out->crc_ok = 1;
+	out->repaired = (flags & ESBV_FLAG_REPAIRED) != 0;
 	out->is_esb = (flags & ESBV_FLAG_ESB) != 0;
 	out->no_ack = (flags & ESBV_FLAG_NO_ACK) != 0;
 	out->rate_2mbps = (rate_code == ESBV_RATE_2M);
@@ -553,12 +554,13 @@ void esbv_packet_to_json(struct esbv_sbuf *b, const struct esbv_packet *p)
 	esbv_sbuf_printf(b,
 			 "{\"id\":%llu,\"ts_sec\":%u,\"ts_usec\":%u,\"timestamp\":%.6f,"
 			 "\"received_at\":\"%s\",\"version\":%u,\"channel\":%u,\"freq_mhz\":%d,"
-			 "\"addr_len\":%u,\"flags\":%u,\"crc_ok\":%s,\"is_esb\":%s,"
+			 "\"addr_len\":%u,\"flags\":%u,\"crc_ok\":%s,\"repaired\":%s,\"is_esb\":%s,"
 			 "\"no_ack\":%s,\"rate_2mbps\":%s,\"mode\":",
 			 (unsigned long long)p->id, p->ts_sec, p->ts_usec, p->timestamp,
 			 ts_iso, (unsigned)p->version, (unsigned)p->channel, p->freq_mhz,
 			 (unsigned)p->addr_len, (unsigned)p->flags,
 			 p->crc_ok ? "true" : "false",
+			 p->repaired ? "true" : "false",
 			 p->is_esb ? "true" : "false",
 			 p->no_ack ? "true" : "false",
 			 p->rate_2mbps ? "true" : "false");

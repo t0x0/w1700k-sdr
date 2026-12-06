@@ -1257,6 +1257,246 @@ int esb_ddc_irc_combine(struct esb_ddc *d, const cf *x0, const cf *x1, int n,
 	return n;
 }
 
+/* Learn / EMA-update cached 2-RX target steering vector h_S from a clean target burst.
+ * Uses the principal eigenvector of the active-sample 2x2 Hermitian covariance, gated on
+ * rank-1 dominance (lam_max >= 4 * lam_min) so co-channel interferers never pollute h_S. */
+int esb_steering_estimate(const cf *x0, const cf *x1, int n, uint32_t rf_gen,
+			  struct esb_steering2 *h_s)
+{
+	if (!x0 || !x1 || !h_s || n < 32)
+		return 0;
+
+	struct esb_cov2 cov = { 0 };
+
+	for (int i = 0; i < n; i++) {
+		double r0 = (double)crealf(x0[i]), i0 = (double)cimagf(x0[i]);
+		double r1 = (double)crealf(x1[i]), i1 = (double)cimagf(x1[i]);
+
+		cov.r00 += r0 * r0 + i0 * i0;
+		cov.r11 += r1 * r1 + i1 * i1;
+		cov.r01_re += r0 * r1 + i0 * i1;
+		cov.r01_im += i0 * r1 - r0 * i1;
+	}
+	cov.samples = n;
+	double tr = cov.r00 + cov.r11;
+
+	if (tr <= 1e-12)
+		return 0;
+
+	struct esb_irc_weights ev;
+
+	esb_irc_solve(&cov, NULL, &ev);
+	if (!ev.valid || ev.lam_max < 4.0 * ev.lam_min)
+		return 0;
+
+	double h0r = (double)ev.u0_re, h0i = (double)ev.u0_im;
+	double h1r = (double)ev.u1_re, h1i = (double)ev.u1_im;
+	/* Canonical phase gauge: align h0 to real positive (or h1 if |h0| ~ 0). */
+	double a0 = hypot(h0r, h0i);
+
+	if (a0 > 1e-6) {
+		double pr = h0r / a0, pi = -h0i / a0;
+		double nh0r = h0r * pr - h0i * pi;
+		double nh1r = h1r * pr - h1i * pi;
+		double nh1i = h1r * pi + h1i * pr;
+
+		h0r = nh0r;
+		h0i = 0.0;
+		h1r = nh1r;
+		h1i = nh1i;
+	}
+
+	if (h_s->valid && h_s->rf_gen == rf_gen) {
+		const double alpha = 0.25;
+
+		h0r = (1.0 - alpha) * (double)h_s->h0_re + alpha * h0r;
+		h0i = (1.0 - alpha) * (double)h_s->h0_im + alpha * h0i;
+		h1r = (1.0 - alpha) * (double)h_s->h1_re + alpha * h1r;
+		h1i = (1.0 - alpha) * (double)h_s->h1_im + alpha * h1i;
+		double nrm = sqrt(h0r * h0r + h0i * h0i + h1r * h1r + h1i * h1i);
+
+		if (nrm > 1e-12) {
+			h0r /= nrm;
+			h0i /= nrm;
+			h1r /= nrm;
+			h1i /= nrm;
+		}
+		h_s->updates++;
+	} else {
+		h_s->rf_gen = rf_gen;
+		h_s->valid = 1;
+		h_s->updates = 1;
+	}
+	h_s->h0_re = (float)h0r;
+	h_s->h0_im = (float)h0i;
+	h_s->h1_re = (float)h1r;
+	h_s->h1_im = (float)h1i;
+	return 1;
+}
+
+/* Exact 2-RX MMSE-IRC combiner weights: w = (R_I + sigma^2 I)^{-1} h_S, normalized to unit norm
+ * and phase-aligned so w^H h_S is real positive. */
+int esb_mmse_irc_solve(const struct esb_cov2 *r_i, double sigma2,
+		       const struct esb_steering2 *h_s, struct esb_irc_weights *out)
+{
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!h_s || !h_s->valid)
+		return 0;
+
+	double h0r = (double)h_s->h0_re, h0i = (double)h_s->h0_im;
+	double h1r = (double)h_s->h1_re, h1i = (double)h_s->h1_im;
+	double hn = sqrt(h0r * h0r + h0i * h0i + h1r * h1r + h1i * h1i);
+
+	if (hn <= 1e-12)
+		return 0;
+	h0r /= hn;
+	h0i /= hn;
+	h1r /= hn;
+	h1i /= hn;
+
+	double inv_s = (r_i && r_i->samples > 0) ? (1.0 / (double)r_i->samples) : 1.0;
+	double r00 = r_i ? r_i->r00 * inv_s : 0.0;
+	double r11 = r_i ? r_i->r11 * inv_s : 0.0;
+	double r01r = r_i ? r_i->r01_re * inv_s : 0.0;
+	double r01i = r_i ? r_i->r01_im * inv_s : 0.0;
+	double tr = r00 + r11;
+	double reg = sigma2 > 0.0 ? sigma2 : 0.0;
+	double min_reg = 1e-6 * tr + 1e-12;
+
+	if (reg < min_reg)
+		reg = min_reg;
+
+	/* M = R_I + reg*I = [[a, b], [conj(b), d]]; M^{-1} prop [[d, -b], [-conj(b), a]]. */
+	double a = r00 + reg;
+	double d = r11 + reg;
+	double v0r = d * h0r - (r01r * h1r - r01i * h1i);
+	double v0i = d * h0i - (r01r * h1i + r01i * h1r);
+	double v1r = -(r01r * h0r + r01i * h0i) + a * h1r;
+	double v1i = -(r01r * h0i - r01i * h0r) + a * h1i;
+
+	double vn = sqrt(v0r * v0r + v0i * v0i + v1r * v1r + v1i * v1i);
+
+	if (vn <= 1e-18) {
+		v0r = h0r;
+		v0i = h0i;
+		v1r = h1r;
+		v1i = h1i;
+		vn = 1.0;
+	}
+	v0r /= vn;
+	v0i /= vn;
+	v1r /= vn;
+	v1i /= vn;
+
+	/* Phase-align w so w^H h_S is real positive. */
+	double gr = v0r * h0r + v0i * h0i + v1r * h1r + v1i * h1i;
+	double gi = v0r * h0i - v0i * h0r + v1r * h1i - v1i * h1r;
+	double gm = hypot(gr, gi);
+
+	if (gm > 1e-12) {
+		double pr = gr / gm, pi = gi / gm;
+		double w0r = v0r * pr - v0i * pi;
+		double w0i = v0r * pi + v0i * pr;
+		double w1r = v1r * pr - v1i * pi;
+		double w1i = v1r * pi + v1i * pr;
+
+		v0r = w0r;
+		v0i = w0i;
+		v1r = w1r;
+		v1i = w1i;
+	}
+
+	double diff = 0.5 * (r00 - r11);
+	double delta = sqrt(diff * diff + r01r * r01r + r01i * r01i);
+
+	out->u0_re = (float)h0r;
+	out->u0_im = (float)h0i;
+	out->u1_re = (float)h1r;
+	out->u1_im = (float)h1i;
+	out->w0_re = (float)v0r;
+	out->w0_im = (float)v0i;
+	out->w1_re = (float)v1r;
+	out->w1_im = (float)v1i;
+	out->lam_max = 0.5 * tr + delta;
+	out->lam_min = 0.5 * tr - delta > 0.0 ? (0.5 * tr - delta) : 0.0;
+	out->valid = 1;
+	return 1;
+}
+
+/* Combine dual-RX 8.0 Msps streams (x0, x1) using cached-steering MMSE-IRC w = (R_I + sigma^2 I)^{-1} h_S.
+ * When `r_i` is NULL, estimates total covariance R_x from the burst (by the Woodbury identity,
+ * (R_x + reg*I)^{-1} h_S is collinear with (R_I + reg*I)^{-1} h_S!). */
+int esb_ddc_mmse_irc_combine(struct esb_ddc *d, const cf *x0, const cf *x1, int n,
+			     const struct esb_cov2 *r_i, double sigma2,
+			     const struct esb_steering2 *h_s, cf *out, struct esb_irc_info *info)
+{
+	(void)d;
+	if (info)
+		memset(info, 0, sizeof(*info));
+	if (!x0 || !x1 || !out || !h_s || !h_s->valid || n <= 0)
+		return 0;
+
+	struct esb_cov2 local_cov = { 0 };
+	const struct esb_cov2 *use_cov = r_i;
+	double eff_sigma2 = sigma2;
+
+	if (!use_cov || use_cov->samples < 8) {
+		for (int i = 0; i < n; i++) {
+			double r0 = (double)crealf(x0[i]), i0 = (double)cimagf(x0[i]);
+			double r1 = (double)crealf(x1[i]), i1 = (double)cimagf(x1[i]);
+
+			local_cov.r00 += r0 * r0 + i0 * i0;
+			local_cov.r11 += r1 * r1 + i1 * i1;
+			local_cov.r01_re += r0 * r1 + i0 * i1;
+			local_cov.r01_im += i0 * r1 - r0 * i1;
+		}
+		local_cov.samples = n;
+		use_cov = &local_cov;
+		/* Modest diagonal loading when using total R_x to protect against steering mismatch. */
+		double ps = (local_cov.r00 + local_cov.r11) / (double)n;
+
+		if (eff_sigma2 < 0.005 * ps)
+			eff_sigma2 = 0.005 * ps;
+	}
+
+	struct esb_irc_weights w;
+
+	if (!esb_mmse_irc_solve(use_cov, eff_sigma2, h_s, &w))
+		return 0;
+
+	float c0r = w.w0_re, c0i = -w.w0_im;
+	float c1r = w.w1_re, c1i = -w.w1_im;
+
+	irc_apply_range(x0, x1, out, 0, n, c0r, c0i, c1r, c1i);
+
+	if (info) {
+		float peak_p = 0.0f;
+		const int blk = 64;
+
+		for (int s = 0; s < n; s += blk) {
+			int e = s + blk < n ? s + blk : n;
+			float ep = 0.0f;
+
+			for (int k = s; k < e; k++) {
+				float yr = crealf(out[k]), yi = cimagf(out[k]);
+
+				ep += yr * yr + yi * yi;
+			}
+			float rp = ep / (float)(e - s);
+
+			if (rp > peak_p)
+				peak_p = rp;
+		}
+		info->lam_max = w.lam_max;
+		info->lam_min = w.lam_min;
+		info->peak_res_pwr = peak_p;
+		info->applied = 1;
+	}
+	return n;
+}
+
 /* Dual-RX fused 1-shift Q15 NCO + CIC-2 (/8) over n (multiple of 8) dual-path time samples
  * (n/2 beats = 2*n words: w0,w1 = path 0 t,t+1; w2,w3 = path 1 t,t+1). Shares ONE NCO load. */
 static int cic8_chunk_dual_rx(const uint32_t *restrict x, int n,
@@ -2927,6 +3167,68 @@ int esb_ddc_extract_irc(struct esb_ddc *d, int channel, int64_t first, int64_t l
 	if (nm > 0)
 		esb_ddc_irc_combine(d, out, d->mrc_tmp, nm, NULL, out, info);
 	return nm;
+}
+
+int esb_ddc_extract_dual_streams(struct esb_ddc *d, int channel, int64_t first, int64_t last,
+				 float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+				 cf *out0, cf *out1, int max_out, int64_t *out_start_sample)
+{
+	if (!d || !d->v || !d->v->dual_rx || channel < 0 || channel >= ESB_NCHAN ||
+	    !out0 || !out1 || max_out <= 0 || last <= first)
+		return 0;
+	{
+		int64_t max_span = (int64_t)llround(0.01 * d->fs);
+
+		if (last - first > max_span)
+			last = first + max_span;
+	}
+	if (!prepare_nco(d, channel))
+		return 0;
+	atomic_store_explicit(&d->lapped, 0, memory_order_relaxed);
+	if (d->use_cic8) {
+		int64_t in_first;
+		int c8_n;
+
+		if (d->c8_cache_valid && d->c8_cache_ch == channel &&
+		    d->c8_cache_first == first && d->c8_cache_last == last &&
+		    fabs(d->c8_cache_lo - d->lo_hz) <= 1.0 &&
+		    d->c8_cache_dc0_i == dc0_i && d->c8_cache_dc0_q == dc0_q &&
+		    d->c8_cache_dc1_i == dc1_i && d->c8_cache_dc1_q == dc1_q) {
+			in_first = d->c8_cache_in_first;
+			c8_n = d->c8_cache_n;
+		} else {
+			in_first = (first > FIR20_LEAD_160 ? first - FIR20_LEAD_160 : 0) & ~7ll;
+			int64_t in_last = (last + FIR20_TAIL_160 + 7) & ~7ll;
+			int need = (int)((in_last - in_first) >> 3) + 16;
+
+			d->c8_cache_valid = 0;
+			if (!ensure_c8_cap(d, need))
+				return 0;
+			c8_n = cic8_read_dual_paths(d, in_first, in_last, 0, 0,
+						    dc0_i, dc0_q, dc1_i, dc1_q);
+			d->c8_cache_valid = 1;
+			d->c8_cache_ch = channel;
+			d->c8_cache_first = first;
+			d->c8_cache_last = last;
+			d->c8_cache_lo = d->lo_hz;
+			d->c8_cache_dc0_i = dc0_i;
+			d->c8_cache_dc0_q = dc0_q;
+			d->c8_cache_dc1_i = dc1_i;
+			d->c8_cache_dc1_q = dc1_q;
+			d->c8_cache_in_first = in_first;
+			d->c8_cache_n = c8_n;
+		}
+		int n0 = fir20_to_8(d->fir20[0], d->fir20[1], d->c8_re[0], d->c8_im[0], c8_n,
+				    in_first, first, out0, max_out, out_start_sample);
+		int n1 = fir20_to_8(d->fir20[0], d->fir20[1], d->c8_re[1], d->c8_im[1], c8_n,
+				    in_first, first, out1, max_out, NULL);
+
+		return n0 < n1 ? n0 : n1;
+	}
+	int n0 = extract_hb_path(d, 0, first, last, dc0_i, dc0_q, out0, max_out, out_start_sample);
+	int n1 = extract_hb_path(d, 1, first, last, dc1_i, dc1_q, out1, max_out, NULL);
+
+	return n0 < n1 ? n0 : n1;
 }
 
 int esb_ddc_extract_dual(struct esb_ddc *d, int channel, int64_t first, int64_t last,

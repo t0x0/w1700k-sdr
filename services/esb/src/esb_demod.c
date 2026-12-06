@@ -1605,3 +1605,344 @@ int esb_demod_mlse4(const cf *iq, int nsamp, int act_first, int act_last, int sp
 	}
 	return n_syms;
 }
+
+/* ---- Selective Baseband GFSK Successive Interference Cancellation (SIC) ---------------------- */
+
+/* Fractional-delay BT=0.5 3-symbol Gaussian frequency pulse evaluated at sample offsets
+ * shifted by `frac` in [0, 1), normalized so steady +1 yields unit mean frequency per sample. */
+static void gfsk_pulse_bt05_shifted(int sps, float frac, float *g)
+{
+	const float k_erf = 2.66822313f;	/* sqrt(2) * pi * BT / sqrt(ln 2) for BT = 0.5 */
+	const float half_n = 0.5f * (float)(3 * sps - 1);
+	const float inv_sps = 1.0f / (float)sps;
+
+	for (int i = 0; i < 3 * sps; i++) {
+		float t = ((float)i - half_n - frac) * inv_sps;
+
+		g[i] = 0.5f * (fast_erff(k_erf * (t + 0.5f)) - fast_erff(k_erf * (t - 0.5f)));
+	}
+	float sum = 0.0f;
+
+	for (int j = 0; j < sps; j++)
+		sum += g[j] + g[j + sps] + g[j + 2 * sps];
+	float norm = sum > 1e-9f ? ((float)sps / sum) : 1.0f;
+
+	for (int i = 0; i < 3 * sps; i++)
+		g[i] *= norm;
+}
+
+/* Streaming evaluation of candidate (tau, h_mod, cfo_rad) against iq[0..nsamp-1] with zero
+ * large stack arrays (< 1.5 KiB). Returns normalized coherent correlation magnitude in [0, 1],
+ * optional non-coherent 16-subblock score `nc_score_out` (immune to +-60 kHz coarse CFO error),
+ * optimal complex amplitude (amp_r, amp_i), and fine CFO update `dw_est`. */
+static double sic_eval_candidate(const cf *iq, int nsamp, const uint8_t *bits, int nbits,
+				 int sps, double tau, double h_mod, double cfo_rad,
+				 double *amp_r, double *amp_i, double *dw_est,
+				 double *sig_energy_out, double *nc_score_out)
+{
+	enum { N_SUB = 16 };
+	float g[3 * 32];
+	int i_tau = (int)floor(tau);
+	float frac = (float)(tau - (double)i_tau);
+
+	if (frac < 0.0f) {
+		frac += 1.0f;
+		i_tau--;
+	}
+	gfsk_pulse_bt05_shifted(sps, frac, g);
+
+	const float *g_next = g;
+	const float *g_cur = g + sps;
+	const float *g_prev = g + 2 * sps;
+	const double dev = M_PI * h_mod / (double)sps;
+	const int total_l = nbits * sps;
+	const int sub_len = total_l / N_SUB;
+	double sub_r[N_SUB] = { 0 }, sub_i[N_SUB] = { 0 };
+	double dot_r = 0.0, dot_i = 0.0, en = 0.0;
+	int used = 0;
+	double ph = 0.0;
+
+	for (int k = 0; k < nbits; k++) {
+		double bp = (k > 0) ? (bits[k - 1] ? 1.0 : -1.0) : 0.0;
+		double bc = bits[k] ? 1.0 : -1.0;
+		double bn = (k + 1 < nbits) ? (bits[k + 1] ? 1.0 : -1.0) : 0.0;
+		int base = k * sps;
+
+		for (int j = 0; j < sps; j++) {
+			int m = base + j;
+			int idx = i_tau + m;
+
+			if (idx >= 0 && idx < nsamp) {
+				double c = cos(ph);
+				double s = sin(ph);
+				double xr = (double)crealf(iq[idx]);
+				double xi = (double)cimagf(iq[idx]);
+				/* z = iq * conj(exp(j*ph)) */
+				double zr = xr * c + xi * s;
+				double zi = xi * c - xr * s;
+
+				dot_r += zr;
+				dot_i += zi;
+				en += xr * xr + xi * xi;
+				used++;
+				if (sub_len >= 4) {
+					int sb = m / sub_len;
+
+					if (sb >= N_SUB)
+						sb = N_SUB - 1;
+					sub_r[sb] += zr;
+					sub_i[sb] += zi;
+				}
+			}
+			ph += dev * (bp * (double)g_prev[j] + bc * (double)g_cur[j] + bn * (double)g_next[j]) +
+			      cfo_rad;
+		}
+	}
+
+	if (sig_energy_out)
+		*sig_energy_out = en;
+	if (used < 32 || en <= 1e-18) {
+		if (amp_r)
+			*amp_r = 0.0;
+		if (amp_i)
+			*amp_i = 0.0;
+		if (dw_est)
+			*dw_est = 0.0;
+		if (nc_score_out)
+			*nc_score_out = 0.0;
+		return 0.0;
+	}
+	double denom = sqrt((double)used * en);
+
+	if (amp_r)
+		*amp_r = dot_r / (double)used;
+	if (amp_i)
+		*amp_i = dot_i / (double)used;
+	if (nc_score_out) {
+		if (sub_len >= 4) {
+			double nc_sum = 0.0;
+
+			for (int b = 0; b < N_SUB; b++)
+				nc_sum += hypot(sub_r[b], sub_i[b]);
+			*nc_score_out = nc_sum / denom;
+		} else {
+			*nc_score_out = hypot(dot_r, dot_i) / denom;
+		}
+	}
+	if (dw_est) {
+		double ac_r = 0.0, ac_i = 0.0;
+
+		if (sub_len >= 4) {
+			for (int b = 0; b + 1 < N_SUB; b++) {
+				ac_r += sub_r[b + 1] * sub_r[b] + sub_i[b + 1] * sub_i[b];
+				ac_i += sub_i[b + 1] * sub_r[b] - sub_r[b + 1] * sub_i[b];
+			}
+		}
+		*dw_est = (ac_r * ac_r + ac_i * ac_i > 1e-24 && sub_len >= 4)
+				  ? (atan2(ac_i, ac_r) / (double)sub_len)
+				  : 0.0;
+	}
+	return hypot(dot_r, dot_i) / denom;
+}
+
+int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, int sps,
+		       int approx_start_sample, double init_cfo_rad,
+		       cf *out, struct esb_sic_info *info)
+{
+	if (info)
+		memset(info, 0, sizeof(*info));
+	if (!iq || !out || !pkt || nsamp < 64)
+		return 0;
+	if (sps != 4 && sps != 8 && sps != 32)
+		return 0;
+
+	uint8_t air_bits[420];
+	int nbits = esb_packet_to_air_bits(pkt, air_bits, (int)sizeof(air_bits));
+
+	if (nbits < 48)
+		return 0;
+
+	double h_nom = (sps == 32) ? 1.28 : 0.32;
+	double h_min = (sps == 32) ? 0.90 : 0.20;
+	double h_max = (sps == 32) ? 1.65 : 0.65;
+
+	/* Coarse timing search around approx_start_sample (+-3 symbols) using non-coherent
+	 * 16-subblock correlation so coarse CFO errors up to +-60 kHz never suppress detection. */
+	int search_rad = 3 * sps;
+	int t_lo = approx_start_sample - search_rad;
+	int t_hi = approx_start_sample + search_rad;
+
+	if (t_lo < -2 * sps)
+		t_lo = -2 * sps;
+	if (t_hi > nsamp - 32 * sps)
+		t_hi = nsamp - 32 * sps;
+	if (t_lo > t_hi)
+		return 0;
+
+	double step_t = (sps == 4) ? 0.5 : (sps == 8 ? 1.0 : 2.0);
+	double best_tau = (double)approx_start_sample;
+	double best_h = h_nom;
+	double best_cfo = init_cfo_rad;
+	double best_nc = -1.0;
+	double init_dw = 0.0;
+
+	for (double t = (double)t_lo; t <= (double)t_hi; t += step_t) {
+		double dw = 0.0, nc = 0.0;
+
+		(void)sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, t, best_h, best_cfo,
+					 NULL, NULL, &dw, NULL, &nc);
+		if (nc > best_nc) {
+			best_nc = nc;
+			best_tau = t;
+			init_dw = dw;
+		}
+	}
+	if (best_nc < 0.45)
+		return 0;
+	if (fabs(init_dw) < 0.15)
+		best_cfo += init_dw;
+
+	/* Iterative fine CFO + fractional timing + modulation index coordinate refinement. */
+	double d_tau = step_t;
+	double d_h = (sps == 32) ? 0.08 : 0.04;
+	double d_cfo = 0.002;
+	double best_sc = 0.0;
+
+	for (int iter = 0; iter < 7; iter++) {
+		double dw = 0.0;
+
+		best_sc = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, best_h, best_cfo,
+					     NULL, NULL, &dw, NULL, NULL);
+		if (fabs(dw) > 1e-7 && fabs(dw) < 0.10) {
+			double cand_cfo = best_cfo + dw;
+			double sc2 = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, best_h, cand_cfo,
+							NULL, NULL, NULL, NULL, NULL);
+
+			if (sc2 >= best_sc) {
+				best_cfo = cand_cfo;
+				best_sc = sc2;
+			}
+		}
+		for (int sgn = -1; sgn <= 1; sgn += 2) {
+			double c_try = best_cfo + (double)sgn * d_cfo;
+			double sc2 = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, best_h, c_try,
+							NULL, NULL, NULL, NULL, NULL);
+
+			if (sc2 > best_sc) {
+				best_sc = sc2;
+				best_cfo = c_try;
+			}
+		}
+
+		for (int sgn = -1; sgn <= 1; sgn += 2) {
+			double t_try = best_tau + (double)sgn * d_tau;
+			double sc2 = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, t_try, best_h, best_cfo,
+							NULL, NULL, NULL, NULL, NULL);
+
+			if (sc2 > best_sc) {
+				best_sc = sc2;
+				best_tau = t_try;
+			}
+		}
+		for (int sgn = -1; sgn <= 1; sgn += 2) {
+			double h_try = best_h + (double)sgn * d_h;
+
+			if (h_try < h_min || h_try > h_max)
+				continue;
+			double sc2 = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, h_try, best_cfo,
+							NULL, NULL, NULL, NULL, NULL);
+
+			if (sc2 > best_sc) {
+				best_sc = sc2;
+				best_h = h_try;
+			}
+		}
+		d_tau *= 0.5;
+		d_h *= 0.5;
+		d_cfo *= 0.5;
+	}
+
+	/* Final CFO micro-polish & complex amplitude projection. */
+	double amp_r = 0.0, amp_i = 0.0, dw = 0.0, en_before = 0.0;
+
+	best_sc = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, best_h, best_cfo,
+				     &amp_r, &amp_i, &dw, &en_before, NULL);
+	if (fabs(dw) > 1e-8 && fabs(dw) < 0.02) {
+		double cand_cfo = best_cfo + dw;
+		double ar2 = 0.0, ai2 = 0.0, en2 = 0.0;
+		double sc2 = sic_eval_candidate(iq, nsamp, air_bits, nbits, sps, best_tau, best_h, cand_cfo,
+						&ar2, &ai2, NULL, &en2, NULL);
+
+		if (sc2 >= best_sc) {
+			best_cfo = cand_cfo;
+			best_sc = sc2;
+			amp_r = ar2;
+			amp_i = ai2;
+			en_before = en2;
+		}
+	}
+
+	/* Require >= 6 dB interference energy reduction (score^2 >= 0.75 -> residual <= 0.25). */
+	if (best_sc < 0.866 || en_before <= 1e-18)
+		return 0;
+
+	if (out != iq)
+		memcpy(out, iq, (size_t)nsamp * sizeof(cf));
+
+	float g[3 * 32];
+	int i_tau = (int)floor(best_tau);
+	float frac = (float)(best_tau - (double)i_tau);
+
+	if (frac < 0.0f) {
+		frac += 1.0f;
+		i_tau--;
+	}
+	gfsk_pulse_bt05_shifted(sps, frac, g);
+
+	const float *g_next = g;
+	const float *g_cur = g + sps;
+	const float *g_prev = g + 2 * sps;
+	const double dev = M_PI * best_h / (double)sps;
+	double ph = 0.0;
+	double en_after = 0.0;
+
+	for (int k = 0; k < nbits; k++) {
+		double bp = (k > 0) ? (air_bits[k - 1] ? 1.0 : -1.0) : 0.0;
+		double bc = air_bits[k] ? 1.0 : -1.0;
+		double bn = (k + 1 < nbits) ? (air_bits[k + 1] ? 1.0 : -1.0) : 0.0;
+		int base = k * sps;
+
+		for (int j = 0; j < sps; j++) {
+			int idx = i_tau + base + j;
+
+			if (idx >= 0 && idx < nsamp) {
+				double c = cos(ph);
+				double s = sin(ph);
+				double sr = amp_r * c - amp_i * s;
+				double si = amp_r * s + amp_i * c;
+				double rr = (double)crealf(out[idx]) - sr;
+				double ri = (double)cimagf(out[idx]) - si;
+
+				out[idx] = (float)rr + I * (float)ri;
+				en_after += rr * rr + ri * ri;
+			}
+			ph += dev * (bp * (double)g_prev[j] + bc * (double)g_cur[j] + bn * (double)g_next[j]) +
+			      best_cfo;
+		}
+	}
+
+	if (en_after >= en_before * 0.25) {
+		/* Safety rollback if subtraction failed to achieve >= 6 dB cancellation. */
+		if (out != iq)
+			memcpy(out, iq, (size_t)nsamp * sizeof(cf));
+		return 0;
+	}
+	if (info) {
+		info->cancel_db = (float)(10.0 * log10(en_before / (en_after > 1e-18 ? en_after : 1e-18)));
+		info->cfo_rad = best_cfo;
+		info->h_mod = (float)best_h;
+		info->tau = best_tau;
+		info->applied = 1;
+	}
+	return 1;
+}

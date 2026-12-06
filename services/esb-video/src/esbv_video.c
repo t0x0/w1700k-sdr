@@ -32,6 +32,7 @@ struct decoded_pkt {
 	uint8_t data[31];
 	int is_video;
 	int is_audio;
+	uint8_t repaired;
 	const char *aligned;
 };
 
@@ -40,6 +41,7 @@ struct frame_pkt_slot {
 	int dt_mismatch;
 	int tdm_wrap;
 	uint8_t arq_inserted;
+	uint8_t repaired;
 	uint8_t data[31];
 	uint8_t len;
 };
@@ -135,6 +137,8 @@ struct esbv_video_stream {
 	uint64_t audio_pkts;
 	uint64_t arq_recovered_pkts;
 	uint64_t arq_repaired_frames;
+	uint64_t chase3_accepted;
+	uint64_t chase3_rejected;
 
 	struct cached_slice *slice_cache;
 	int slice_rows;
@@ -226,6 +230,8 @@ static int extract_video_payload(const struct esbv_packet *pkt, struct decoded_p
 	const uint8_t *pl = pkt->payload;
 	int64_t recv_ms = pkt->received_at_ms > 0 ? pkt->received_at_ms : esbv_now_utc_ms();
 
+	uint8_t rep = (uint8_t)((pkt->repaired || (pkt->flags & ESBV_FLAG_REPAIRED)) ? 1 : 0);
+
 	if (pkt->flags & ESBV_FLAG_VIDEO257) {
 		out->ts = pkt->timestamp;
 		out->recv_ms = recv_ms;
@@ -234,6 +240,7 @@ static int extract_video_payload(const struct esbv_packet *pkt, struct decoded_p
 		memcpy(out->data, pl + 1, 31);
 		out->is_video = is_sync4(out->data, 0x5a);
 		out->is_audio = is_sync4(out->data, 0xa5);
+		out->repaired = rep;
 		out->aligned = "native_257b";
 		return 1;
 	}
@@ -247,6 +254,7 @@ static int extract_video_payload(const struct esbv_packet *pkt, struct decoded_p
 			memcpy(out->data, pl + 1, 31);
 			out->is_video = is_sync4(out->data, 0x5a);
 			out->is_audio = is_sync4(out->data, 0xa5);
+			out->repaired = rep;
 			out->aligned = "native";
 			return 1;
 		}
@@ -266,6 +274,7 @@ static int extract_video_payload(const struct esbv_packet *pkt, struct decoded_p
 			memcpy(out->data, tmp + 1, 31);
 			out->is_video = is_sync4(out->data, 0x5a);
 			out->is_audio = is_sync4(out->data, 0xa5);
+			out->repaired = rep;
 			out->aligned = "shifted_256b";
 			return 1;
 		}
@@ -688,9 +697,19 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 	}
 
 	int rows = d->slice_rows > 0 ? d->slice_rows : 17;
+	int frame_has_repaired = 0;
 
-	/* Fast path: 100% lossless full frame from 5a5a5a5a to FF D9 */
-	if (has_start_anchor && has_end_anchor && !span_short) {
+	for (int i = 0; i < slot_count; i++) {
+		if (slots[i].repaired) {
+			frame_has_repaired = 1;
+			break;
+		}
+	}
+
+	/* Fast path: 100% lossless full frame from 5a5a5a5a to FF D9.
+	 * Bypass whenever any slot carries ESBV_FLAG_REPAIRED (0x40) so every row
+	 * containing a Chase-3 packet is strictly validated by exact 4:2:0 Huffman MCU count. */
+	if (has_start_anchor && has_end_anchor && !span_short && !frame_has_repaired) {
 		int lossless = (slots[0].unw_seq == 0) && (!slots[0].dt_mismatch || span_verified);
 
 		for (int i = 1; i < slot_count && lossless; i++) {
@@ -807,10 +826,12 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 	int seg_count = 0;
 	struct esbv_rst_seg *segs = calloc((size_t)seg_cap, sizeof(*segs));
 	uint8_t *seg_has_arq = calloc((size_t)seg_cap, sizeof(*seg_has_arq));
+	uint16_t *seg_rep_pkts = calloc((size_t)seg_cap, sizeof(*seg_rep_pkts));
 
-	if (!segs || !seg_has_arq) {
+	if (!segs || !seg_has_arq || !seg_rep_pkts) {
 		free(segs);
 		free(seg_has_arq);
+		free(seg_rep_pkts);
 		return 0;
 	}
 
@@ -819,6 +840,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 	int cur_clean = has_start_anchor && (slots[0].unw_seq == 0);
 	int cur_max_lost = 0;
 	int cur_has_arq = 0;
+	uint16_t cur_rep_pkts = 0;
 	struct byte_vec cur_buf = { 0 };
 	uint8_t *cur_prefix = NULL;
 	size_t cur_prefix_len = 0;
@@ -832,12 +854,16 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 			int ncap = seg_cap * 2; \
 			struct esbv_rst_seg *ns = realloc(segs, (size_t)ncap * sizeof(*ns)); \
 			uint8_t *na = ns ? realloc(seg_has_arq, (size_t)ncap * sizeof(*na)) : NULL; \
-			if (ns && na) { \
+			uint16_t *nr = (ns && na) ? realloc(seg_rep_pkts, (size_t)ncap * sizeof(*nr)) : NULL; \
+			if (ns && na && nr) { \
 				segs = ns; \
 				seg_has_arq = na; \
+				seg_rep_pkts = nr; \
 				seg_cap = ncap; \
-			} else if (ns) { \
-				segs = ns; \
+			} else { \
+				if (ns) segs = ns; \
+				if (na) seg_has_arq = na; \
+				if (nr) seg_rep_pkts = nr; \
 			} \
 		} \
 		if (seg_count < seg_cap) { \
@@ -859,6 +885,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 					cur_prefix_len = 0; \
 				} \
 				seg_has_arq[seg_count] = (uint8_t)(cur_has_arq ? 1 : 0); \
+				seg_rep_pkts[seg_count] = cur_rep_pkts; \
 				segs[seg_count++] = (struct esbv_rst_seg){ \
 					.unw_pkt = cur_start_pkt, \
 					.end_pkt = (END_PKT), \
@@ -915,6 +942,8 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 
 		if (sl->arq_inserted)
 			cur_has_arq = 1;
+		int slot_rep = sl->repaired ? 1 : 0;
+		int slot_rep_added = 0;
 
 		/* Boundary FF -> D0..D7 across consecutive packets */
 		if (has_prev && contiguous && prev_last_byte == 0xFF &&
@@ -931,13 +960,24 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 			b++;
 			blen--;
 			cur_has_arq = (blen > 0 && sl->arq_inserted) ? 1 : 0;
+			cur_rep_pkts = 0;
+			if (blen > 0 && slot_rep) {
+				cur_rep_pkts = 1;
+				slot_rep_added = 1;
+			}
 		}
 
 		size_t start = 0;
 
 		for (size_t k = 0; k + 1 < blen; k++) {
 			if (b[k] == 0xFF && b[k + 1] >= 0xD0 && b[k + 1] <= 0xD7) {
-				bv_append(&cur_buf, b + start, k - start);
+				if (k > start) {
+					bv_append(&cur_buf, b + start, k - start);
+					if (slot_rep && !slot_rep_added) {
+						cur_rep_pkts++;
+						slot_rep_added = 1;
+					}
+				}
 				EMIT_SEG(sl->unw_seq, 1);
 				cur_rst = (int)(b[k + 1] - 0xD0);
 				cur_start_pkt = sl->unw_seq;
@@ -947,11 +987,16 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 				cur_buf.len = 0;
 				start = k + 2;
 				cur_has_arq = (start < blen && sl->arq_inserted) ? 1 : 0;
+				cur_rep_pkts = 0;
+				slot_rep_added = 0;
 				k++;
 			}
 		}
-		if (start < blen)
+		if (start < blen) {
 			bv_append(&cur_buf, b + start, blen - start);
+			if (slot_rep && !slot_rep_added)
+				cur_rep_pkts++;
+		}
 		if (sl->len > 0) {
 			prev_last_byte = sl->data[sl->len - 1];
 			has_prev = 1;
@@ -981,13 +1026,19 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 
 			for (int i = 0; i < seg_count; i++) {
 				int row_idx = row_map[i];
+				uint16_t rep_n = seg_rep_pkts[i];
 
-				if (row_idx < 0 || row_idx >= d->slice_rows)
+				if (row_idx < 0 || row_idx >= d->slice_rows) {
+					if (rep_n > 0)
+						d->chase3_rejected += rep_n;
 					continue;
+				}
 				const struct esbv_rst_seg *seg = &segs[i];
 
 				/* Case 1: complete contiguous terminated slice */
 				if (seg->clean && seg->terminated) {
+					int row_ok = 0;
+
 					if (seg->data_len >= 16) {
 						size_t slen = 0;
 						uint8_t *san = sanitize_slice_copy(seg->data,
@@ -1007,6 +1058,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 								d->slice_cache[row_idx].q_level = d->active_q_level;
 								d->slice_cache[row_idx].updated_ms = now_ms;
 								updated++;
+								row_ok = 1;
 								if (seg_has_arq[i])
 									arq_clean_rows++;
 								san = NULL;
@@ -1014,6 +1066,18 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 							free(san);
 						}
 					}
+					if (rep_n > 0) {
+						if (row_ok)
+							d->chase3_accepted += rep_n;
+						else
+							d->chase3_rejected += rep_n;
+					}
+					continue;
+				}
+
+				/* Never splice unvalidated partial rows containing Chase-3 repaired packets! */
+				if (rep_n > 0) {
+					d->chase3_rejected += rep_n;
 					continue;
 				}
 
@@ -1096,6 +1160,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 	}
 	free(segs);
 	free(seg_has_arq);
+	free(seg_rep_pkts);
 	return notify_seq;
 }
 
@@ -1177,7 +1242,7 @@ static int arq_find_unique_hole(const struct frame_pkt_slot *slots, int slot_cou
 }
 
 static int arq_insert_slot_sorted(struct frame_pkt_slot *slots, int *slot_count, int cap,
-				  int target_unw, const uint8_t data[31])
+				  int target_unw, const uint8_t data[31], uint8_t repaired)
 {
 	if (!slots || !slot_count || *slot_count >= cap || target_unw <= 0)
 		return 0;
@@ -1206,6 +1271,7 @@ static int arq_insert_slot_sorted(struct frame_pkt_slot *slots, int *slot_count,
 	slots[lo].dt_mismatch = 0;
 	slots[lo].tdm_wrap = 0;
 	slots[lo].arq_inserted = 1;
+	slots[lo].repaired = repaired;
 	slots[lo].len = 31;
 	memcpy(slots[lo].data, data, 31);
 	*slot_count = n + 1;
@@ -1332,16 +1398,17 @@ static uint64_t finalize_frame_locked(struct esbv_video_stream *d, int64_t now_m
 		return 0;
 
 	int has_mid_arq = 0;
+	int has_repaired = 0;
 
 	for (int i = 0; i < d->cur_slot_count; i++) {
-		if (d->cur_slots[i].arq_inserted) {
+		if (d->cur_slots[i].arq_inserted)
 			has_mid_arq = 1;
-			break;
-		}
+		if (d->cur_slots[i].repaired)
+			has_repaired = 1;
 	}
 
-	/* Idle-viewer fast path (skip only when no mid-frame ARQ needs Huffman validation) */
-	if (!viewer_active_locked(d, now_ms) && !has_mid_arq) {
+	/* Idle-viewer fast path (skip when mid-frame ARQ or 0x40 repaired packets need Huffman validation) */
+	if (!viewer_active_locked(d, now_ms) && !has_mid_arq && !has_repaired) {
 		size_t raw_bytes = d->full_hdr_len + 2;
 
 		for (int i = 0; i < d->cur_slot_count; i++)
@@ -1433,7 +1500,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 				if (target_unw > 0 &&
 				    arq_insert_slot_sorted(pa->slots, &pa->slot_count,
-							   pa->slot_cap, target_unw, dp->data)) {
+							   pa->slot_cap, target_unw, dp->data, dp->repaired)) {
 					pa->dirty = 1;
 					pa->missing_count--;
 					d->arq_recovered_pkts++;
@@ -1481,7 +1548,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 					    arq_insert_slot_sorted(d->cur_slots,
 								   &d->cur_slot_count,
 								   MAX_FRAME_SLOTS,
-								   target_unw, dp->data)) {
+								   target_unw, dp->data, dp->repaired)) {
 						d->arq_recovered_pkts++;
 						d->video_pkts++;
 						if (d->received_pkts < d->expected_pkts)
@@ -1607,6 +1674,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		sl->dt_mismatch = 0;
 		sl->tdm_wrap = 0;
 		sl->arq_inserted = 0;
+		sl->repaired = dp->repaired;
 		sl->len = 21;
 		memcpy(sl->data, dp->data + 10, 21);
 		d->video_pkts++;
@@ -1719,6 +1787,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 			sl->dt_mismatch = dt_mismatch;
 			sl->tdm_wrap = tdm_wrap;
 			sl->arq_inserted = 0;
+			sl->repaired = dp->repaired;
 			sl->len = (uint8_t)eoi_idx;
 			if (eoi_idx > 0)
 				memcpy(sl->data, dp->data, (size_t)eoi_idx);
@@ -1741,6 +1810,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		sl->dt_mismatch = dt_mismatch;
 		sl->tdm_wrap = tdm_wrap;
 		sl->arq_inserted = 0;
+		sl->repaired = dp->repaired;
 		sl->len = 31;
 		memcpy(sl->data, dp->data, 31);
 	}
@@ -2206,6 +2276,8 @@ void esbv_video_stream_stats(struct esbv_video_stream *d, struct esbv_video_stat
 	out->audio_packets = d->audio_pkts;
 	out->arq_recovered_packets = d->arq_recovered_pkts;
 	out->arq_repaired_frames = d->arq_repaired_frames;
+	out->chase3_accepted = d->chase3_accepted;
+	out->chase3_rejected = d->chase3_rejected;
 	out->packet_loss_pct = (double)((int)(loss_pct * 10.0)) / 10.0;
 	out->last_frame_bytes = d->last_frame_bytes;
 	out->last_slices = d->last_slices;
@@ -2400,14 +2472,17 @@ void esbv_video_stats_to_json(struct esbv_sbuf *b, const struct esbv_video_stats
 			 "\"video_packets\":%llu,\"audio_packets\":%llu,"
 			 "\"packet_loss_pct\":%.1f,\"last_frame_bytes\":%d,"
 			 "\"last_slices\":%d,"
-			 "\"arq_recovered_packets\":%llu,\"arq_repaired_frames\":%llu",
+			 "\"arq_recovered_packets\":%llu,\"arq_repaired_frames\":%llu,"
+			 "\"chase3_accepted\":%llu,\"chase3_rejected\":%llu",
 			 vs->has_video ? "true" : "false",
 			 (unsigned long long)vs->frames_decoded, vs->fps,
 			 (unsigned long long)vs->video_packets,
 			 (unsigned long long)vs->audio_packets,
 			 vs->packet_loss_pct, vs->last_frame_bytes, vs->last_slices,
 			 (unsigned long long)vs->arq_recovered_packets,
-			 (unsigned long long)vs->arq_repaired_frames);
+			 (unsigned long long)vs->arq_repaired_frames,
+			 (unsigned long long)vs->chase3_accepted,
+			 (unsigned long long)vs->chase3_rejected);
 	if (vs->quality_byte != 0)
 		esbv_sbuf_printf(b, ",\"quality_byte\":%u", (unsigned)vs->quality_byte);
 	if (vs->aligned_mode[0]) {

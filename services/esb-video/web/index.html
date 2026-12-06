@@ -267,6 +267,13 @@ html, body {
 }
 .vt-controls, .vt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .vt-label { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.focus-banner {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 10px 14px; border-radius: 8px; background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45); font-size: 12px;
+}
+.focus-banner.hidden { display: none; }
+.btn-focus-locked { background: var(--amber-bg); border-color: var(--amber); color: #fcd34d; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -294,6 +301,14 @@ html, body {
       <button class="btn btn-danger" id="btnReset">Reset Stats</button>
     </div>
   </header>
+
+  <div class="focus-banner hidden" id="focusBanner">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="pill pill-warn">WEAK-SIGNAL LOCK</span>
+      <span class="mono" id="focusBannerText"></span>
+    </div>
+    <button class="btn btn-sm btn-focus-locked" id="btnFocusUnlock">Unlock</button>
+  </div>
 
   <section class="kpi-grid">
     <div class="kpi-card kpi-emerald">
@@ -458,6 +473,7 @@ html, body {
 
   const state = {
     snapshot: null,
+    focus: { active: false, addr: '', prefix_bits: 40, mode: 'off' },
     packets: [],
     paused: false,
     includeAll: false,
@@ -478,10 +494,11 @@ html, body {
   const $ = (id) => document.getElementById(id);
   $('hubLink').href = location.pathname.startsWith('/svc/') ? '/' : `${location.protocol}//${location.hostname}/`;
 
-  function esc(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  function mk(tag, cls, txt) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (txt !== undefined && txt !== null) el.textContent = String(txt);
+    return el;
   }
   function fmtInt(n) { return Number(n || 0).toLocaleString('en-US'); }
   function fmt1(n) { return Number(n || 0).toFixed(1); }
@@ -527,7 +544,7 @@ html, body {
       device_id: id, w: String(p.w), h: String(p.h),
       dri: String(p.dri), q: String(getQuality(id)), n: String(state.nonce[id] || 0)
     });
-    return `api/video/mjpg?${q.toString()}`;
+    return `./api/video/mjpg?${q.toString()}`;
   }
   function snapUrl(id) {
     const p = getPreset(id);
@@ -535,7 +552,73 @@ html, body {
       device_id: id, w: String(p.w), h: String(p.h),
       dri: String(p.dri), q: String(getQuality(id))
     });
-    return `api/video/frame.jpg?${q.toString()}`;
+    return `./api/video/frame.jpg?${q.toString()}`;
+  }
+  function devFocusHex(devId) {
+    return String(devId || '').split('/')[0].replace(/:/g, '').toLowerCase();
+  }
+  function devFocusPrefix(devId) {
+    return String(devId || '').endsWith('/38') ? 38 : 40;
+  }
+  function isDevFocused(devId) {
+    const f = state.focus;
+    if (!f || !f.active || !f.addr) return false;
+    const a = devFocusHex(devId);
+    const t = String(f.addr).replace(/:/g, '').toLowerCase();
+    if (a.length !== t.length || a.length < 6) return false;
+    if ((f.prefix_bits === 38 || devFocusPrefix(devId) === 38) && a.length === 10) {
+      if (a.slice(0, 8) !== t.slice(0, 8)) return false;
+      return (parseInt(a.slice(8), 16) & 0xfc) === (parseInt(t.slice(8), 16) & 0xfc);
+    }
+    return a === t;
+  }
+  function renderFocusBanner() {
+    const f = state.focus;
+    const ban = $('focusBanner');
+    if (f && f.active) {
+      ban.classList.remove('hidden');
+      const sp = f.span_mhz >= 0 ? `span ${f.span_mhz} MHz` : 'discovering';
+      const tr = f.trim31 ? ' +trim31' : '';
+      $('focusBannerText').textContent =
+        `${f.addr}/${f.prefix_bits || 40} \u00b7 ${f.mode || 'auto'} (${f.profile || 'wide_160m'}, ${sp}) \u00b7 ` +
+        `${((f.lo_hz || 2462.5e6) / 1e6).toFixed(1)} MHz \u00b7 ${f.filter_mhz || 320}M${tr} @ ${f.rate_msps || 160} Msps \u00b7 ` +
+        `MMSE-IRC ${f.mmse_irc_used || 0} \u00b7 SIC ${f.sic_recovered || 0}/${f.sic_attempts || 0} \u00b7 Chase-3 ${f.chase3_repaired || 0}`;
+    } else {
+      ban.classList.add('hidden');
+    }
+  }
+  async function pollFocus() {
+    try {
+      const r = await fetch('./api/focus');
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.focus) {
+          state.focus = d.focus;
+          renderFocusBanner();
+          renderVideoWall();
+          renderDevices();
+        }
+      }
+    } catch (_) {}
+  }
+  async function toggleFocusLock(devId) {
+    const payload = isDevFocused(devId)
+      ? { focus_addr: '', focus_mode: 'off' }
+      : { focus_addr: devFocusHex(devId), focus_prefix_bits: devFocusPrefix(devId), focus_mode: 'auto' };
+    try {
+      const r = await fetch('./api/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.focus) state.focus = d.focus;
+      }
+    } catch (_) {}
+    renderFocusBanner();
+    renderVideoWall();
+    renderDevices();
   }
 
   function renderHeader() {
@@ -575,32 +658,59 @@ html, body {
   }
 
   function createVideoTile(dev) {
-    const el = document.createElement('div');
-    el.className = 'video-tile';
-    const pOpts = PRESETS.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
-    const qOpts = QUALITIES.map((q) => `<option value="${q}">${q}</option>`).join('');
-    el.innerHTML =
-      `<div class="video-tile-header">` +
-        `<div class="vt-title"><span class="vt-dot"></span><span class="mono vt-addr"></span><span class="badge badge-cyan vt-mode"></span></div>` +
-        `<div class="vt-stats mono"></div>` +
-      `</div>` +
-      `<div class="video-stage">` +
-        `<img class="video-img" style="display:none" alt="">` +
-        `<div class="video-hud mono" style="display:none"></div>` +
-        `<div class="video-placeholder"><div class="empty-title">Control link active \u2014 awaiting ShockBurst JPEG frames</div><div class="empty-desc mono vt-ph-desc"></div></div>` +
-      `</div>` +
-      `<div class="video-tile-footer">` +
-        `<div class="vt-controls">` +
-          `<label class="vt-label"><span>Geometry</span><select class="input input-xs vt-preset">${pOpts}</select></label>` +
-          `<label class="vt-label"><span>DQT Q</span><select class="input input-xs mono vt-qual">${qOpts}</select></label>` +
-        `</div>` +
-        `<div class="vt-actions">` +
-          `<button class="btn btn-sm vt-recon">\u21bb Reconnect</button>` +
-          `<a class="btn btn-sm vt-snap" target="_blank" style="display:none">\u2b07 Snapshot</a>` +
-        `</div>` +
-      `</div>`;
-    const selP = el.querySelector('.vt-preset');
-    const selQ = el.querySelector('.vt-qual');
+    const el = mk('div', 'video-tile');
+    const hdr = mk('div', 'video-tile-header');
+    const title = mk('div', 'vt-title');
+    title.append(mk('span', 'vt-dot'), mk('span', 'mono vt-addr'), mk('span', 'badge badge-cyan vt-mode'));
+    const stats = mk('div', 'vt-stats mono');
+    hdr.append(title, stats);
+
+    const stage = mk('div', 'video-stage');
+    const img = mk('img', 'video-img');
+    img.style.display = 'none';
+    img.alt = '';
+    const hud = mk('div', 'video-hud mono');
+    hud.style.display = 'none';
+    const ph = mk('div', 'video-placeholder');
+    ph.append(
+      mk('div', 'empty-title', 'Control link active \u2014 awaiting ShockBurst JPEG frames'),
+      mk('div', 'empty-desc mono vt-ph-desc')
+    );
+    stage.append(img, hud, ph);
+
+    const foot = mk('div', 'video-tile-footer');
+    const ctrls = mk('div', 'vt-controls');
+    const lblP = mk('label', 'vt-label');
+    lblP.append(mk('span', '', 'Geometry'));
+    const selP = mk('select', 'input input-xs vt-preset');
+    for (const p of PRESETS) {
+      const opt = mk('option', '', p.label);
+      opt.value = p.id;
+      selP.appendChild(opt);
+    }
+    lblP.appendChild(selP);
+
+    const lblQ = mk('label', 'vt-label');
+    lblQ.append(mk('span', '', 'DQT Q'));
+    const selQ = mk('select', 'input input-xs mono vt-qual');
+    for (const q of QUALITIES) {
+      const opt = mk('option', '', String(q));
+      opt.value = String(q);
+      selQ.appendChild(opt);
+    }
+    lblQ.appendChild(selQ);
+    ctrls.append(lblP, lblQ);
+
+    const acts = mk('div', 'vt-actions');
+    const btnLock = mk('button', 'btn btn-sm vt-lock', 'Weak-Signal Lock');
+    const btnRecon = mk('button', 'btn btn-sm vt-recon', '\u21bb Reconnect');
+    const linkSnap = mk('a', 'btn btn-sm vt-snap', '\u2b07 Snapshot');
+    linkSnap.target = '_blank';
+    linkSnap.style.display = 'none';
+    acts.append(btnLock, btnRecon, linkSnap);
+    foot.append(ctrls, acts);
+    el.append(hdr, stage, foot);
+
     selP.value = getPreset(dev.id).id;
     selQ.value = String(getQuality(dev.id));
     selP.addEventListener('change', () => {
@@ -613,7 +723,8 @@ html, body {
       state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
       renderVideoWall();
     });
-    el.querySelector('.vt-recon').addEventListener('click', () => {
+    btnLock.addEventListener('click', () => toggleFocusLock(dev.id));
+    btnRecon.addEventListener('click', () => {
       state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
       renderVideoWall();
     });
@@ -662,20 +773,36 @@ html, body {
       el.querySelector('.vt-addr').textContent = dev.display_addr;
       el.querySelector('.vt-mode').textContent = dev.active_mode;
 
+      const lockBtn = el.querySelector('.vt-lock');
+      const locked = isDevFocused(dev.id);
+      lockBtn.classList.toggle('btn-focus-locked', locked);
+      lockBtn.textContent = locked ? 'Unlock Focus' : 'Weak-Signal Lock';
+
       const statsEl = el.querySelector('.vt-stats');
       if (hasFrames) {
-        let html = `<span class="badge badge-emerald">${fmt1(vs.fps)} FPS</span>` +
-                   `<span class="dim">${fmtInt(vs.frames_decoded)} frames</span>`;
+        const nodes = [
+          mk('span', 'badge badge-emerald', `${fmt1(vs.fps)} FPS`),
+          mk('span', 'dim', `${fmtInt(vs.frames_decoded)} frames`)
+        ];
         if (vs.packet_loss_pct > 5) {
-          html += `<span class="badge badge-amber" title="Estimated sequence packet loss from upstream capture">${fmt0(vs.packet_loss_pct)}% loss</span>`;
+          const lossEl = mk('span', 'badge badge-amber', `${fmt0(vs.packet_loss_pct)}% loss`);
+          lossEl.title = 'Estimated sequence packet loss from upstream capture';
+          nodes.push(lossEl);
         }
         if (vs.arq_recovered_packets > 0) {
           const rf = Number(vs.arq_repaired_frames || 0);
-          html += `<span class="badge badge-cyan" title="Selective ARQ recovered packets (${esc(fmtInt(rf))} repaired frames)">ARQ +${esc(fmtInt(vs.arq_recovered_packets))}</span>`;
+          const arqEl = mk('span', 'badge badge-cyan', `ARQ +${fmtInt(vs.arq_recovered_packets)}`);
+          arqEl.title = `Selective ARQ recovered packets (${fmtInt(rf)} repaired frames)`;
+          nodes.push(arqEl);
         }
-        statsEl.innerHTML = html;
+        if (vs.chase3_accepted > 0) {
+          const c3El = mk('span', 'badge badge-amber', `Chase-3 +${fmtInt(vs.chase3_accepted)}`);
+          c3El.title = `MCU-validated Chase-3 packets (${fmtInt(vs.chase3_rejected || 0)} rejected)`;
+          nodes.push(c3El);
+        }
+        statsEl.replaceChildren(...nodes);
       } else {
-        statsEl.innerHTML = `<span class="badge badge-slate">Waiting for JPEG frames...</span>`;
+        statsEl.replaceChildren(mk('span', 'badge badge-slate', 'Waiting for JPEG frames...'));
       }
 
       const img = el.querySelector('.video-img');
@@ -692,11 +819,13 @@ html, body {
         img.style.display = '';
         hud.style.display = '';
         ph.style.display = 'none';
-        let hudHtml = `<span>Ch ${esc(dev.current_channel)} (${esc(dev.current_freq_mhz)} MHz)</span>` +
-                      `<span>RSSI ${esc(dev.avg_rssi)} dBm (SNR +${esc(dev.avg_snr)} dB)</span>`;
-        if (vs.quality_byte) hudHtml += `<span>Q=${esc(fmtHex8(vs.quality_byte))}</span>`;
-        hudHtml += `<span>${esc(fmtBytes(vs.last_frame_bytes))}</span>`;
-        hud.innerHTML = hudHtml;
+        const hudNodes = [
+          mk('span', '', `Ch ${dev.current_channel} (${dev.current_freq_mhz} MHz)`),
+          mk('span', '', `RSSI ${dev.avg_rssi} dBm (SNR +${dev.avg_snr} dB)`)
+        ];
+        if (vs.quality_byte) hudNodes.push(mk('span', '', `Q=${fmtHex8(vs.quality_byte)}`));
+        hudNodes.push(mk('span', '', fmtBytes(vs.last_frame_bytes)));
+        hud.replaceChildren(...hudNodes);
         snap.style.display = '';
         snap.href = snapUrl(dev.id);
         snap.download = `esb-${dev.display_addr}.jpg`;
@@ -724,53 +853,95 @@ html, body {
     if (devs.length === 0) {
       empty.style.display = '';
       grid.style.display = 'none';
-      grid.innerHTML = '';
+      grid.replaceChildren();
       return;
     }
     empty.style.display = 'none';
     grid.style.display = '';
-    grid.innerHTML = devs.map((d) => {
-      const selCls = state.selectedDev === d.id ? ' selected' : '';
-      const nvCls = !d.is_video_tx ? ' non-video' : '';
-      const catCls = d.is_video_tx ? 'badge-emerald' : 'badge-slate';
-      const conf = d.is_video_tx ? ` \u00b7 ${esc(d.confidence)}%` : '';
-      const peersHtml = (d.peers && d.peers.length > 0)
-        ? `<div class="peers-row">${d.peers.map((p) =>
-            `<div class="peer-chip"><span class="peer-name">${esc(p.label)}</span>` +
-            `<span class="mono">${esc(p.avg_rssi)} dBm</span>` +
-            `<span class="dim mono">(${fmtInt(p.packet_count)} pkts)</span>` +
-            `${(p.dir_types && p.dir_types.length) ? `<span class="mono peer-dir">Dir ${esc(p.dir_types.join(', '))}</span>` : ''}</div>`
-          ).join('')}</div>`
-        : '';
-      const pipesHtml = (d.addresses && d.addresses.length > 1)
-        ? `<div class="pipes-list"><span class="dim">Pipes:</span>${d.addresses.map((a) => `<span class="pipe-tag mono">${esc(a)}</span>`).join('')}</div>`
-        : '';
-      const reasonsHtml = `<div class="reasons-list">${(d.reasons || []).map((r) => `<span class="reason-tag">${esc(r)}</span>`).join('')}</div>`;
-      return `<article class="device-card${selCls}${nvCls}" data-dev="${esc(d.id)}">` +
-        `<div class="device-top"><div>` +
-          `<div class="device-addr mono">${esc(d.display_addr)}</div>` +
-          `<div class="device-meta">` +
-            `<span class="badge ${catCls}">${esc(catLabel(d.category))}${conf}</span>` +
-            `<span class="badge badge-cyan">${esc(d.active_mode)}</span>` +
-            `<span class="mono dim">Ch ${esc(d.current_channel)} (${esc(d.current_freq_mhz)} MHz)</span>` +
-          `</div></div>` +
-          `<div class="device-rate">` +
-            `<div class="rate-big mono">${fmt1(d.packets_per_sec).replace(/\.0$/, '')} <span class="unit">pkt/s</span></div>` +
-            `<div class="rate-sub mono">${fmt1((d.bytes_per_sec || 0) / 1024)} KB/s \u00b7 peak ${fmt0(d.peak_pps)}</div>` +
-          `</div></div>` +
-        `<div class="device-metrics">` +
-          `<div class="metric"><span class="m-label">Packets</span><span class="m-val mono">${fmtInt(d.total_packets)}</span></div>` +
-          `<div class="metric"><span class="m-label">Avg / Max Payload</span><span class="m-val mono">${esc(d.avg_payload_len)} / ${esc(d.max_payload_len)} B</span></div>` +
-          `<div class="metric"><span class="m-label">NO_ACK / SB</span><span class="m-val mono">${esc(d.no_ack_or_sb_pct)}%</span></div>` +
-          `<div class="metric"><span class="m-label">Channels</span><span class="m-val mono">${(d.channels || []).length} ch</span></div>` +
-          `<div class="metric"><span class="m-label">RSSI (Avg / Range)</span><span class="m-val mono">${esc(d.avg_rssi)} dBm (${esc(d.min_rssi)}..${esc(d.max_rssi)})</span></div>` +
-          `<div class="metric"><span class="m-label">SNR / Noise</span><span class="m-val mono">+${esc(d.avg_snr)} dB (${esc(d.avg_noise)} dBm)</span></div>` +
-        `</div>` +
-        `<div class="signal-bar-wrap"><div class="signal-bar" style="width:${rssiPct(d.avg_rssi)}%"></div></div>` +
-        peersHtml +
-        `<div class="device-footer">${pipesHtml}${reasonsHtml}</div>` +
-      `</article>`;
-    }).join('');
+    const frag = document.createDocumentFragment();
+    for (const d of devs) {
+      const card = mk('article', 'device-card' + (state.selectedDev === d.id ? ' selected' : '') + (!d.is_video_tx ? ' non-video' : ''));
+      card.setAttribute('data-dev', d.id);
+
+      const top = mk('div', 'device-top');
+      const left = mk('div');
+      left.appendChild(mk('div', 'device-addr mono', d.display_addr));
+      const meta = mk('div', 'device-meta');
+      const conf = d.is_video_tx ? ` \u00b7 ${d.confidence}%` : '';
+      meta.append(
+        mk('span', 'badge ' + (d.is_video_tx ? 'badge-emerald' : 'badge-slate'), `${catLabel(d.category)}${conf}`),
+        mk('span', 'badge badge-cyan', d.active_mode),
+        mk('span', 'mono dim', `Ch ${d.current_channel} (${d.current_freq_mhz} MHz)`)
+      );
+      left.appendChild(meta);
+
+      const right = mk('div', 'device-rate');
+      const rateBig = mk('div', 'rate-big mono');
+      rateBig.append(document.createTextNode(fmt1(d.packets_per_sec).replace(/\.0$/, '') + ' '), mk('span', 'unit', 'pkt/s'));
+      right.append(
+        rateBig,
+        mk('div', 'rate-sub mono', `${fmt1((d.bytes_per_sec || 0) / 1024)} KB/s \u00b7 peak ${fmt0(d.peak_pps)}`)
+      );
+      const locked = isDevFocused(d.id);
+      const lbtn = mk('button', 'btn btn-sm dev-lock' + (locked ? ' btn-focus-locked' : ''), locked ? 'Unlock Focus' : 'Weak-Signal Lock');
+      lbtn.style.marginTop = '6px';
+      lbtn.setAttribute('data-lock-dev', d.id);
+      right.appendChild(lbtn);
+      top.append(left, right);
+      card.appendChild(top);
+
+      const mgrid = mk('div', 'device-metrics');
+      const mItems = [
+        ['Packets', fmtInt(d.total_packets)],
+        ['Avg / Max Payload', `${d.avg_payload_len} / ${d.max_payload_len} B`],
+        ['NO_ACK / SB', `${d.no_ack_or_sb_pct}%`],
+        ['Channels', `${(d.channels || []).length} ch`],
+        ['RSSI (Avg / Range)', `${d.avg_rssi} dBm (${d.min_rssi}..${d.max_rssi})`],
+        ['SNR / Noise', `+${d.avg_snr} dB (${d.avg_noise} dBm)`]
+      ];
+      for (const [ml, mv] of mItems) {
+        const m = mk('div', 'metric');
+        m.append(mk('span', 'm-label', ml), mk('span', 'm-val mono', mv));
+        mgrid.appendChild(m);
+      }
+      card.appendChild(mgrid);
+
+      const sbWrap = mk('div', 'signal-bar-wrap');
+      const sb = mk('div', 'signal-bar');
+      sb.style.width = `${rssiPct(d.avg_rssi)}%`;
+      sbWrap.appendChild(sb);
+      card.appendChild(sbWrap);
+
+      if (d.peers && d.peers.length > 0) {
+        const prow = mk('div', 'peers-row');
+        for (const p of d.peers) {
+          const chip = mk('div', 'peer-chip');
+          chip.append(
+            mk('span', 'peer-name', p.label),
+            mk('span', 'mono', `${p.avg_rssi} dBm`),
+            mk('span', 'dim mono', `(${fmtInt(p.packet_count)} pkts)`)
+          );
+          if (p.dir_types && p.dir_types.length)
+            chip.appendChild(mk('span', 'mono peer-dir', `Dir ${p.dir_types.join(', ')}`));
+          prow.appendChild(chip);
+        }
+        card.appendChild(prow);
+      }
+
+      const foot = mk('div', 'device-footer');
+      if (d.addresses && d.addresses.length > 1) {
+        const plist = mk('div', 'pipes-list');
+        plist.appendChild(mk('span', 'dim', 'Pipes:'));
+        for (const a of d.addresses) plist.appendChild(mk('span', 'pipe-tag mono', a));
+        foot.appendChild(plist);
+      }
+      const rlist = mk('div', 'reasons-list');
+      for (const r of (d.reasons || [])) rlist.appendChild(mk('span', 'reason-tag', r));
+      foot.appendChild(rlist);
+      card.appendChild(foot);
+      frag.appendChild(card);
+    }
+    grid.replaceChildren(frag);
   }
 
   function renderCharts() {
@@ -794,14 +965,20 @@ html, body {
       $('chChartEmpty').style.display = 'none';
       $('chBars').style.display = '';
       const mx = entries.reduce((m, e) => (e.cnt > m ? e.cnt : m), 1);
-      $('chBars').innerHTML = entries.map((e) => {
+      const frag = document.createDocumentFragment();
+      for (const e of entries) {
         const hp = Math.max(8, Math.round((e.cnt / mx) * 100));
-        const active = state.chFilter === String(e.ch) ? ' active' : '';
-        return `<button class="spec-col${active}" data-ch="${e.ch}" title="Channel ${e.ch} (${2400 + e.ch} MHz): ${e.cnt} packets">` +
-          `<span class="spec-count mono">${e.cnt}</span>` +
-          `<div class="spec-track"><div class="spec-fill" style="height:${hp}%"></div></div>` +
-          `<span class="spec-ch mono">${e.ch}</span></button>`;
-      }).join('');
+        const btn = mk('button', 'spec-col' + (state.chFilter === String(e.ch) ? ' active' : ''));
+        btn.setAttribute('data-ch', String(e.ch));
+        btn.title = `Channel ${e.ch} (${2400 + e.ch} MHz): ${e.cnt} packets`;
+        const trk = mk('div', 'spec-track');
+        const fill = mk('div', 'spec-fill');
+        fill.style.height = `${hp}%`;
+        trk.appendChild(fill);
+        btn.append(mk('span', 'spec-count mono', String(e.cnt)), trk, mk('span', 'spec-ch mono', String(e.ch)));
+        frag.appendChild(btn);
+      }
+      $('chBars').replaceChildren(frag);
     }
 
     const hist = st.history || [];
@@ -849,27 +1026,49 @@ html, body {
     $('pktCountHint').textContent = `Showing ${list.length} packets (click any row to inspect header & hex dump)`;
     const tbody = $('pktBody');
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" class="table-empty">No matching packets in buffer yet.</td></tr>';
+      const tr = mk('tr');
+      const td = mk('td', 'table-empty', 'No matching packets in buffer yet.');
+      td.colSpan = 9;
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
       return;
     }
     const inspId = state.inspected ? state.inspected.id : -1;
-    tbody.innerHTML = list.map((p) => {
+    const frag = document.createDocumentFragment();
+    for (const p of list) {
       const mCls = !p.is_esb ? 'badge-amber' : (p.no_ack ? 'badge-cyan' : 'badge-slate');
       const rCls = p.rssi >= -55 ? 'rssi-strong' : 'rssi-weak';
-      const sCls = p.id === inspId ? ' class="selected-row"' : '';
       const dk = (p.decoded && p.decoded.kind) || 'raw';
       const ds = (p.decoded && p.decoded.summary) || '';
-      return `<tr data-pid="${esc(p.id)}"${sCls}>` +
-        `<td class="mono dim">${Number(p.timestamp || 0).toFixed(4)}</td>` +
-        `<td class="mono"><span class="ch-pill">${esc(p.channel)}</span><span class="dim">${esc(p.freq_mhz)}</span></td>` +
-        `<td class="mono addr-cell">${esc(p.address)}</td>` +
-        `<td><span class="badge ${mCls}">${esc(p.mode)}</span></td>` +
-        `<td class="mono">${esc(p.pid)}</td>` +
-        `<td class="mono"><span class="${rCls}">${esc(p.rssi)} dBm</span><span class="dim"> (+${esc(p.snr)})</span></td>` +
-        `<td class="mono">${esc(p.payload_len)} B</td>` +
-        `<td><span class="badge ${kindCls(dk)}">${esc(ds)}</span></td>` +
-        `<td class="mono hex-cell">${esc(fmtHexGrouped(p.payload_hex))}</td></tr>`;
-    }).join('');
+      const tr = mk('tr', p.id === inspId ? 'selected-row' : '');
+      tr.setAttribute('data-pid', String(p.id));
+
+      const tdCh = mk('td', 'mono');
+      tdCh.append(mk('span', 'ch-pill', String(p.channel)), mk('span', 'dim', String(p.freq_mhz)));
+
+      const tdMode = mk('td');
+      tdMode.appendChild(mk('span', `badge ${mCls}`, p.mode));
+
+      const tdRssi = mk('td', 'mono');
+      tdRssi.append(mk('span', rCls, `${p.rssi} dBm`), mk('span', 'dim', ` (+${p.snr})`));
+
+      const tdDec = mk('td');
+      tdDec.appendChild(mk('span', `badge ${kindCls(dk)}`, ds));
+
+      tr.append(
+        mk('td', 'mono dim', Number(p.timestamp || 0).toFixed(4)),
+        tdCh,
+        mk('td', 'mono addr-cell', p.address),
+        tdMode,
+        mk('td', 'mono', String(p.pid)),
+        tdRssi,
+        mk('td', 'mono', `${p.payload_len} B`),
+        tdDec,
+        mk('td', 'mono hex-cell', fmtHexGrouped(p.payload_hex))
+      );
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
   }
 
   function renderDrawer() {
@@ -884,8 +1083,8 @@ html, body {
     $('drwSub').textContent = `${p.address} \u00b7 Ch ${p.channel} (${p.freq_mhz} MHz)`;
     const dk = (p.decoded && p.decoded.kind) || 'raw';
     const ds = (p.decoded && p.decoded.summary) || '';
-    $('drwDecoded').innerHTML = `<span class="badge ${kindCls(dk)}">${esc(dk)}</span><span>${esc(ds)}</span>`;
-    const flagsTxt = `${fmtHex8(p.flags)} (CRC:${p.crc_ok ? 'OK' : 'BAD'} ESB:${p.is_esb ? '1' : '0'} NO_ACK:${p.no_ack ? '1' : '0'} 2M:${p.rate_2mbps ? '1' : '0'})`;
+    $('drwDecoded').replaceChildren(mk('span', `badge ${kindCls(dk)}`, dk), mk('span', '', ds));
+    const flagsTxt = `${fmtHex8(p.flags)} (CRC:${p.crc_ok ? 'OK' : 'BAD'} REP:${p.repaired ? '1' : '0'} ESB:${p.is_esb ? '1' : '0'} NO_ACK:${p.no_ack ? '1' : '0'} 2M:${p.rate_2mbps ? '1' : '0'})`;
     const rows = [
       ['Timestamp', `${Number(p.timestamp || 0).toFixed(6)} s`],
       ['Channel', `${p.channel} (${p.freq_mhz} MHz)`],
@@ -898,27 +1097,39 @@ html, body {
       [`CRC (${p.crc_len}B)`, fmtHex16(p.crc)],
       ['Payload Length', `${p.payload_len} bytes`]
     ];
-    $('drwKv').innerHTML = rows.map(([k, v]) => `<div><span class="k">${esc(k)}</span><span>${esc(v)}</span></div>`).join('');
+    const kvFrag = document.createDocumentFragment();
+    for (const [k, v] of rows) {
+      const row = mk('div');
+      row.append(mk('span', 'k', k), mk('span', '', v));
+      kvFrag.appendChild(row);
+    }
+    $('drwKv').replaceChildren(kvFrag);
     const hex = p.payload_hex || '';
     if (!hex) {
-      $('drwHex').innerHTML = '<div class="dim mono">Empty payload (0 bytes)</div>';
+      $('drwHex').replaceChildren(mk('div', 'dim mono', 'Empty payload (0 bytes)'));
     } else {
       const bytes = [];
       for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
-      let lines = '';
+      const hd = mk('div', 'hexdump mono');
       for (let off = 0; off < bytes.length; off += 16) {
         const sl = bytes.slice(off, off + 16);
         const hp = sl.map((b) => b.toString(16).padStart(2, '0')).join(' ');
         const ap = sl.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
-        lines += `<div class="hexdump-row"><span class="hd-off">${off.toString(16).padStart(4, '0')}</span>` +
-                 `<span class="hd-hex">${esc(hp)}</span><span class="hd-asc">${esc(ap)}</span></div>`;
+        const r = mk('div', 'hexdump-row');
+        r.append(
+          mk('span', 'hd-off', off.toString(16).padStart(4, '0')),
+          mk('span', 'hd-hex', hp),
+          mk('span', 'hd-asc', ap)
+        );
+        hd.appendChild(r);
       }
-      $('drwHex').innerHTML = `<div class="hexdump mono">${lines}</div>`;
+      $('drwHex').replaceChildren(hd);
     }
   }
 
   function renderAll() {
     renderHeader();
+    renderFocusBanner();
     renderKPIs();
     renderVideoWall();
     renderDevices();
@@ -939,7 +1150,7 @@ html, body {
 
   function connectSSE() {
     disconnectSSE();
-    const url = state.includeAll ? 'api/stream?all=true' : 'api/stream';
+    const url = state.includeAll ? './api/stream?all=true' : './api/stream';
     const es = new EventSource(url);
     state.es = es;
     es.onopen = () => {
@@ -996,12 +1207,28 @@ html, body {
   });
   $('btnReset').addEventListener('click', async () => {
     try {
-      await fetch('api/reset', { method: 'POST' });
+      await fetch('./api/reset', { method: 'POST' });
       state.packets = [];
       state.inspected = null;
       renderPackets();
       renderDrawer();
     } catch (_) {}
+  });
+  $('btnFocusUnlock').addEventListener('click', async () => {
+    try {
+      const r = await fetch('./api/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ focus_addr: '', focus_mode: 'off' })
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.focus) state.focus = d.focus;
+      }
+    } catch (_) {}
+    renderFocusBanner();
+    renderVideoWall();
+    renderDevices();
   });
   $('btnClearDev').addEventListener('click', () => {
     state.selectedDev = '';
@@ -1015,6 +1242,13 @@ html, body {
     renderPackets();
   });
   $('devGrid').addEventListener('click', (e) => {
+    const lbtn = e.target.closest('.dev-lock');
+    if (lbtn) {
+      e.stopPropagation();
+      const ldev = lbtn.getAttribute('data-lock-dev') || '';
+      if (ldev) toggleFocusLock(ldev);
+      return;
+    }
     const card = e.target.closest('.device-card');
     if (!card) return;
     const id = card.getAttribute('data-dev') || '';
@@ -1069,6 +1303,8 @@ html, body {
   });
 
   connectSSE();
+  pollFocus();
+  setInterval(pollFocus, 2500);
 })();
 </script>
 </body>

@@ -128,7 +128,7 @@ struct esb_packet {
 	enum esb_kind kind;
 	int bit_offset;			/* bit offset in demodulated burst where address began */
 	int ambig_leg32;		/* 1 if single-packet ESB_EXT9 also passed 256b Legacy CRC-16 */
-	int repaired;			/* 0 = clean CRC, 1 = Chase-1 repaired, 2 = Chase-2 repaired */
+	int repaired;			/* 0 = clean CRC, 1 = Chase-1, 2 = Chase-2, 3 = Chase-3 */
 	int preamble_rescued;		/* 1 = decoded via known-address sync despite damaged preamble */
 };
 
@@ -139,6 +139,7 @@ struct esb_known_addr {
 	int addr_len;
 	enum esb_kind kind;
 	int payload_len;		/* dominant payload length (0..32), or -1 if unknown */
+	int max_chase;			/* 0 = caller default (<=2), 1..3 = explicit per-entry chase cap */
 };
 
 struct esb_bit_span {
@@ -171,6 +172,9 @@ int esb_scan_known_chase(const uint8_t *bits, const float *llr, int nbits,
 			 int max_chase, esb_found_fn cb, void *ctx);
 /* Exposed for unit tests: CRC-16/CCITT syndrome for a 1-bit flip `dist` bits from end of frame. */
 uint16_t esb_crc16_syndrome(int dist_from_end);
+/* Reconstruct exact transmitted on-air bit sequence (preamble + body + CRC) for baseband GFSK SIC.
+ * Returns total bits written (0 if unsupported or buffer too small). */
+int esb_packet_to_air_bits(const struct esb_packet *p, uint8_t *out, int max_bits);
 
 /* ---- wideband 126-channel burst detector (esb_detect.c) --------------------------------------- */
 
@@ -207,6 +211,8 @@ void esb_detect_set_lo(struct esb_detect *d, double lo_hz, int ch_min, int ch_ma
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
 /* Inform detector of confirmed/tracked channels (126-bit mask) for skirt-bypass & local CFAR. */
 void esb_detect_set_tracked(struct esb_detect *d, uint64_t lo, uint64_t hi);
+/* Dynamically update burst open threshold (dB above floor); thread-safe. */
+void esb_detect_set_open_db(struct esb_detect *d, float open_db);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
 void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
@@ -255,6 +261,15 @@ struct esb_irc_info {
 	int applied;			/* 1 if at least one directional spatial null was applied */
 };
 
+/* Cached 2-RX target steering vector h_S (learned from clean target bursts, invalidated on LO/rate change). */
+struct esb_steering2 {
+	float h0_re, h0_im;
+	float h1_re, h1_im;
+	uint32_t rf_gen;
+	int valid;
+	int updates;
+};
+
 struct esb_ddc *esb_ddc_new(const struct esb_ring_view *v, double fs, double lo_hz);
 void esb_ddc_free(struct esb_ddc *d);
 void esb_ddc_set_lo(struct esb_ddc *d, double lo_hz);
@@ -264,6 +279,21 @@ int esb_ddc_fir20_taps(const struct esb_ddc *d, int phase, int16_t *out, int max
  * w_perp = [-u_I1*, u_I0*] (with optional pre-burst interference covariance and regularized fallback). */
 void esb_irc_solve(const struct esb_cov2 *cov, const struct esb_cov2 *pre_cov,
 		   struct esb_irc_weights *out);
+/* Estimate/update cached 2-RX steering vector h_S from a clean target burst on paths (x0, x1).
+ * Returns 1 if steering vector was updated, 0 if burst was too noisy or multi-source. */
+int esb_steering_estimate(const cf *x0, const cf *x1, int n, uint32_t rf_gen,
+			  struct esb_steering2 *h_s);
+/* Exact 2-RX MMSE-IRC solver: w = (R_I + sigma^2 I)^{-1} h_S (unit-norm, phase-aligned to h_S). */
+int esb_mmse_irc_solve(const struct esb_cov2 *r_i, double sigma2,
+		       const struct esb_steering2 *h_s, struct esb_irc_weights *out);
+/* Combine dual-RX 8.0 Msps streams (x0, x1) using cached-steering MMSE-IRC into `out` (may alias x0). */
+int esb_ddc_mmse_irc_combine(struct esb_ddc *d, const cf *x0, const cf *x1, int n,
+			     const struct esb_cov2 *r_i, double sigma2,
+			     const struct esb_steering2 *h_s, cf *out, struct esb_irc_info *info);
+/* Extract both 8.0 Msps dual-RX antenna streams (out0, out1), reusing cached 20 Msps CIC-8 buffers. */
+int esb_ddc_extract_dual_streams(struct esb_ddc *d, int channel, int64_t first, int64_t last,
+				 float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+				 cf *out0, cf *out1, int max_out, int64_t *out_start_sample);
 /* Project dual-RX 8.0 Msps streams (x0, x1) onto y_perp = w_perp^H [x0; x1] into `out` (may alias x0). */
 int esb_ddc_irc_combine(struct esb_ddc *d, const cf *x0, const cf *x1, int n,
 			const struct esb_cov2 *pre_cov, cf *out, struct esb_irc_info *info);
@@ -349,6 +379,22 @@ int esb_demod_mlse4(const cf *iq, int nsamp, int act_first, int act_last, int sp
 		    double cfo_rad, float h_mod, int anchor_sample,
 		    uint8_t *bits, float *llr, int max_bits, int *start_sample_out);
 
+/* Selective baseband GFSK Successive Interference Cancellation (SIC) summary. */
+struct esb_sic_info {
+	float cancel_db;		/* interference energy reduction in dB over packet span */
+	double cfo_rad;			/* refined interferer carrier offset (rad/sample at 8 Msps) */
+	float h_mod;			/* refined interferer modulation index h */
+	double tau;			/* refined interferer preamble start sample (fractional) */
+	int applied;			/* 1 if reconstructed waveform was cleanly subtracted */
+};
+
+/* Reconstruct a decoded strong non-target ESB packet's BT=0.5 GFSK baseband waveform (amplitude,
+ * phase, CFO, modulation index, sub-sample timing) and subtract it from `iq[0..nsamp-1]` into `out`
+ * (may alias `iq`). Returns 1 if cancellation succeeded (>= 6 dB reduction), 0 otherwise. */
+int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, int sps,
+		       int approx_start_sample, double init_cfo_rad,
+		       cf *out, struct esb_sic_info *info);
+
 /* ---- thread-safe per-device tracker (esb_track.c) --------------------------------------------- */
 
 #define ESB_TRACK_MAX 512
@@ -386,6 +432,13 @@ int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struc
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
 int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps,
 			     struct esb_known_addr *out, int max_out);
+/* Look up observed channels, rate, kind, and payload length for a focus address (38 or 40-bit prefix).
+ * Returns number of matching devices found (0 if target not yet observed). */
+int esb_track_focus_info(struct esb_tracker *t, const uint8_t *addr, int addr_len, int prefix_bits,
+			 uint64_t *ch_lo, uint64_t *ch_hi, int *rate_bps,
+			 enum esb_kind *kind, int *payload_len);
+/* Clone device table from `src` into `dst` (used across Focus Mode sample-rate reconfigurations). */
+void esb_track_clone_into(struct esb_tracker *dst, struct esb_tracker *src);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
@@ -436,13 +489,15 @@ struct esb_pipe_stats {
 	uint64_t slices, slices_lost;
 	uint64_t bursts, bursts_dropped, bursts_lapped, images;
 	uint64_t packets, packets_confirmed, duplicates;
-	uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
+	uint64_t chase1_repaired, chase2_repaired, chase3_repaired, preamble_rescued;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
 	int tracking, tracked_channels;
 	uint64_t ddc_fast, ddc_mrc, ddc_batched;
-	uint64_t irc_attempts, irc_recovered;
+	uint64_t irc_attempts, irc_recovered, mmse_irc_used;
+	uint64_t sic_attempts, sic_recovered;
 	uint64_t mlse_attempts, mlse_recovered;
+	uint64_t focus_target_hits;
 	float floor_dbfs[ESB_NCHAN];
 	uint64_t ch_bursts[ESB_NCHAN];
 	uint64_t ch_dropped[ESB_NCHAN];
@@ -475,6 +530,13 @@ int esb_pipe_devices_json(struct esb_pipe *p, char *dst, size_t cap);
 void esb_pipe_clear_devices(struct esb_pipe *p);
 void esb_pipe_set_flags(struct esb_pipe *p, int include_payload, int try_xn297, int try_legacy, int crc8);
 void esb_pipe_set_emit_events(struct esb_pipe *p, int enable);
+struct esb_focus_target;
+void esb_pipe_set_focus(struct esb_pipe *p, const struct esb_focus_target *target);
+void esb_pipe_set_open_db(struct esb_pipe *p, float open_db);
+int esb_pipe_focus_target_info(struct esb_pipe *p, const uint8_t *addr, int addr_len, int prefix_bits,
+			       uint64_t *ch_lo, uint64_t *ch_hi, int *rate_bps,
+			       enum esb_kind *kind, int *payload_len);
+void esb_pipe_copy_devices_from(struct esb_pipe *dst, struct esb_pipe *src);
 /* Pure scheduling helper: returns 1 if an unproductive burst should be dropped under load. */
 int esb_pipe_unprod_drop(int dead_ch, int active_nb, int q_tot, uint64_t cb, unsigned int *mask_out);
 
@@ -516,7 +578,96 @@ enum esb_filter_reason {
 	ESB_FILTER_CLIP = 1,		/* clip-triggered OOB adaptive 320->160 MHz */
 	ESB_FILTER_FOLLOW = 2,		/* --follow in-band adaptive 320->160 MHz (max |f_ch - LO| <= 40 MHz) */
 	ESB_FILTER_SWEEP160 = 3,	/* sweep160 2-dwell 160 MHz filtered sweep */
+	ESB_FILTER_FOCUS = 4,		/* on-demand Focus Mode narrowband pre-ADC hardware isolation */
 };
+
+/* ---- On-demand Weak-Signal Focus / Target Lock (esb_band.c) ----------------------------------- */
+
+enum esb_focus_mode {
+	ESB_FOCUS_OFF = 0,
+	ESB_FOCUS_AUTO = 1,
+	ESB_FOCUS_NARROW = 2,
+	ESB_FOCUS_WIDE = 3,
+};
+
+enum esb_focus_profile {
+	ESB_FOCUS_PROF_NONE = 0,
+	ESB_FOCUS_PROF_TIGHT_20M = 1,	/* span <= 16 MHz: RF_FILTER=20 MHz (+TRIM=31 if 1-ch), 40 Msps */
+	ESB_FOCUS_PROF_MED_40M = 2,	/* span 17..36 MHz: RF_FILTER=40 MHz, 80 Msps */
+	ESB_FOCUS_PROF_WIDE_160M = 3,	/* span > 36 MHz or wide mode: 160 Msps (320 MHz if > 80 MHz / OOB) */
+};
+
+#define ESB_FOCUS_WATCHDOG_DEFAULT_MS 15000
+#define ESB_FOCUS_OPEN_DB 6.0f
+#define ESB_FOCUS_SINGLE_CH_OFFSET_HZ 2500000.0
+
+struct esb_focus_target {
+	int active;
+	uint8_t addr[ESB_ADDR_MAX];
+	int addr_len;			/* 3..5 */
+	int prefix_bits;		/* 38 or 40 */
+	enum esb_focus_mode mode;
+	uint64_t ch_lo, ch_hi;		/* observed target channel mask (0,0 = unknown/all) */
+	int rate_bps;			/* observed rate if known (0 = any) */
+	enum esb_kind kind;
+	int have_kind;
+	int payload_len;		/* -1 if unknown */
+};
+
+struct esb_focus_plan {
+	enum esb_focus_profile profile;
+	double lo_hz;
+	int filter_mhz;
+	int use_trim31;			/* 1 -> apply ADIE_RCTRIM=31 on single-channel tight 20 MHz lock */
+	int rate_msps;			/* 40, 80, or 160 */
+	int ch_min, ch_max;
+	int ch_strict;
+	int span_mhz;			/* observed channel span in MHz (0 = single-ch, -1 = unknown) */
+	float open_db;
+};
+
+struct esb_focus_watchdog {
+	int active;
+	enum esb_focus_mode mode;
+	int timeout_ms;			/* default ESB_FOCUS_WATCHDOG_DEFAULT_MS (15000); 0 = disabled */
+	int silent_ms;
+	int tripped;
+};
+
+int esb_focus_mode_parse(const char *s, enum esb_focus_mode *out);
+const char *esb_focus_mode_name(enum esb_focus_mode m);
+const char *esb_focus_profile_name(enum esb_focus_profile p);
+/* Strict hex parser for focus address: accepts "aabbccddee" or "aa:bb:cc:dd:ee" (optional "/38" or "/40").
+ * Returns 0 on success, -1 on invalid hex/length/prefix. */
+int esb_focus_parse_addr(const char *s, uint8_t out[ESB_ADDR_MAX], int *len_out, int *prefix_out);
+void esb_focus_format_addr(const uint8_t *addr, int len, char *out, size_t cap);
+static inline int esb_focus_addr_match(const uint8_t *a, int a_len, const uint8_t *target,
+				       int target_len, int prefix_bits)
+{
+	if (!a || !target || a_len <= 0 || target_len <= 0 || a_len != target_len)
+		return 0;
+	int total_bits = target_len * 8;
+	int pbits = (prefix_bits > 0 && prefix_bits < total_bits) ? prefix_bits : total_bits;
+	int full_bytes = pbits / 8;
+	int rem_bits = pbits & 7;
+
+	for (int i = 0; i < full_bytes; i++) {
+		if (a[i] != target[i])
+			return 0;
+	}
+	if (rem_bits > 0) {
+		uint8_t mask = (uint8_t)(0xffu << (8 - rem_bits));
+
+		if ((a[full_bytes] & mask) != (target[full_bytes] & mask))
+			return 0;
+	}
+	return 1;
+}
+void esb_focus_select_plan(enum esb_focus_mode mode, uint64_t ch_lo, uint64_t ch_hi,
+			   double cur_lo_hz, int cur_filter_mhz, struct esb_focus_plan *out);
+void esb_focus_watchdog_init(struct esb_focus_watchdog *w, enum esb_focus_mode mode, int timeout_ms);
+/* Advance watchdog by dt_ms; target_hit=1 resets silence timer. Returns 1 when auto watchdog trips. */
+int esb_focus_watchdog_step(struct esb_focus_watchdog *w, int dt_ms, int target_hit);
 
 #define ESB_LO_WIDE_HZ     2462500000.0
 #define ESB_LO_ISM_HZ      2442500000.0

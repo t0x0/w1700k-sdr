@@ -557,6 +557,39 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('ALL esb_mlse_check TESTS PASSED', run.stdout)
 
+    def test_c_focus_lock_asan(self):
+        """Compile and run tests/esb_focus_check.c with ASAN + UBSAN + -Wstack-usage=16384."""
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('no C compiler available')
+        esbv_src = ROOT / 'services/esb-video/src'
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / 'esb_focus_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ESB_SRC}', f'-I{esbv_src}', f'-I{ROOT / "services/common/src"}',
+                str(ROOT / 'tests/esb_focus_check.c'),
+                str(ESB_SRC / 'esb_band.c'),
+                str(ESB_SRC / 'esb_ddc.c'),
+                str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'),
+                str(ESB_SRC / 'esb_capture.c'),
+                str(esbv_src / 'esbv_pcap.c'),
+                str(esbv_src / 'esbv_jpeg.c'),
+                str(esbv_src / 'esbv_video.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and ('libasan' in comp.stderr or 'Wstack-usage' in comp.stderr):
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=') and x != '-fno-sanitize-recover=all'
+                       and not x.startswith('-Wstack-usage=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=45)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL esb_focus_check TESTS PASSED', run.stdout)
+
 
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
@@ -1443,10 +1476,12 @@ class LiveServerTest(unittest.TestCase):
             self.assertNotIn(b'Live Packet Stream', html)
             self.assertNotIn(b"EventSource('/events')", html)
             for marker in (b'id="c-band"', b'id="c-filter"', b'id="c-adapt"',
+                           b'id="focus-bar"', b'Weak-Signal Lock',
                            b'value="wide"', b'value="ism"', b'value="oob"', b'value="sweep160"',
                            b'value="20"', b'value="40"', b'value="80"', b'value="160"', b'value="320"',
                            b"'./api/control'", b"'./api/status'"):
                 self.assertIn(marker, html)
+            self.assertNotIn(b'innerHTML', html)
 
             # Test /api/status, /api/devices, /api/control (GET, POST 200, POST 400, POST 413)
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
@@ -1461,10 +1496,18 @@ class LiveServerTest(unittest.TestCase):
             self.assertEqual(st['filter_reason'], 'static')
             self.assertTrue(st['adaptive_filter'])
             self.assertAlmostEqual(st['lo_hz'], 2462.5e6, delta=1.0)
-            for k in ('chase1_repaired', 'chase2_repaired', 'preamble_rescued',
-                      'irc_attempts', 'irc_recovered', 'mlse_attempts', 'mlse_recovered', 'gain_steps'):
+            for k in ('chase1_repaired', 'chase2_repaired', 'chase3_repaired', 'preamble_rescued',
+                      'irc_attempts', 'irc_recovered', 'mmse_irc_used', 'sic_attempts', 'sic_recovered',
+                      'mlse_attempts', 'mlse_recovered', 'gain_steps'):
                 self.assertIn(k, st)
                 self.assertEqual(st[k], 0)
+            self.assertIn('focus', st)
+            foc = st['focus']
+            for k in ('active', 'addr', 'prefix_bits', 'mode', 'span_mhz',
+                      'sic_attempts', 'sic_recovered', 'mmse_irc_used', 'chase3_repaired'):
+                self.assertIn(k, foc)
+            self.assertFalse(foc['active'])
+            self.assertEqual(foc['mode'], 'off')
             self.assertEqual(st['lna_ch'], [4, 4])
             self.assertEqual(st['lpf_ch'], [9, 9])
             self.assertIsInstance(st['per_chain_gain'], bool)
@@ -1507,13 +1550,46 @@ class LiveServerTest(unittest.TestCase):
                 self.assertEqual(ctrl['active_filter_mhz'], fm)
                 c.close()
 
-            for bad_ctrl in ('{"band_mode":"invalid"}', '{"filter_mhz":100}', '{"gain":"invalid"}'):
+            for bad_ctrl in ('{"band_mode":"invalid"}', '{"filter_mhz":100}', '{"gain":"invalid"}',
+                             '{"focus_addr":"zzzz"}', '{"focus_addr":"aabb"}',
+                             '{"focus_prefix_bits":32}', '{"focus_prefix_bits":"bad"}',
+                             '{"focus_mode":"turbo"}', '{"focus_mode":"narrow"}',
+                             '{"focus_timeout_s":9999}'):
                 c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
                 c.request('POST', '/api/control', body=bad_ctrl,
                           headers={'Content-Type': 'application/json'})
                 r = c.getresponse()
                 r.read()
                 self.assertEqual(r.status, 400, bad_ctrl)
+                c.close()
+
+            # Focus lock + clean restore via focus_addr:"" and via focus_mode:"off"
+            for unlock_body in ('{"focus_addr":""}', '{"focus_mode":"off"}'):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control',
+                          body='{"focus_addr":"babe001122","focus_prefix_bits":40,"focus_mode":"auto"}',
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                ctrl = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertTrue(ctrl['focus']['active'])
+                self.assertEqual(ctrl['focus']['addr'], 'babe001122')
+                self.assertEqual(ctrl['focus']['prefix_bits'], 40)
+                self.assertEqual(ctrl['focus']['mode'], 'auto')
+                c.close()
+
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control', body=unlock_body,
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                ctrl = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertFalse(ctrl['focus']['active'])
+                self.assertEqual(ctrl['focus']['mode'], 'off')
+                self.assertEqual(ctrl['band_mode'], 'wide')
+                self.assertEqual(ctrl['filter_mhz'], 320)
+                self.assertEqual(ctrl['active_filter_mhz'], 320)
+                self.assertEqual(ctrl['rate_msps'], 160)
                 c.close()
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)

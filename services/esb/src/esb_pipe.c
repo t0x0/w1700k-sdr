@@ -148,19 +148,27 @@ struct esb_pipe {
 	int pub_tracking;
 	uint64_t pub_follow_lo, pub_follow_hi;
 	_Atomic uint32_t lo_gen;
+	_Atomic uint32_t rf_gen;
 	double pending_lo_hz;
 	int pending_ch_min, pending_ch_max, pending_ch_strict;
 	uint64_t pending_after_seq;
+
+	/* On-demand Weak-Signal Focus / Target Lock state (protected by meta_lock; fast flag atomic). */
+	atomic_int focus_active;
+	struct esb_focus_target focus;
+	struct esb_steering2 focus_hs;
 
 	/* Counters. */
 	_Atomic int q_depth;
 	_Atomic uint64_t slices, slices_lost;
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
 	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
-	_Atomic uint64_t irc_attempts, irc_recovered;
+	_Atomic uint64_t irc_attempts, irc_recovered, mmse_irc_used;
+	_Atomic uint64_t sic_attempts, sic_recovered;
 	_Atomic uint64_t mlse_attempts, mlse_recovered;
 	_Atomic uint64_t packets, packets_confirmed, duplicates;
-	_Atomic uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
+	_Atomic uint64_t chase1_repaired, chase2_repaired, chase3_repaired, preamble_rescued;
+	_Atomic uint64_t focus_target_hits;
 	_Atomic uint64_t located, clock_sets;
 	_Atomic int64_t newest_sample;
 	_Atomic uint64_t ch_bursts[ESB_NCHAN];
@@ -401,6 +409,19 @@ static void enqueue_reorder(struct esb_pipe *p, const struct reorder_item *it)
 
 #define SCAN_SPANS_MAX 64
 
+struct demod_outcome {
+	int hits;
+	int target_hits;
+	int non_target_hits;
+	int clean_target_s0, clean_target_s1;
+	int have_sic_cand;
+	struct esb_packet sic_pkt;
+	int sic_sps;
+	int sic_start;
+	double sic_cfo_rad;
+	float sic_pwr;
+};
+
 struct scan_ctx {
 	struct esb_pipe *p;
 	const struct esb_burst *b;
@@ -416,6 +437,9 @@ struct scan_ctx {
 	float noise_dbfs;
 	int hits;
 	int strong_hits;
+	int target_hits;
+	struct esb_focus_target focus;
+	struct demod_outcome *outcome;
 	struct esb_bit_span spans[SCAN_SPANS_MAX];
 	int n_spans;
 };
@@ -531,8 +555,45 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	atomic_fetch_add(&p->packets, 1);
 	if (pkt->repaired == 1)
 		atomic_fetch_add_explicit(&p->chase1_repaired, 1, memory_order_relaxed);
-	else if (pkt->repaired >= 2)
+	else if (pkt->repaired == 2)
 		atomic_fetch_add_explicit(&p->chase2_repaired, 1, memory_order_relaxed);
+	else if (pkt->repaired >= 3)
+		atomic_fetch_add_explicit(&p->chase3_repaired, 1, memory_order_relaxed);
+	if (sc->focus.active) {
+		int is_tgt = esb_focus_addr_match(pkt->addr, pkt->addr_len, sc->focus.addr,
+						  sc->focus.addr_len, sc->focus.prefix_bits);
+
+		if (is_tgt) {
+			sc->target_hits++;
+			atomic_fetch_add_explicit(&p->focus_target_hits, 1, memory_order_relaxed);
+			if (sc->outcome) {
+				sc->outcome->target_hits++;
+				if (pkt->repaired == 0 && pkt->crc_len == 2 &&
+				    sc->outcome->clean_target_s1 <= sc->outcome->clean_target_s0) {
+					int s0 = sc->slice_off + pkt->bit_offset * sc->sps;
+					int s1 = s0 + packet_span_bits(pkt) * sc->sps;
+
+					if (s0 < 0)
+						s0 = 0;
+					if (s1 > s0 + 32) {
+						sc->outcome->clean_target_s0 = s0;
+						sc->outcome->clean_target_s1 = s1;
+					}
+				}
+			}
+		} else if (sc->outcome) {
+			sc->outcome->non_target_hits++;
+			if ((pkt->kind == ESB_ENHANCED || pkt->kind == ESB_LEGACY || pkt->kind == ESB_EXT9) &&
+			    (!sc->outcome->have_sic_cand || pkt_pwr > sc->outcome->sic_pwr)) {
+				sc->outcome->have_sic_cand = 1;
+				sc->outcome->sic_pkt = *pkt;
+				sc->outcome->sic_sps = sc->sps;
+				sc->outcome->sic_start = sc->slice_off + (pkt->bit_offset - 8) * sc->sps;
+				sc->outcome->sic_cfo_rad = sc->cfo_hz * (2.0 * M_PI / ESB_CHAN_FS_HZ);
+				sc->outcome->sic_pwr = pkt_pwr;
+			}
+		}
+	}
 	if (pkt->preamble_rescued)
 		atomic_fetch_add_explicit(&p->preamble_rescued, 1, memory_order_relaxed);
 	if (sc->b->channel >= 0 && sc->b->channel < ESB_NCHAN)
@@ -600,13 +661,40 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	}
 }
 
-static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp, int64_t out_start)
+static void pipe_snapshot_focus(struct esb_pipe *p, struct esb_focus_target *ft,
+				struct esb_steering2 *hs, uint32_t *rf_gen_out)
+{
+	if (rf_gen_out)
+		*rf_gen_out = atomic_load_explicit(&p->rf_gen, memory_order_acquire);
+	if (!atomic_load_explicit(&p->focus_active, memory_order_acquire)) {
+		if (ft)
+			memset(ft, 0, sizeof(*ft));
+		if (hs)
+			memset(hs, 0, sizeof(*hs));
+		return;
+	}
+	pthread_mutex_lock(&p->meta_lock);
+	if (ft)
+		*ft = p->focus;
+	if (hs)
+		*hs = p->focus_hs;
+	pthread_mutex_unlock(&p->meta_lock);
+}
+
+static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp,
+			  int64_t out_start, struct demod_outcome *outcome)
 {
 	struct esb_pipe *p = w->p;
 	int total_hits = 0;
 
+	if (outcome)
+		memset(outcome, 0, sizeof(*outcome));
 	if (nsamp < 64)
 		return 0;
+
+	struct esb_focus_target focus = { 0 };
+
+	pipe_snapshot_focus(p, &focus, NULL, NULL);
 
 	struct esb_scan_cfg scfg = p->cfg.scan;
 
@@ -772,26 +860,44 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 				.rssi_dbfs = rssi_dbfs,
 				.noise_dbfs = noise_dbfs,
 				.hits = 0,
+				.focus = focus,
+				.outcome = outcome,
 			};
 
 			esb_scan(w->bits, nbits, &scfg, on_packet_found, &sc);
 
-			/* Known-address rescue (preamble-damaged packet 0 + Chase-1/2 CRC-16) on
-			 * undecoded bit spans — strictly restricted to already-confirmed addresses. */
+			/* Known-address rescue (preamble-damaged packet 0 + Chase-1/2 CRC-16, or
+			 * Chase-3 M=16 strictly gated on the locked Focus target's confirmed address). */
 			struct esb_known_addr known[ESB_KNOWN_MAX];
 			int n_known = esb_track_snapshot_known(p->trk, rates[r].rate_bps, known, ESB_KNOWN_MAX);
+			int chase_cap = 2;
+
+			if (focus.active && n_known > 0) {
+				for (int ki = 0; ki < n_known; ki++) {
+					if (esb_focus_addr_match(known[ki].addr, known[ki].addr_len,
+								 focus.addr, focus.addr_len,
+								 focus.prefix_bits)) {
+						known[ki].max_chase = 3;
+						chase_cap = 3;
+					} else {
+						known[ki].max_chase = 2;
+					}
+				}
+			}
 
 			if (n_known > 0)
 				esb_scan_known_chase(w->bits, w->llr, nbits, &scfg, known, n_known,
-						     sc.spans, sc.n_spans, 2, on_packet_found, &sc);
+						     sc.spans, sc.n_spans, chase_cap, on_packet_found, &sc);
 
 			/* Selective 4-state GFSK Viterbi MLSE + preamble/address CFO refinement retry:
 			 * triggered ONLY when Pass-1 hard slicing + Chase decoded zero strong CRC-16 hits
-			 * AND confirmed devices exist at this rate (zero false devices, backpressure-gated).
-			 * Runs directly on raw DDC IQ (coherent matched filter -> no pre-LPF ISI distortion). */
-			if (sc.strong_hits == 0 && n_known > 0 &&
+			 * (or zero locked target hits in Focus Mode) AND confirmed devices exist at this rate. */
+			int want_mlse = (sc.strong_hits == 0) || (focus.active && sc.target_hits == 0);
+
+			if (want_mlse && n_known > 0 &&
 			    (act_last - act_first) <= 2400 * rates[r].sps &&
-			    (p->view.final || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 16)) {
+			    (focus.active || p->view.final ||
+			     atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 16)) {
 				struct esb_cfo_ref cref;
 				int mlse_off = 0;
 				int mlse_max_bits = WORKER_MAX_BITS < 2048 ? WORKER_MAX_BITS : 2048;
@@ -822,24 +928,29 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 						.rssi_dbfs = rssi_dbfs,
 						.noise_dbfs = noise_dbfs,
 						.hits = 0,
+						.focus = focus,
+						.outcome = outcome,
 					};
 
 					esb_scan_known_chase(w->bits, w->llr, m_nbits, &scfg, known, n_known,
-							     NULL, 0, 2, on_packet_found, &msc);
+							     NULL, 0, chase_cap, on_packet_found, &msc);
 					if (msc.hits > 0) {
 						atomic_fetch_add_explicit(&p->mlse_recovered, (uint64_t)msc.hits,
 									  memory_order_relaxed);
 						sc.hits += msc.hits;
 						sc.strong_hits += msc.strong_hits;
+						sc.target_hits += msc.target_hits;
 					}
 				}
 			}
 
 			total_hits += sc.hits;
-			if (sc.strong_hits > 0)
+			if (sc.strong_hits > 0 && (!focus.active || sc.target_hits > 0))
 				break;
 		}
 	}
+	if (outcome)
+		outcome->hits = total_hits;
 	return total_hits;
 }
 
@@ -851,6 +962,10 @@ static inline int burst_rx_mode(const struct esb_pipe *p, const struct esb_burst
 {
 	if (!p->view.dual_rx)
 		return ESB_DDC_PATH0;
+	/* In Focus Mode, always extract full dual-RX MRC so 20 Msps dual-RX buffers stay cached
+	 * for zero-ring-read target steering learning (h_S) and MMSE-IRC combining. */
+	if (atomic_load_explicit(&p->focus_active, memory_order_relaxed))
+		return ESB_DDC_MRC;
 	if (b->floor > 0.0f) {
 		const float avg_thr = 63.1f * b->floor;
 		const float min_thr = 20.0f * b->floor;
@@ -878,6 +993,103 @@ static void exclude_pump_cpu(int pump_cpu)
 		CPU_CLR(pump_cpu, &cpus);
 		sched_setaffinity(0, sizeof(cpus), &cpus);
 	}
+}
+
+/* Focus Mode target-only heavy DSP post-pass:
+ * 1. Learn/EMA-update cached 2-RX steering vector h_S from clean target bursts.
+ * 2. Selective Baseband GFSK SIC: subtract strong decoded non-target ESB packet at 8 Msps and
+ *    re-run target demod on the residual.
+ * 3. Cached-steering 2-RX MMSE-IRC: when target still missing and h_S is valid for current rf_gen,
+ *    combine dual-RX streams with w = (R_I + sigma^2 I)^{-1} h_S before blind IRC fallback. */
+static int focus_heavy_post_pass(struct worker *w, const struct job *j,
+				 int64_t first, int64_t last,
+				 const cf *pass1_iq, int pass1_nsamp, int64_t pass1_out_start,
+				 const struct demod_outcome *out1)
+{
+	struct esb_pipe *p = w->p;
+	struct esb_focus_target focus;
+	struct esb_steering2 hs;
+	uint32_t cur_gen = 0;
+
+	if (!atomic_load_explicit(&p->focus_active, memory_order_acquire) || pass1_nsamp < 64)
+		return 0;
+	pipe_snapshot_focus(p, &focus, &hs, &cur_gen);
+	if (!focus.active)
+		return 0;
+
+	int recovered = 0;
+
+	/* 1. Learn cached steering vector h_S from clean target bursts (dual-RX only). */
+	if (p->view.dual_rx && out1->clean_target_s1 > out1->clean_target_s0 &&
+	    out1->non_target_hits == 0) {
+		int64_t ds_start = 0;
+		int nd = esb_ddc_extract_dual_streams(w->ddc, j->b.channel, first, last,
+						      j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
+						      w->iq2, w->iq_filt, WORKER_MAX_OUT, &ds_start);
+		int s0 = out1->clean_target_s0;
+		int s1 = out1->clean_target_s1;
+
+		if (nd >= 64 && s0 >= 0 && s1 <= nd && s1 - s0 >= 32) {
+			struct esb_steering2 upd = hs;
+
+			if (esb_steering_estimate(w->iq2 + s0, w->iq_filt + s0, s1 - s0, cur_gen, &upd)) {
+				pthread_mutex_lock(&p->meta_lock);
+				if (p->focus.active &&
+				    atomic_load_explicit(&p->rf_gen, memory_order_relaxed) == cur_gen)
+					p->focus_hs = upd;
+				pthread_mutex_unlock(&p->meta_lock);
+			}
+		}
+		return 0;
+	}
+
+	/* 2. Selective Baseband GFSK SIC when a strong non-target ESB packet decoded on target's burst. */
+	if (out1->target_hits == 0 && out1->have_sic_cand) {
+		struct esb_sic_info sinfo;
+
+		atomic_fetch_add_explicit(&p->sic_attempts, 1, memory_order_relaxed);
+		if (esb_demod_gfsk_sic(pass1_iq, pass1_nsamp, &out1->sic_pkt, out1->sic_sps,
+				       out1->sic_start, out1->sic_cfo_rad, w->iq_filt, &sinfo)) {
+			struct demod_outcome sic_out;
+
+			demod_and_scan(w, j, w->iq_filt, pass1_nsamp, pass1_out_start, &sic_out);
+			if (sic_out.target_hits > 0) {
+				atomic_fetch_add_explicit(&p->sic_recovered, (uint64_t)sic_out.target_hits,
+							  memory_order_relaxed);
+				recovered += sic_out.target_hits;
+			}
+		}
+	}
+
+	/* 3. Cached-steering 2-RX MMSE-IRC (R_I + sigma^2 I)^{-1} h_S when target still unrecovered. */
+	if (p->view.dual_rx && out1->target_hits == 0 && recovered == 0 &&
+	    hs.valid && hs.rf_gen == cur_gen) {
+		int64_t ds_start = 0;
+		int nd = esb_ddc_extract_dual_streams(w->ddc, j->b.channel, first, last,
+						      j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
+						      w->iq2, w->iq_filt, WORKER_MAX_OUT, &ds_start);
+
+		if (!esb_ddc_lapped(w->ddc) && nd >= 64) {
+			struct esb_irc_info minfo;
+			double sigma2 = j->b.floor > 0.0f ? (double)j->b.floor : 1e-6;
+
+			if (esb_ddc_mmse_irc_combine(w->ddc, w->iq2, w->iq_filt, nd, NULL, sigma2,
+						     &hs, w->iq2, &minfo) > 0 && minfo.applied) {
+				struct demod_outcome m_out;
+
+				atomic_fetch_add_explicit(&p->mmse_irc_used, 1, memory_order_relaxed);
+				atomic_fetch_add_explicit(&p->irc_attempts, 1, memory_order_relaxed);
+				int h2 = demod_and_scan(w, j, w->iq2, nd, ds_start, &m_out);
+
+				if (h2 > 0) {
+					atomic_fetch_add_explicit(&p->irc_recovered, (uint64_t)h2,
+								  memory_order_relaxed);
+					recovered += m_out.target_hits;
+				}
+			}
+		}
+	}
+	return recovered;
 }
 
 /* Selective Blind 2-RX Orthogonal-Complement IRC (w_perp) retry:
@@ -960,7 +1172,7 @@ static void maybe_irc_retry(struct worker *w, const struct job *j,
 	}
 
 	atomic_fetch_add_explicit(&p->irc_attempts, 1, memory_order_relaxed);
-	int hits2 = demod_and_scan(w, j, w->iq, n_irc, out_start);
+	int hits2 = demod_and_scan(w, j, w->iq, n_irc, out_start, NULL);
 
 	if (hits2 > 0)
 		atomic_fetch_add_explicit(&p->irc_recovered, (uint64_t)hits2, memory_order_relaxed);
@@ -988,9 +1200,12 @@ static void process_job(struct worker *w, const struct job *j)
 
 	if (esb_ddc_lapped(w->ddc))
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	int hits = demod_and_scan(w, j, w->iq, nsamp, out_start);
+	struct demod_outcome out1;
+	int hits = demod_and_scan(w, j, w->iq, nsamp, out_start, &out1);
+	int focus_rec = focus_heavy_post_pass(w, j, first, last, w->iq, nsamp, out_start, &out1);
 
-	maybe_irc_retry(w, j, first, last, hits, nsamp);
+	if (focus_rec == 0)
+		maybe_irc_retry(w, j, first, last, hits, nsamp);
 }
 
 static void process_job_pair(struct worker *w, const struct job *j0, const struct job *j1)
@@ -1017,10 +1232,11 @@ static void process_job_pair(struct worker *w, const struct job *j0, const struc
 			      j0->dc_i, j0->dc_q, j0->dc1_i, j0->dc1_q);
 	if (esb_ddc_lapped(w->ddc))
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	int hits0 = demod_and_scan(w, j0, w->iq, n0, os0);
+	struct demod_outcome out0, out1;
+	int hits0 = demod_and_scan(w, j0, w->iq, n0, os0, &out0);
 
 	maybe_irc_retry(w, j0, f0, l0, hits0, n0);
-	int hits1 = demod_and_scan(w, j1, w->iq2, n1, os1);
+	int hits1 = demod_and_scan(w, j1, w->iq2, n1, os1, &out1);
 
 	maybe_irc_retry(w, j1, f1, l1, hits1, n1);
 }
@@ -1096,7 +1312,8 @@ static void *worker_main(void *arg)
 			 * Fast+MRC, and MRC+MRC pairs, cutting worker DRAM bandwidth in half). */
 			int64_t len0 = j.b.last - j.b.first;
 
-			if (can_batch && len0 >= batch_min_len && p->q_hi_count > 0) {
+			if (can_batch && !atomic_load_explicit(&p->focus_active, memory_order_relaxed) &&
+			    len0 >= batch_min_len && p->q_hi_count > 0) {
 				int scan_n = p->q_hi_count < 32 ? p->q_hi_count : 32;
 
 				for (int k = 0; k < scan_n; k++) {
@@ -1847,7 +2064,9 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->duplicates = atomic_load(&p->duplicates);
 	out->chase1_repaired = atomic_load_explicit(&p->chase1_repaired, memory_order_relaxed);
 	out->chase2_repaired = atomic_load_explicit(&p->chase2_repaired, memory_order_relaxed);
+	out->chase3_repaired = atomic_load_explicit(&p->chase3_repaired, memory_order_relaxed);
 	out->preamble_rescued = atomic_load_explicit(&p->preamble_rescued, memory_order_relaxed);
+	out->focus_target_hits = atomic_load_explicit(&p->focus_target_hits, memory_order_relaxed);
 	out->located = atomic_load(&p->located);
 	out->clock_sets = atomic_load(&p->clock_sets);
 
@@ -1868,6 +2087,9 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->ddc_batched = atomic_load_explicit(&p->ddc_batched, memory_order_relaxed);
 	out->irc_attempts = atomic_load_explicit(&p->irc_attempts, memory_order_relaxed);
 	out->irc_recovered = atomic_load_explicit(&p->irc_recovered, memory_order_relaxed);
+	out->mmse_irc_used = atomic_load_explicit(&p->mmse_irc_used, memory_order_relaxed);
+	out->sic_attempts = atomic_load_explicit(&p->sic_attempts, memory_order_relaxed);
+	out->sic_recovered = atomic_load_explicit(&p->sic_recovered, memory_order_relaxed);
 	out->mlse_attempts = atomic_load_explicit(&p->mlse_attempts, memory_order_relaxed);
 	out->mlse_recovered = atomic_load_explicit(&p->mlse_recovered, memory_order_relaxed);
 
@@ -1945,7 +2167,10 @@ void esb_pipe_set_lo(struct esb_pipe *p, double lo_hz, int ch_min, int ch_max, i
 	p->pending_ch_max = ch_max;
 	p->pending_ch_strict = ch_strict;
 	p->pending_after_seq = after_seq;
+	/* Invalidate cached 2-RX steering vector h_S whenever LO changes! */
+	p->focus_hs.valid = 0;
 	pthread_mutex_unlock(&p->meta_lock);
+	atomic_fetch_add_explicit(&p->rf_gen, 1, memory_order_release);
 	atomic_fetch_add_explicit(&p->lo_gen, 1, memory_order_release);
 }
 
@@ -2052,4 +2277,51 @@ void esb_pipe_set_emit_events(struct esb_pipe *p, int enable)
 {
 	if (p)
 		atomic_store_explicit(&p->emit_events, enable ? 1 : 0, memory_order_relaxed);
+}
+
+void esb_pipe_set_focus(struct esb_pipe *p, const struct esb_focus_target *target)
+{
+	if (!p)
+		return;
+	pthread_mutex_lock(&p->meta_lock);
+	if (!target || !target->active) {
+		memset(&p->focus, 0, sizeof(p->focus));
+		memset(&p->focus_hs, 0, sizeof(p->focus_hs));
+		atomic_store_explicit(&p->focus_active, 0, memory_order_release);
+	} else {
+		int same = p->focus.active &&
+			   p->focus.addr_len == target->addr_len &&
+			   p->focus.prefix_bits == target->prefix_bits &&
+			   memcmp(p->focus.addr, target->addr, (size_t)target->addr_len) == 0;
+
+		p->focus = *target;
+		if (!same)
+			memset(&p->focus_hs, 0, sizeof(p->focus_hs));
+		atomic_store_explicit(&p->focus_active, 1, memory_order_release);
+		if (p->det && (target->ch_lo || target->ch_hi))
+			esb_detect_set_tracked(p->det, target->ch_lo, target->ch_hi);
+	}
+	pthread_mutex_unlock(&p->meta_lock);
+}
+
+void esb_pipe_set_open_db(struct esb_pipe *p, float open_db)
+{
+	if (p && p->det)
+		esb_detect_set_open_db(p->det, open_db);
+}
+
+int esb_pipe_focus_target_info(struct esb_pipe *p, const uint8_t *addr, int addr_len, int prefix_bits,
+			       uint64_t *ch_lo, uint64_t *ch_hi, int *rate_bps,
+			       enum esb_kind *kind, int *payload_len)
+{
+	if (!p || !p->trk)
+		return 0;
+	return esb_track_focus_info(p->trk, addr, addr_len, prefix_bits,
+				    ch_lo, ch_hi, rate_bps, kind, payload_len);
+}
+
+void esb_pipe_copy_devices_from(struct esb_pipe *dst, struct esb_pipe *src)
+{
+	if (dst && src && dst->trk && src->trk)
+		esb_track_clone_into(dst->trk, src->trk);
 }

@@ -31,6 +31,10 @@ th{color:var(--dim);font-weight:600}
 .dim{color:var(--dim)}
 .navlink{color:var(--dim);text-decoration:none;border:1px solid var(--bd);border-radius:4px;padding:2px 7px;font-size:12px}
 .navlink:hover{border-color:var(--acc);color:var(--fg)}
+.focus-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:8px;padding:7px 10px;border-radius:5px;background:#1b2230;border:1px solid var(--warn);font-size:12px}
+.focus-bar.hidden{display:none}
+.btn-lock{border-color:var(--acc);color:var(--acc);padding:2px 8px;font-size:11px}
+.btn-lock.locked{background:#3b2d0a;border-color:var(--warn);color:#fcd34d;font-weight:600}
 </style>
 </head>
 <body>
@@ -82,7 +86,19 @@ th{color:var(--dim);font-weight:600}
         </select>
       </label>
       <label><input type="checkbox" id="c-adapt"> Adaptive 320&#8594;160</label>
+      <label>Focus Mode
+        <select id="c-fmode">
+          <option value="auto">auto (narrow + 15s watchdog)</option>
+          <option value="narrow">narrow (pinned)</option>
+          <option value="wide">wide (160M + heavy DSP)</option>
+        </select>
+      </label>
       <button id="b-clear">Clear Devices</button>
+    </div>
+    <div id="focus-bar" class="focus-bar hidden">
+      <span class="pill warn" id="f-badge">FOCUS LOCKED</span>
+      <span id="f-info"></span>
+      <button id="b-funlock" class="btn-lock locked">Unlock</button>
     </div>
   </section>
 
@@ -96,9 +112,9 @@ th{color:var(--dim);font-weight:600}
     <div style="overflow-x:auto">
       <table>
         <thead>
-          <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>Last Len</th><th>Last Payload</th></tr>
+          <tr><th>Address</th><th>Kind</th><th>Rate</th><th>CRC</th><th>Hits</th><th>Channels</th><th>RSSI</th><th>CFO</th><th>Last Len</th><th>Last Payload</th><th>Focus</th></tr>
         </thead>
-        <tbody id="dev-body"><tr><td colspan="10" class="dim">No confirmed devices yet.</td></tr></tbody>
+        <tbody id="dev-body"><tr><td colspan="11" class="dim">No confirmed devices yet.</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -109,6 +125,7 @@ const chEls = [];
 const prevHits = new Map();
 let syncing = false;
 let polling = false;
+let focusState = { active: false, addr: '', prefix_bits: 40, mode: 'off' };
 
 (function buildGrid(){
   const g = $('ch-grid');
@@ -153,8 +170,31 @@ function renderStatus(s){
     if(['4,9','3,9','2,9','1,9','0,9','0,5'].includes(k)) $('c-gain').value = k;
   }
   if([320,160,80,40,20].includes(s.filter_mhz)) $('c-filter').value = String(s.filter_mhz);
+  focusState = s.focus || { active: false, addr: '', prefix_bits: 40, mode: 'off' };
+  const fbar = $('focus-bar');
+  if(focusState.active){
+    fbar.classList.remove('hidden');
+    if(['auto','narrow','wide'].includes(focusState.mode)) $('c-fmode').value = focusState.mode;
+    const sp = focusState.span_mhz >= 0 ? `span ${focusState.span_mhz} MHz` : 'discovering';
+    const tr = focusState.trim31 ? ' +trim31' : '';
+    $('f-info').textContent = `${focusState.addr}/${focusState.prefix_bits} · ${focusState.mode} (${focusState.profile}, ${sp}) · ${(focusState.lo_hz/1e6).toFixed(1)} MHz · ${focusState.filter_mhz}M${tr} @ ${focusState.rate_msps} Msps · MMSE-IRC ${focusState.mmse_irc_used||0} · SIC ${focusState.sic_recovered||0}/${focusState.sic_attempts||0} · Chase-3 ${focusState.chase3_repaired||0}`;
+  } else {
+    fbar.classList.add('hidden');
+  }
   syncing = false;
   renderDevices(s.devices || []);
+}
+
+function focusAddrMatch(devAddr, fState){
+  if(!fState || !fState.active || !fState.addr || !devAddr) return false;
+  const a = String(devAddr).replace(/:/g, '').toLowerCase();
+  const t = String(fState.addr).replace(/:/g, '').toLowerCase();
+  if(a.length !== t.length) return false;
+  if(fState.prefix_bits === 38 && a.length === 10){
+    if(a.slice(0, 8) !== t.slice(0, 8)) return false;
+    return (parseInt(a.slice(8), 16) & 0xfc) === (parseInt(t.slice(8), 16) & 0xfc);
+  }
+  return a === t;
 }
 
 function renderDevices(devs){
@@ -180,10 +220,16 @@ function renderDevices(devs){
   }
   if(!devs.length){
     prevHits.clear();
-    tb.innerHTML = '<tr><td colspan="10" class="dim">No confirmed devices yet.</td></tr>';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 11;
+    td.className = 'dim';
+    td.textContent = 'No confirmed devices yet.';
+    tr.appendChild(td);
+    tb.replaceChildren(tr);
     return;
   }
-  tb.innerHTML = '';
+  const frag = document.createDocumentFragment();
   devs.sort((a,b) => (b.hits||0) - (a.hits||0)).forEach(d => {
     const tr = document.createElement('tr');
     const cells = [
@@ -192,8 +238,23 @@ function renderDevices(devs){
       d.last_payload_len, d.last_payload || '—'
     ];
     cells.forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
-    tb.appendChild(tr);
+    const tdBtn = document.createElement('td');
+    const locked = focusAddrMatch(d.addr, focusState);
+    const btn = document.createElement('button');
+    btn.className = 'btn-lock' + (locked ? ' locked' : '');
+    btn.textContent = locked ? 'Unlock' : 'Weak-Signal Lock';
+    btn.onclick = () => {
+      if(locked){
+        postControl({focus_addr: '', focus_mode: 'off'});
+      } else {
+        postControl({focus_addr: d.addr, focus_prefix_bits: 40, focus_mode: $('c-fmode').value || 'auto'});
+      }
+    };
+    tdBtn.appendChild(btn);
+    tr.appendChild(tdBtn);
+    frag.appendChild(tr);
   });
+  tb.replaceChildren(frag);
 }
 
 async function postControl(obj){
@@ -210,6 +271,8 @@ $('c-gain').onchange = e => postControl({gain: e.target.value});
 $('c-band').onchange = e => postControl({band_mode: e.target.value});
 $('c-filter').onchange = e => postControl({filter_mhz: Number(e.target.value)});
 $('c-adapt').onchange = e => postControl({adaptive_filter: e.target.checked});
+$('c-fmode').onchange = e => { if(focusState.active) postControl({focus_mode: e.target.value}); };
+$('b-funlock').onclick = () => postControl({focus_addr: '', focus_mode: 'off'});
 $('b-clear').onclick = () => postControl({clear_devices: true});
 
 async function pollStatus(){

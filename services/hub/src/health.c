@@ -205,8 +205,9 @@ int health_parse_ota_status(const char *text)
 {
 	if (!text || !*text)
 		return 0;
-	char running[80] = "", staged[80] = "";
-	char second_loader[80] = "", loader_staged[80] = "", loader_booted[80] = "";
+	char running[80] = "", staged[80] = "", tried[80] = "";
+	char second_loader[80] = "", loader_staged[80] = "", loader_tried[80] = "", loader_booted[80] = "";
+	char ota_pending[16] = "", confirmed[16] = "";
 	const char *p = text;
 
 	while (*p) {
@@ -221,15 +222,33 @@ int health_parse_ota_status(const char *text)
 
 		copy_kv_line(line, "running=", running, sizeof(running));
 		copy_kv_line(line, "staged=", staged, sizeof(staged));
+		copy_kv_line(line, "tried=", tried, sizeof(tried));
 		copy_kv_line(line, "second_loader=", second_loader, sizeof(second_loader));
 		copy_kv_line(line, "loader_staged=", loader_staged, sizeof(loader_staged));
+		copy_kv_line(line, "loader_tried=", loader_tried, sizeof(loader_tried));
 		copy_kv_line(line, "loader_booted=", loader_booted, sizeof(loader_booted));
+		copy_kv_line(line, "ota_pending=", ota_pending, sizeof(ota_pending));
+		copy_kv_line(line, "confirmed=", confirmed, sizeof(confirmed));
 
 		if (!nl)
 			break;
 		p = nl + 1;
 	}
 
+	if (strcmp(confirmed, "1") == 0)
+		return 0;
+	if (ota_pending[0] != '\0')
+		return strcmp(ota_pending, "1") == 0 ? 1 : 0;
+
+	/* Read-only status-ro fields (without explicit ota_pending line). */
+	if (tried[0] != '\0' && strcmp(running, tried) == 0)
+		return 1;
+	if (loader_tried[0] != '\0' && strcmp(loader_booted, loader_tried) == 0 &&
+	    (second_loader[0] == '\0' || strcmp(second_loader, "unsupported") == 0 ||
+	     strcmp(second_loader, loader_tried) == 0))
+		return 1;
+
+	/* Legacy status fields (staged/loader_staged). */
 	int has_root = staged[0] != '\0';
 	int has_loader = loader_staged[0] != '\0';
 

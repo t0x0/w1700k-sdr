@@ -6,6 +6,7 @@
 # environment). init/flash --ssh drives this.
 #
 #   system-update status                what runs, what is staged, what the loader made of it
+#   system-update status-ro             read-only status from ubi0/env/tmpfs (never opens /durable)
 #   system-update stage [--no-rollback] IMAGE SHA256
 #                                       leave IMAGE (a SquashFS root, e.g. in /work) for the
 #                                       loader, with the running root beside it to go back to
@@ -31,6 +32,7 @@
 set -eu
 . /etc/w1700k/storage.conf
 STAGED=/durable/update
+CONFIRMED_MARKER=${W1700K_OTA_CONFIRMED:-/run/w1700k-ota-confirmed}
 MARK='staged-update 1'		# in the description of a loader that applies updates
 SECOND_MARK='second-loader 1'	# and of one that starts a second loader from `loader-b`
 SECOND_KIND='W1700K SDR second ARM loader'	# the description of such a second loader
@@ -139,6 +141,48 @@ status)
 	echo "loader_booted=$(loader_note loader_booted)"
 	echo "loader_failed=$(loader_note loader_failed)"
 	;;
+status-ro)
+	now=$(running)
+	boot=ram
+	if installed; then boot=installed; fi
+	loader=serial-only
+	if loader_applies; then loader=applies; fi
+	tried=$(loader_note update_tried)
+	failed=$(loader_note update_failed)
+	ltried=$(loader_note loader_tried)
+	lbooted=$(loader_note loader_booted)
+	lfailed=$(loader_note loader_failed)
+	if loader_starts_second; then
+		sec=$(second_loader)
+	else
+		sec=unsupported
+	fi
+	confirmed=0
+	if [ -n "$CONFIRMED_MARKER" ] && [ -e "$CONFIRMED_MARKER" ]; then
+		confirmed=1
+	fi
+	pending=0
+	if [ "$boot" = installed ] && [ "$confirmed" = 0 ]; then
+		if [ -n "$tried" ] && [ "$tried" = "$now" ]; then
+			pending=1
+		elif [ -n "$ltried" ] && [ "$ltried" = "$lbooted" ]; then
+			if [ -z "$sec" ] || [ "$sec" = unsupported ] || [ "$sec" = "$ltried" ]; then
+				pending=1
+			fi
+		fi
+	fi
+	echo "running=$now"
+	echo "boot=$boot"
+	echo "loader=$loader"
+	echo "tried=$tried"
+	echo "failed=$failed"
+	echo "second_loader=$sec"
+	echo "loader_tried=$ltried"
+	echo "loader_booted=$lbooted"
+	echo "loader_failed=$lfailed"
+	echo "confirmed=$confirmed"
+	echo "ota_pending=$pending"
+	;;
 stage)
 	no_rollback=0
 	shift
@@ -245,6 +289,9 @@ confirm)
 		[ "$(second_loader)" = "$loader" ] || fail "loader-b does not hold the staged loader $loader"
 	fi
 	forget
+	if [ -n "$CONFIRMED_MARKER" ]; then
+		touch "$CONFIRMED_MARKER" 2>/dev/null || :
+	fi
 	echo "system-update: settled on root $now${loader:+ and loader $loader}"
 	;;
 cancel)
@@ -254,7 +301,7 @@ cancel)
 	echo "system-update: nothing is staged"
 	;;
 *)
-	echo "usage: system-update status | stage [--no-rollback] IMAGE SHA256 | stage-loader IMAGE SHA256 | confirm | cancel" >&2
+	echo "usage: system-update status | status-ro | stage [--no-rollback] IMAGE SHA256 | stage-loader IMAGE SHA256 | confirm | cancel" >&2
 	exit 2
 	;;
 esac

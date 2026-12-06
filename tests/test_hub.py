@@ -776,6 +776,7 @@ class HubServerTest(unittest.TestCase):
 
         ota_state = self.tmp / 'ota-pending'
         ota_state.write_text('1\n')
+        ota_confirmed = self.tmp / 'ota-confirmed'
         ota_log = self.tmp / 'ota.log'
         ota_log.write_text('')
         ota_sc = self.tmp / 'system-update'
@@ -783,14 +784,15 @@ class HubServerTest(unittest.TestCase):
             '#!/bin/sh\n'
             f'echo "$*" >> "{ota_log}"\n'
             'case "$1" in\n'
-            '  status)\n'
-            f'    if [ "$(cat "{ota_state}")" = "1" ]; then\n'
-            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\nstaged=deadbeef\\nprevious=01234567\\n"\n'
+            '  status-ro)\n'
+            f'    if [ ! -e "{ota_confirmed}" ] && [ "$(cat "{ota_state}")" = "1" ]; then\n'
+            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\ntried=deadbeef\\nconfirmed=0\\nota_pending=1\\n"\n'
             '    else\n'
-            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\nstaged=\\nprevious=\\n"\n'
+            '      printf "running=deadbeef\\nboot=installed\\nloader=applies\\ntried=deadbeef\\nconfirmed=1\\nota_pending=0\\n"\n'
             '    fi ;;\n'
             '  confirm)\n'
             f'    echo 0 > "{ota_state}"\n'
+            f'    : > "{ota_confirmed}"\n'
             '    echo "system-update: settled on root deadbeef" ;;\n'
             '  *) exit 2 ;;\n'
             'esac\n'
@@ -806,11 +808,12 @@ class HubServerTest(unittest.TestCase):
             '--board-file', str(boardf),
             '--uptime-file', str(upf),
             '--ota-script', str(ota_sc),
+            '--ota-confirmed-file', str(ota_confirmed),
             '--durable-lock', str(self.tmp / 'no-lock'),
             '--ota-poll-ms', '200',
         ])
 
-        # Wait briefly for async startup system-update status probe to complete
+        # Wait briefly for async startup system-update status-ro probe to complete
         sys_obj = None
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -859,8 +862,14 @@ class HubServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(json.loads(raw)['system']['ota_pending'])
 
+        # Verify hubd strictly uses read-only status-ro (NEVER status)
+        calls_log = ota_log.read_text().splitlines()
+        self.assertIn('status-ro', calls_log)
+        self.assertNotIn('status', calls_log)
+        self.assertTrue(ota_confirmed.exists())
+
         # Repeating confirm when ota_pending == False is guarded with 409 Conflict
-        confirm_calls_before = ota_log.read_text().splitlines().count('confirm')
+        confirm_calls_before = calls_log.count('confirm')
         code, raw = req('POST', '/api/ota/confirm')
         self.assertEqual(code, 409, raw)
         self.assertFalse(json.loads(raw)['ok'])
@@ -900,16 +909,17 @@ class HubServerTest(unittest.TestCase):
         bad_board.write_text('<script>alert(1)</script>\n')
         slow_ota = self.tmp / 'slow-system-update'
         slow_state = self.tmp / 'slow-ota-pending'
+        slow_confirmed = self.tmp / 'slow-ota-confirmed'
         slow_state.write_text('1\n')
         slow_ota.write_text(
             '#!/bin/sh\n'
             'case "$1" in\n'
-            '  status)\n'
+            '  status-ro)\n'
             '    sleep 0.4\n'
-            f'    if [ "$(cat "{slow_state}")" = "1" ]; then\n'
-            '      printf "running=cafebabe\\nstaged=cafebabe\\n"\n'
+            f'    if [ ! -e "{slow_confirmed}" ] && [ "$(cat "{slow_state}")" = "1" ]; then\n'
+            '      printf "running=cafebabe\\ntried=cafebabe\\nconfirmed=0\\nota_pending=1\\n"\n'
             '    else\n'
-            '      printf "running=cafebabe\\nstaged=\\n"\n'
+            '      printf "running=cafebabe\\ntried=cafebabe\\nconfirmed=1\\nota_pending=0\\n"\n'
             '    fi ;;\n'
             '  confirm)\n'
             f'    echo 0 > "{slow_state}"\n'
@@ -923,10 +933,11 @@ class HubServerTest(unittest.TestCase):
             '--hwmon-dir', str(hwmon),
             '--board-file', str(bad_board),
             '--ota-script', str(slow_ota),
+            '--ota-confirmed-file', str(slow_confirmed),
             '--durable-lock', str(self.tmp / 'no-lock-2'),
             '--ota-poll-ms', '5000',
         ])
-        # Immediately while slow `system-update status` is sleeping 0.4s, GET /api/services MUST NOT block
+        # Immediately while slow `system-update status-ro` is sleeping 0.4s, GET /api/services MUST NOT block
         t0 = time.monotonic()
         code, raw = req2('GET', '/api/services')
         dt = time.monotonic() - t0

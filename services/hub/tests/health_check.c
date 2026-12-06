@@ -146,6 +146,80 @@ static void test_ota_status_parser(void)
 
 	assert(health_parse_ota_status(both_pending) == 1);
 
+	/* Read-only status-ro outputs (zero /durable access). */
+	const char *ro_clean =
+		"running=aaaa1111\n"
+		"boot=installed\n"
+		"loader=applies\n"
+		"tried=\n"
+		"failed=\n"
+		"second_loader=\n"
+		"loader_tried=\n"
+		"loader_booted=\n"
+		"loader_failed=\n"
+		"confirmed=0\n"
+		"ota_pending=0\n";
+
+	assert(health_parse_ota_status(ro_clean) == 0);
+
+	const char *ro_pending_root =
+		"running=bbbb2222\n"
+		"boot=installed\n"
+		"tried=bbbb2222\n"
+		"confirmed=0\n"
+		"ota_pending=1\n";
+
+	assert(health_parse_ota_status(ro_pending_root) == 1);
+
+	const char *ro_confirmed_root =
+		"running=bbbb2222\n"
+		"boot=installed\n"
+		"tried=bbbb2222\n"
+		"confirmed=1\n"
+		"ota_pending=0\n";
+
+	assert(health_parse_ota_status(ro_confirmed_root) == 0);
+
+	const char *ro_confirmed_overrides_pending =
+		"running=bbbb2222\n"
+		"tried=bbbb2222\n"
+		"confirmed=1\n"
+		"ota_pending=1\n";
+
+	assert(health_parse_ota_status(ro_confirmed_overrides_pending) == 0);
+
+	const char *ro_tried_match_no_flag =
+		"running=bbbb2222\n"
+		"tried=bbbb2222\n";
+
+	assert(health_parse_ota_status(ro_tried_match_no_flag) == 1);
+
+	const char *ro_tried_mismatch =
+		"running=aaaa1111\n"
+		"tried=bbbb2222\n";
+
+	assert(health_parse_ota_status(ro_tried_mismatch) == 0);
+
+	const char *ro_loader_pending =
+		"running=aaaa1111\n"
+		"tried=\n"
+		"second_loader=cccc3333\n"
+		"loader_tried=cccc3333\n"
+		"loader_booted=cccc3333\n"
+		"confirmed=0\n";
+
+	assert(health_parse_ota_status(ro_loader_pending) == 1);
+
+	const char *ro_loader_not_booted =
+		"running=aaaa1111\n"
+		"tried=\n"
+		"second_loader=cccc3333\n"
+		"loader_tried=cccc3333\n"
+		"loader_booted=\n"
+		"confirmed=0\n";
+
+	assert(health_parse_ota_status(ro_loader_not_booted) == 0);
+
 	assert(health_parse_ota_status("") == 0);
 	assert(health_parse_ota_status(NULL) == 0);
 }

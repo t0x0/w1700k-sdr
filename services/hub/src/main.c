@@ -105,6 +105,7 @@ struct hub_cfg {
 	const char *gps_script;
 	const char *efr32_script;
 	const char *ota_script;
+	const char *ota_confirmed_file;
 	const char *durable_lock;
 	const char *conf_dir;
 	const char *overrides_script;
@@ -881,6 +882,18 @@ static void job_append_agg(struct action_job *j, const char *svc_id, const char 
 	j->agg_used = sb.len;
 }
 
+static void touch_ota_confirmed(const struct hub_server *h)
+{
+	const char *path = h->cfg.ota_confirmed_file;
+
+	if (!path || !path[0])
+		return;
+	int fd = open(path, O_WRONLY | O_CREAT | O_NOCTTY | O_CLOEXEC, 0644);
+
+	if (fd >= 0)
+		close(fd);
+}
+
 static void job_finish(struct hub_server *h)
 {
 	struct action_job *j = &h->job;
@@ -888,8 +901,16 @@ static void job_finish(struct hub_server *h)
 
 	j->active = 0;
 	if (j->is_ota) {
-		if (j->any_fail == 0)
+		int already_settled = (j->any_fail != 0 &&
+				       strstr(j->step_out, "nothing is staged") != NULL);
+
+		if (j->any_fail == 0 || already_settled) {
 			h->health.ota_pending = 0;
+			h->health.ota_known = 1;
+			touch_ota_confirmed(h);
+		}
+		if (already_settled)
+			j->any_fail = 0;
 		h->ota_probe.next_probe_ms = 0;
 	}
 	if (cidx < 0 || cidx >= HTTP_CLIENTS_MAX || h->clients[cidx].fd < 0)
@@ -1348,6 +1369,13 @@ static void ota_probe_tick(struct hub_server *h, uint64_t now)
 	}
 	if (h->job.active || now < p->next_probe_ms)
 		return;
+	if (h->cfg.ota_confirmed_file && h->cfg.ota_confirmed_file[0] &&
+	    access(h->cfg.ota_confirmed_file, F_OK) == 0) {
+		h->health.ota_pending = 0;
+		h->health.ota_known = 1;
+		p->next_probe_ms = now + h->cfg.ota_poll_idle_ms;
+		return;
+	}
 	if (h->cfg.durable_lock && h->cfg.durable_lock[0] &&
 	    access(h->cfg.durable_lock, F_OK) == 0) {
 		p->next_probe_ms = now + 2000u;
@@ -1390,7 +1418,8 @@ static void ota_probe_tick(struct hub_server *h, uint64_t now)
 			close(pfd[0]);
 		if (pfd[1] > 2)
 			close(pfd[1]);
-		char *argv[3] = { (char *)h->cfg.ota_script, "status", NULL };
+		/* Strictly read-only status-ro: NEVER opens /durable or writes NAND. */
+		char *argv[3] = { (char *)h->cfg.ota_script, "status-ro", NULL };
 
 		execv(h->cfg.ota_script, argv);
 		_exit(127);
@@ -2780,8 +2809,7 @@ static void handle_config_route(struct hub_server *h, int cidx, const char *meth
 			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 			return;
 		}
-		if (h->ota_probe.active ||
-		    (h->cfg.durable_lock && h->cfg.durable_lock[0] && access(h->cfg.durable_lock, F_OK) == 0)) {
+		if (h->cfg.durable_lock && h->cfg.durable_lock[0] && access(h->cfg.durable_lock, F_OK) == 0) {
 			const char *err = "{\"ok\":false,\"error\":\"durable storage is busy, retry shortly\"}\n";
 
 			set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
@@ -3722,7 +3750,7 @@ static int usage(void)
 {
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
-		"       [--ota-script PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
+		"       [--ota-script PATH] [--ota-confirmed-file PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
 		"       [--conf-dir DIR] [--overrides-script PATH] [--logs-dir DIR]\n"
 		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
 		"       [--board-file FILE] [--uptime-file FILE]\n"
@@ -3770,6 +3798,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->efr32_script = v;
 		} else if (!strcmp(a, "--ota-script")) {
 			c->ota_script = v;
+		} else if (!strcmp(a, "--ota-confirmed-file")) {
+			c->ota_confirmed_file = v;
 		} else if (!strcmp(a, "--durable-lock")) {
 			c->durable_lock = v;
 		} else if (!strcmp(a, "--conf-dir")) {
@@ -3923,6 +3953,7 @@ int main(int argc, char **argv)
 		.gps_script = "/usr/sbin/w1700k-gps",
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.ota_script = "/usr/sbin/system-update",
+		.ota_confirmed_file = "/run/w1700k-ota-confirmed",
 		.durable_lock = "/run/durable.lock",
 		.conf_dir = "/etc/w1700k",
 		.overrides_script = "/usr/sbin/w1700k-overrides",
@@ -4044,6 +4075,10 @@ int main(int argc, char **argv)
 	};
 
 	health_paths_defaults(&h->cfg.health);
+	const char *env_confirmed = getenv("W1700K_OTA_CONFIRMED");
+
+	if (env_confirmed && env_confirmed[0])
+		h->cfg.ota_confirmed_file = env_confirmed;
 	if (parse_args(argc, argv, &h->cfg)) {
 		free(h);
 		return usage();

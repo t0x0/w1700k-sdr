@@ -56,7 +56,7 @@ struct sys_health {
 	int have_uptime;
 	uint64_t uptime_s;		/* integer uptime seconds */
 	int ota_pending;		/* 1 iff unconfirmed OTA is booted & confirmable */
-	int ota_known;			/* 1 after at least one clean system-update status probe */
+	int ota_known;			/* 1 after at least one clean system-update status-ro probe */
 };
 
 void health_paths_defaults(struct health_paths *p);

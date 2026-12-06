@@ -32,6 +32,5 @@ insmod /lib/modules/w1700k_sdr.ko || {
 # Root's login keys: the one built into this root, if any, and the paperclip key's slot as the
 # loader handed it over. The reset button is watched from inittab (w1700k-keyslot serve).
 /usr/sbin/w1700k-keyslot boot || status=W1700K_BOOT_DEGRADED
-[ -x /usr/sbin/w1700k-overrides ] && /usr/sbin/w1700k-overrides restore >/dev/null 2>&1 || :
 /etc/init.d/S50dropbear start || status=W1700K_BOOT_DEGRADED
 echo "$status"

@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Persist and restore opt-in per-service runtime overrides in /durable/overrides/.
+# Strictly operator-triggered (never called automatically during boot, so NAND
+# stays untouched until an explicit user action opens /durable).
 #
 #   w1700k-overrides save <service> <file>   atomically save validated override.conf to /durable
 #   w1700k-overrides clear <service>         remove saved override from /durable

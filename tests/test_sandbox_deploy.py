@@ -100,6 +100,9 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
     def test_verify_ownership_strict_column_and_all_types_and_nonempty(self):
         good_listing = (
             'Parallel unsquashfs: Using 4 processors\n'
+            'created 7 files\n'
+            'symlink warning: ignored\n'
+            'done\n'
             'drwxr-xr-x root/root 100 2026-01-01 00:00 squashfs-root\n'
             '-rw------- root/root 104 2026-01-01 00:00 squashfs-root/root/.ssh/authorized_keys\n'
             'lrwxrwxrwx root/root   7 2026-01-01 00:00 squashfs-root/bin/sh -> busybox\n'
@@ -111,8 +114,8 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         with mock.patch.object(sd.subprocess, 'check_output', return_value=good_listing):
             self.assertEqual(sd.verify_squashfs_ownership(Path('/bin/unsquashfs'), Path('a.sq')), 7)
 
-        # Empty output must fail (no silent pass)
-        with mock.patch.object(sd.subprocess, 'check_output', return_value='Parallel unsquashfs\n'):
+        # Output containing only lowercase banner lines (no 10-char mode column) must fail as empty
+        with mock.patch.object(sd.subprocess, 'check_output', return_value='Parallel unsquashfs\ndone\ncreated 0 files\n'):
             with self.assertRaisesRegex(SystemExit, 'returned no filesystem entries'):
                 sd.verify_squashfs_ownership(Path('/bin/unsquashfs'), Path('a.sq'))
 
@@ -153,10 +156,7 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'differs from provisioned backup'):
                 sd.verify_squashfs_provisioned(Path('/bin/unsquashfs'), Path('a.sq'), self.prov)
 
-        # Fallback when `unsquashfs -cat` is unsupported
-        def fake_no_cat(cmd, capture_output=True):
-            return subprocess.CompletedProcess(cmd, 1, stdout=b'', stderr=b'unsquashfs: invalid option -cat')
-
+        # Fallback when `unsquashfs -cat` is unsupported (both 'invalid option' and 'SYNTAX:' forms)
         def fake_extract(cmd, stdout=None):
             dest = Path(cmd[cmd.index('-d') + 1])
             rel = cmd[-1]
@@ -164,9 +164,11 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(self.auth_bytes if 'authorized_keys' in rel else self.net_bytes)
 
-        with mock.patch.object(sd.subprocess, 'run', side_effect=fake_no_cat), \
-                mock.patch.object(sd.subprocess, 'check_call', side_effect=fake_extract):
-            sd.verify_squashfs_provisioned(Path('/bin/unsquashfs'), Path('a.sq'), self.prov)
+        for err_msg in (b'unsquashfs: invalid option -cat', b'SYNTAX: unsquashfs [options] filesystem'):
+            with mock.patch.object(sd.subprocess, 'run',
+                                   return_value=subprocess.CompletedProcess([], 1, stdout=b'', stderr=err_msg)), \
+                    mock.patch.object(sd.subprocess, 'check_call', side_effect=fake_extract):
+                sd.verify_squashfs_provisioned(Path('/bin/unsquashfs'), Path('a.sq'), self.prov)
 
     @unittest.skipUnless(os.name == 'posix', 'pack is POSIX-only')
     def test_pack_is_atomic_and_preserves_previous_image_on_gate_failure(self):
@@ -196,10 +198,28 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
         self.assertNotIn(b'\r', inittab)
         self.assertNotIn(b'w1700k-tx', inittab)
 
-    def test_pack_refuses_non_posix(self):
+    def test_pack_and_bootstrap_refuse_non_posix_and_case_insensitive_macos(self):
         with mock.patch.object(sd.os, 'name', 'nt'):
             with self.assertRaisesRegex(SystemExit, 'requires POSIX'):
                 sd.cmd_pack(self.scratch, with_tx=False)
+            with self.assertRaisesRegex(SystemExit, 'requires POSIX'):
+                sd.cmd_bootstrap(self.scratch, self.tmp / 'base.squashfs')
+
+        sq_dir = self.scratch / 'sqtools'
+        sq_dir.mkdir(parents=True)
+        for tool_name in ('mksquashfs', 'unsquashfs'):
+            (sq_dir / tool_name).write_text('#!/bin/sh\n', encoding='utf-8')
+        base = self.tmp / 'base.squashfs'
+        base.write_bytes(b'hsqs')
+
+        with mock.patch.object(sd.os, 'name', 'posix'), \
+                mock.patch.object(sd.sys, 'platform', 'darwin'), \
+                mock.patch.object(sd, '_is_case_sensitive', return_value=False), \
+                mock.patch.object(sd, 'verify_squashfs_ownership', return_value=5):
+            with self.assertRaisesRegex(SystemExit, 'case-insensitive macOS filesystem'):
+                sd.cmd_pack(self.scratch, with_tx=False)
+            with self.assertRaisesRegex(SystemExit, 'case-insensitive macOS filesystem'):
+                sd.cmd_bootstrap(self.scratch, base)
 
     def test_pack_firmware_writes_lf_manifest(self):
         fake_root = self.tmp / 'repo'

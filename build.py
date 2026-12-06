@@ -319,7 +319,7 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
         command.append('-t')
     if userns_keep_id:
         command += ['--userns=keep-id']
-    elif posix_user is not None:                # what it writes back is then the user's, not root's
+    if posix_user is not None:                  # what it writes back is then the user's, not root's
         command += ['--user', posix_user, '-e', 'USER=build']
     forwarded = ('JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
                  'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH')
@@ -329,8 +329,9 @@ def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx
     # Only forward host CC/CXX into the Linux container when on Linux and not a host-only path.
     if platform.system() == 'Linux':
         for name in ('CC', 'CXX'):
-            val = os.environ.get(name)
-            if val and not os.path.isabs(val.split()[0]):
+            val = os.environ.get(name, '')
+            parts = val.split()
+            if parts and not os.path.isabs(parts[0]):
                 command += ['-e', name]
     command += [image_tag(), 'python3', f'{INSIDE_SOURCE}/build.py', '--inside']
     if jobs:
@@ -351,11 +352,8 @@ def in_container(targets, jobs, with_tx=False):
         print(f'build.py: making the build image {tag} (once per Dockerfile)', flush=True)
         if subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE), str(DOCKERFILE.parent)]).returncode:
             raise Failed('the build image could not be made')
-    if _is_rootless_podman(tool):
-        user, keep_id = None, True
-    else:
-        user = f'{os.getuid()}:{os.getgid()}' if hasattr(os, 'getuid') and platform.system() == 'Linux' else None
-        keep_id = False
+    user = f'{os.getuid()}:{os.getgid()}' if hasattr(os, 'getuid') and platform.system() == 'Linux' else None
+    keep_id = _is_rootless_podman(tool)
     command = container_command(tool, targets, jobs, sys.stdout.isatty(), user,
                                 with_tx=with_tx, userns_keep_id=keep_id)
     if subprocess.run(command).returncode:

@@ -567,10 +567,18 @@ class CrossPlatformPortabilityTest(unittest.TestCase):
             self.assertNotIn('CXX', cmd)
 
             with mock.patch.object(build.platform, 'system', return_value='Linux'):
-                cmd_lin = build.container_command('podman', ['host'], None, False, userns_keep_id=True)
+                cmd_lin = build.container_command('podman', ['host'], None, False,
+                                                  posix_user='1001:1001', userns_keep_id=True)
             self.assertIn('--userns=keep-id', cmd_lin)
-            self.assertNotIn('--user', cmd_lin)
+            self.assertEqual(cmd_lin[cmd_lin.index('--user') + 1], '1001:1001')
             self.assertNotIn('CXX', cmd_lin)
+
+        # Whitespace-only CC/CXX must not crash container_command
+        with mock.patch.dict(os.environ, {'CC': '   ', 'CXX': '\t\n'}, clear=False), \
+                mock.patch.object(build.platform, 'system', return_value='Linux'):
+            cmd_ws = build.container_command('docker', ['host'], None, False)
+        self.assertNotIn('CC', cmd_ws)
+        self.assertNotIn('CXX', cmd_ws)
 
     @unittest.skipUnless(os.name == 'posix', 'stand-in is a shell script')
     def test_distclean_checks_volume_rm_and_engine_env(self):

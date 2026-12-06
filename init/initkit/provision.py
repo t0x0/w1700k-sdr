@@ -132,9 +132,11 @@ def _ensure_container_image(tool):
 
 def _container_user_args(tool=None):
     if hasattr(os, 'getuid') and sys.platform == 'linux':
+        args = []
         if tool and os.getuid() != 0 and 'podman' in Path(tool).name.lower():
-            return ['--userns=keep-id']
-        return ['--user', f'{os.getuid()}:{os.getgid()}']
+            args.append('--userns=keep-id')
+        args += ['--user', f'{os.getuid()}:{os.getgid()}']
+        return args
     return []
 
 

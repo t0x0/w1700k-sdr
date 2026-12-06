@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOTFS_LIMIT = 7_618_560
-POSIX_ENTRY_TYPES = ('d', '-', 'l', 'c', 'b', 'p', 's')
+SQUASHFS_ENTRY_RE = re.compile(r'^[dlcbps-][rwxstST-]{9}\s+(\S+)\s+')
 PROVISIONED_FILES = (
     ('root/.ssh/authorized_keys', 'authorized_keys', 0o600),
     ('etc/w1700k/network.conf', 'network.conf', 0o644),
@@ -165,11 +166,11 @@ def verify_squashfs_ownership(unsq, img):
     entries = 0
     bad_own = []
     for line in listing.splitlines():
-        if not line.startswith(POSIX_ENTRY_TYPES):
+        m = SQUASHFS_ENTRY_RE.match(line)
+        if not m:
             continue
         entries += 1
-        parts = line.split()
-        if len(parts) < 2 or parts[1] != 'root/root':
+        if m.group(1) != 'root/root':
             bad_own.append(line)
     if entries == 0:
         raise SystemExit(f'SAFETY ABORT: {unsq} -ll returned no filesystem entries for {img}')
@@ -184,7 +185,8 @@ def _read_squashfs_file(unsq, img, rel_path):
     if res.returncode == 0:
         return res.stdout
     err = res.stderr.decode('utf-8', errors='replace')
-    if 'invalid option' in err.lower() or 'unrecognized option' in err.lower() or 'unknown option' in err.lower():
+    err_low = err.lower()
+    if any(tok in err_low for tok in ('invalid option', 'unrecognized option', 'unknown option', 'syntax:')):
         with tempfile.TemporaryDirectory(prefix='w1700k-verify-') as td:
             dest = Path(td) / 'root'
             subprocess.check_call(
@@ -196,6 +198,27 @@ def _read_squashfs_file(unsq, img, rel_path):
                 raise SystemExit(f'SAFETY ABORT: {rel_path} missing inside SquashFS {img}')
             return extracted.read_bytes()
     raise SystemExit(f'SAFETY ABORT: could not read {rel_path} from SquashFS {img}: {err.strip()}')
+
+
+def _is_case_sensitive(directory):
+    """True when `directory` resides on a case-sensitive filesystem."""
+    directory = Path(directory)
+    with tempfile.TemporaryDirectory(prefix='.w1700k-case-', dir=directory) as td:
+        lower = Path(td) / 'probe'
+        upper = Path(td) / 'PROBE'
+        lower.write_bytes(b'')
+        return not upper.exists()
+
+
+def _require_posix_rootfs_host(directory, action):
+    """Refuse Windows NTFS and case-insensitive macOS APFS for Linux rootfs unpack/pack."""
+    if os.name != 'posix':
+        raise SystemExit(f'SAFETY ABORT: SquashFS {action} requires POSIX (Linux/macOS or WSL/container)')
+    if sys.platform == 'darwin' and not _is_case_sensitive(directory):
+        raise SystemExit(
+            f'SAFETY ABORT: cannot safely {action} a Linux rootfs on a case-insensitive macOS filesystem; '
+            'use a case-sensitive APFS volume or Linux container'
+        )
 
 
 def verify_squashfs_provisioned(unsq, img, prov):
@@ -248,18 +271,19 @@ def cmd_build(names, with_tx=False):
 
 def cmd_bootstrap(scratch, base_rootfs):
     """Bootstrap scratch/rootfs_new_unit and provision/ backups from a known-good provisioned SquashFS."""
+    scratch = Path(scratch)
     if os.name != 'posix':
-        raise SystemExit('SAFETY ABORT: SquashFS bootstrap/pack requires POSIX (Linux/macOS or WSL/container)')
+        raise SystemExit('SAFETY ABORT: SquashFS bootstrap requires POSIX (Linux/macOS or WSL/container)')
     base_rootfs = Path(base_rootfs)
     if not base_rootfs.is_file():
         raise SystemExit(f'Missing base rootfs image: {base_rootfs}')
     unsq = _find_squashfs_tool(scratch, 'unsquashfs')
     verify_squashfs_ownership(unsq, base_rootfs)
 
-    scratch = Path(scratch)
     unit_dir = scratch / 'rootfs_new_unit'
     prov = scratch / 'provision'
     prov.mkdir(parents=True, exist_ok=True)
+    _require_posix_rootfs_host(scratch, 'bootstrap')
     with tempfile.TemporaryDirectory(prefix='.bootstrap-', dir=scratch) as td:
         staging = Path(td) / 'rootfs_new_unit'
         subprocess.check_call(
@@ -298,6 +322,7 @@ def cmd_pack(scratch, with_tx=False):
     for req in (unit_dir, prov / 'authorized_keys', prov / 'network.conf'):
         if not req.exists():
             raise SystemExit(f'Missing required sandbox asset: {req}')
+    _require_posix_rootfs_host(unit_dir, 'pack')
 
     # Copy built radio firmware set (if firmware/build/firmware.json exists)
     pack_firmware(unit_dir)

@@ -173,6 +173,23 @@ def pack_raw14(scene):
     return words.astype('<u4').tobytes()
 
 
+def pack_raw14_dual(p0, p1):
+    """Pack dual-RX complex float paths into 128-bit interleaved beats (1024 time samples/slice/path)."""
+    n_slices = min(len(p0), len(p1)) // 1024
+    n = n_slices * 1024
+    s0, s1 = p0[:n], p1[:n]
+    w0 = (((np.clip(np.rint(s0.real * 8191.0), -8192, 8191).astype(np.int32) & 0x3FFF).astype(np.uint32) << 16)
+          | (np.clip(np.rint(s0.imag * 8191.0), -8192, 8191).astype(np.int32) & 0x3FFF).astype(np.uint32))
+    w1 = (((np.clip(np.rint(s1.real * 8191.0), -8192, 8191).astype(np.int32) & 0x3FFF).astype(np.uint32) << 16)
+          | (np.clip(np.rint(s1.imag * 8191.0), -8192, 8191).astype(np.int32) & 0x3FFF).astype(np.uint32))
+    beats = np.empty((n // 2, 4), dtype='<u4')
+    beats[:, 0] = w0[0::2]
+    beats[:, 1] = w0[1::2]
+    beats[:, 2] = w1[0::2]
+    beats[:, 3] = w1[1::2]
+    return beats.tobytes()
+
+
 def pack_ci16(scene):
     n_slices = len(scene) // 2048
     s = scene[:n_slices * 2048]
@@ -473,6 +490,33 @@ int main(void)
                 str(ESB_SRC / 'esb_demod.c'),
                 str(ESB_SRC / 'esb_proto.c'),
                 str(ESB_SRC / 'esb_track.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and ('libasan' in comp.stderr or 'Wstack-usage' in comp.stderr):
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=') and x != '-fno-sanitize-recover=all'
+                       and not x.startswith('-Wstack-usage=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL PASS', run.stdout)
+
+    def test_c_irc_and_fir64_asan(self):
+        """Compile and run tests/esb_irc_check.c with ASAN + UBSAN + -Wstack-usage=16384."""
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('no C compiler available')
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / 'esb_irc_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                str(ROOT / 'tests/esb_irc_check.c'),
+                str(ESB_SRC / 'esb_ddc.c'),
+                str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'),
                 '-lm', '-pthread', '-o', str(exe),
             ]
             comp = subprocess.run(cmd, capture_output=True, text=True)
@@ -1179,6 +1223,110 @@ class WidebandReplayTest(unittest.TestCase):
         self.assertIn(b'rescued-p0!'.hex(), [r['payload'] for r in recs])
         self.assertNotIn(unk_addr.hex(), [r['addr'] for r in recs])
 
+    def test_dual_rx_blind_irc_cochannel_recovery_replay(self):
+        """End-to-end dual-RX replay: weak ESB packets buried under a +20 dB spatially-distinct
+        co-channel interferer (both non-ESB jammer and strong ESB peer) fail without IRC and
+        recover 100% via Blind 2-RX w_perp IRC retry with irc_attempts/irc_recovered counters."""
+        fs, lo = 160e6, 2462.5e6
+        rng = np.random.default_rng(109)
+        dur_s = 0.024
+        n = ((int(round(dur_s * fs)) + 1023) // 1024) * 1024
+        noise_amp = 0.003
+        p0 = (noise_amp / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+        p1 = (noise_amp / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+
+        # Spatially distinct steering vectors separated by 60 degrees.
+        hI = np.array([1.0, np.exp(1j * 0.65)], dtype=np.complex64) / np.sqrt(2.0)
+        hO = np.array([-np.conj(hI[1]), np.conj(hI[0])], dtype=np.complex64)
+        hS = np.complex64(0.5 * hI + (np.sqrt(3.0) / 2.0) * hO)
+
+        weak_addr_a = bytes.fromhex('e7a53c9101')
+        weak_addr_b = bytes.fromhex('e7a53c9102')
+        strong_addr = bytes.fromhex('aa55cc3309')
+        ch = 40
+
+        # Part 1: 3 weak packets buried under +20 dB non-ESB random GFSK interferer (Pass 1 fails -> IRC recovers)
+        for i in range(3):
+            t0 = 0.003 + i * 0.003
+            bw = esb_frame_bits(weak_addr_a, f'irc-jam-{i}'.encode(), pid=i & 3)
+            sig = gfsk_modulate(bw, fs, 2_000_000)
+            ibits = rng.integers(0, 2, size=500).tolist()
+            jam = gfsk_modulate(ibits, fs, 2_000_000)
+            mix_into_scene(p0, jam, t0 - 0.00002, fs, ch, lo, amp=0.25 * hI[0])
+            mix_into_scene(p1, jam, t0 - 0.00002, fs, ch, lo, amp=0.25 * hI[1])
+            mix_into_scene(p0, sig, t0, fs, ch, lo, amp=0.025 * hS[0])
+            mix_into_scene(p1, sig, t0, fs, ch, lo, amp=0.025 * hS[1])
+
+        # Part 2: 2 weak packets buried co-channel under a +20 dB valid ESB transmitter (Pass 1 decodes strong -> IRC recovers weak!)
+        for i in range(2):
+            t0 = 0.014 + i * 0.003
+            bs = esb_frame_bits(strong_addr, b'strong-cochannel-tx-data', pid=i & 3)
+            bw = esb_frame_bits(weak_addr_b, f'irc-under-{i}'.encode(), pid=i & 3)
+            sig_s = gfsk_modulate(bs, fs, 2_000_000)
+            sig_w = gfsk_modulate(bw, fs, 2_000_000)
+            mix_into_scene(p0, sig_s, t0 - 0.00001, fs, ch, lo, amp=0.25 * hI[0])
+            mix_into_scene(p1, sig_s, t0 - 0.00001, fs, ch, lo, amp=0.25 * hI[1])
+            mix_into_scene(p0, sig_w, t0 + 0.00001, fs, ch, lo, amp=0.025 * hS[0])
+            mix_into_scene(p1, sig_w, t0 + 0.00001, fs, ch, lo, amp=0.025 * hS[1])
+
+        iq_dual = self.tmp / 'irc_dual.iq'
+        j_dual = self.tmp / 'irc_dual.json'
+        iq_dual.write_bytes(pack_raw14_dual(p0, p1))
+        res = run_esb('--replay', str(iq_dual), '--dual-rx', '--rate', '160', '--lo', str(int(lo)),
+                      '--workers', '1', '--write-json', str(j_dual))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st = json.loads(res.stdout)
+        self.assertGreaterEqual(st['irc_attempts'], 5, st)
+        self.assertGreaterEqual(st['irc_recovered'], 5, st)
+        devs = {d['addr']: d for d in json.loads(j_dual.read_text())['devices']}
+        self.assertEqual(set(devs.keys()), {weak_addr_a.hex(), weak_addr_b.hex(), strong_addr.hex()}, devs)
+        self.assertEqual(devs[weak_addr_a.hex()]['hits'], 3)
+        self.assertEqual(devs[weak_addr_b.hex()]['hits'], 2)
+        self.assertEqual(devs[strong_addr.hex()]['hits'], 2)
+
+        # Single-RX baseline on path 0 alone must NOT recover either buried weak device (irc_attempts == 0)
+        iq_s = self.tmp / 'irc_single.iq'
+        j_s = self.tmp / 'irc_single.json'
+        iq_s.write_bytes(pack_raw14(p0))
+        res_s = run_esb('--replay', str(iq_s), '--single-rx', '--rate', '160', '--lo', str(int(lo)),
+                        '--workers', '1', '--write-json', str(j_s))
+        self.assertEqual(res_s.returncode, 0, res_s.stderr)
+        st_s = json.loads(res_s.stdout)
+        self.assertEqual(st_s['irc_attempts'], 0, st_s)
+        self.assertEqual(st_s['irc_recovered'], 0, st_s)
+        devs_s = {d['addr']: d for d in json.loads(j_s.read_text())['devices']}
+        self.assertNotIn(weak_addr_a.hex(), devs_s)
+        self.assertNotIn(weak_addr_b.hex(), devs_s)
+
+    def test_fir20_64tap_strong_pm2_mhz_blocker_replay(self):
+        """64-tap fir20 (>= 72 dB @ +-2 MHz) recovers a -28 dB weaker ESB packet at +-2 MHz
+        adjacent to a strong blocker (impossible under the old 32-tap -23.8 dB fir20)."""
+        fs, lo = 160e6, 2462.5e6
+        scene = self.make_scene(dur_s=0.030, fs=fs, noise_amp=0.001, seed=110)
+        waddr_lo = bytes.fromhex('5566778801')
+        waddr_hi = bytes.fromhex('5566778802')
+        cw = np.ones(int(round(0.00030 * fs)), dtype=np.complex64)
+        for i in range(4):
+            t0 = 0.004 + i * 0.003
+            mix_into_scene(scene, cw, t0, fs, 40, lo, amp=0.40)
+            mix_into_scene(scene, gfsk_modulate(esb_frame_bits(waddr_lo, b'fir64-m2!', pid=i), fs, 1_000_000),
+                           t0 + 0.00004, fs, 38, lo, amp=0.016)  # -28 dB relative to +2 MHz blocker!
+            t1 = 0.016 + i * 0.003
+            mix_into_scene(scene, cw, t1, fs, 40, lo, amp=0.40)
+            mix_into_scene(scene, gfsk_modulate(esb_frame_bits(waddr_hi, b'fir64-p2!', pid=i), fs, 1_000_000),
+                           t1 + 0.00004, fs, 42, lo, amp=0.016)  # -28 dB relative to -2 MHz blocker!
+        iq_path = self.tmp / 'fir64_pm2.iq'
+        j_path = self.tmp / 'fir64_pm2.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '160', '--lo', str(int(lo)),
+                      '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        devs = {d['addr']: d for d in json.loads(j_path.read_text())['devices']}
+        self.assertIn(waddr_lo.hex(), devs, devs)
+        self.assertIn(waddr_hi.hex(), devs, devs)
+        self.assertEqual(devs[waddr_lo.hex()]['last_payload'], b'fir64-m2!'.hex())
+        self.assertEqual(devs[waddr_hi.hex()]['last_payload'], b'fir64-p2!'.hex())
+
 
 # ---- 3. Live Dual-Endpoint Server Tests (PCAP-over-IP 57014 + HTTP/SSE 57015) ---------------
 
@@ -1249,7 +1397,8 @@ class LiveServerTest(unittest.TestCase):
             self.assertEqual(st['filter_reason'], 'static')
             self.assertTrue(st['adaptive_filter'])
             self.assertAlmostEqual(st['lo_hz'], 2462.5e6, delta=1.0)
-            for k in ('chase1_repaired', 'chase2_repaired', 'preamble_rescued'):
+            for k in ('chase1_repaired', 'chase2_repaired', 'preamble_rescued',
+                      'irc_attempts', 'irc_recovered'):
                 self.assertIn(k, st)
                 self.assertEqual(st[k], 0)
             c.close()

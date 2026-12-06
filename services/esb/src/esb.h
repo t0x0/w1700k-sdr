@@ -224,10 +224,54 @@ struct esb_ddc;
 #define ESB_DDC_MRC   0			/* coherent dual-RX MRC combining (paths 0 & 1) */
 #define ESB_DDC_PATH0 1			/* single-path extraction of path 0 from dual-RX beats */
 #define ESB_DDC_PATH1 2			/* single-path extraction of path 1 from dual-RX beats */
+#define ESB_DDC_IRC   3			/* blind 2-RX orthogonal-complement IRC (w_perp) nulling */
+
+#define ESB_FIR20_TAPS   64
+#define ESB_FIR20_PHASES 2
+
+/* 2x2 Hermitian sample covariance R = [[r00, r01], [r01*, r11]] for Blind 2-RX IRC. */
+struct esb_cov2 {
+	double r00, r11;
+	double r01_re, r01_im;
+	int samples;
+};
+
+/* Dominant interference spatial vector u_I and orthogonal nulling weight w_perp = [-u_I1*, u_I0*]. */
+struct esb_irc_weights {
+	float u0_re, u0_im;
+	float u1_re, u1_im;
+	float w0_re, w0_im;
+	float w1_re, w1_im;
+	double lam_max, lam_min;
+	int valid;			/* 1 if dominant directional interferer found, 0 if isotropic fallback */
+};
+
+/* Summary of a Blind 2-RX IRC combining pass over an 8.0 Msps dual-RX burst. */
+struct esb_irc_info {
+	double lam_max;			/* dominant per-sample eigenvalue across active interferer blocks */
+	double lam_min;			/* orthogonal per-sample eigenvalue across active interferer blocks */
+	float peak_res_pwr;		/* peak 64-sample block residual power in y_perp */
+	int applied;			/* 1 if at least one directional spatial null was applied */
+};
 
 struct esb_ddc *esb_ddc_new(const struct esb_ring_view *v, double fs, double lo_hz);
 void esb_ddc_free(struct esb_ddc *d);
 void esb_ddc_set_lo(struct esb_ddc *d, double lo_hz);
+/* Copy the 64-tap Q15 20->8 Msps (5:2) polyphase fir20 taps for phase 0 or 1. */
+int esb_ddc_fir20_taps(const struct esb_ddc *d, int phase, int16_t *out, int max_taps);
+/* Solve 2x2 Hermitian covariance R for dominant spatial vector u_I and orthogonal nulling weight
+ * w_perp = [-u_I1*, u_I0*] (with optional pre-burst interference covariance and regularized fallback). */
+void esb_irc_solve(const struct esb_cov2 *cov, const struct esb_cov2 *pre_cov,
+		   struct esb_irc_weights *out);
+/* Project dual-RX 8.0 Msps streams (x0, x1) onto y_perp = w_perp^H [x0; x1] into `out` (may alias x0). */
+int esb_ddc_irc_combine(struct esb_ddc *d, const cf *x0, const cf *x1, int n,
+			const struct esb_cov2 *pre_cov, cf *out, struct esb_irc_info *info);
+/* Extract dual-RX channel [first, last] at 8.0 Msps and apply Blind 2-RX w_perp IRC nulling.
+ * Reuses cached 20 Msps dual-RX CIC-8 buffers when called immediately after ESB_DDC_MRC. */
+int esb_ddc_extract_irc(struct esb_ddc *d, int channel, int64_t first, int64_t last,
+			float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+			cf *out, int max_out, int64_t *out_start_sample,
+			struct esb_irc_info *info);
 /* Extract channel [first, last] into `out` at exact 8.0 Msps.
  * When ring view has dual_rx enabled, extracts both paths and applies coherent MRC combining.
  * Returns number of output samples written (<= max_out). */
@@ -374,6 +418,7 @@ struct esb_pipe_stats {
 	int devices_total, devices_confirmed, queued;
 	int tracking, tracked_channels;
 	uint64_t ddc_fast, ddc_mrc, ddc_batched;
+	uint64_t irc_attempts, irc_recovered;
 	float floor_dbfs[ESB_NCHAN];
 	uint64_t ch_bursts[ESB_NCHAN];
 	uint64_t ch_dropped[ESB_NCHAN];

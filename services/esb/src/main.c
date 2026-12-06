@@ -916,6 +916,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
 		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
+		      "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
 		      "\"top_burst_ch\":[",
 		      ps.listening ? "true" : "false", ps.connected, (unsigned long long)ps.sent,
 		      hs.listening ? "true" : "false", hs.sse_clients,
@@ -939,7 +940,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.preamble_rescued,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
-		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched);
+		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched,
+		      (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered);
 	{
 		int used[ESB_NCHAN] = { 0 };
 
@@ -1465,6 +1467,7 @@ static int replay(struct app_ctx *app)
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,\"images\":%llu,"
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
 	       "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
+	       "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
@@ -1474,6 +1477,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.duplicates,
 	       (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
 	       (unsigned long long)st.preamble_rescued,
+	       (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered,
 	       st.devices_total, st.devices_confirmed,
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),

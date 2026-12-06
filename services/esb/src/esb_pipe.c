@@ -153,9 +153,11 @@ struct esb_pipe {
 	uint64_t pending_after_seq;
 
 	/* Counters. */
+	_Atomic int q_depth;
 	_Atomic uint64_t slices, slices_lost;
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
 	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
+	_Atomic uint64_t irc_attempts, irc_recovered;
 	_Atomic uint64_t packets, packets_confirmed, duplicates;
 	_Atomic uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
 	_Atomic uint64_t located, clock_sets;
@@ -597,12 +599,13 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	}
 }
 
-static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp, int64_t out_start)
+static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, int nsamp, int64_t out_start)
 {
 	struct esb_pipe *p = w->p;
+	int total_hits = 0;
 
 	if (nsamp < 64)
-		return;
+		return 0;
 
 	struct esb_scan_cfg scfg = p->cfg.scan;
 
@@ -626,7 +629,7 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 	int nf = esb_demod_prep(iq, nsamp, w->freq, w->pwr, NULL, NULL, NULL, NULL, NULL);
 
 	if (nf < 160)
-		return;
+		return 0;
 
 	struct esb_demod_seg segs[ESB_DEMOD_SEGS_MAX];
 	int n_segs = esb_demod_segments(w->freq, w->pwr, nf, j->b.floor, segs, ESB_DEMOD_SEGS_MAX);
@@ -778,10 +781,12 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 			if (n_known > 0)
 				esb_scan_known_chase(w->bits, w->llr, nbits, &scfg, known, n_known,
 						     sc.spans, sc.n_spans, 2, on_packet_found, &sc);
+			total_hits += sc.hits;
 			if (sc.strong_hits > 0)
 				break;
 		}
 	}
+	return total_hits;
 }
 
 /* Pick dual-RX extraction mode from per-path burst SNR:
@@ -821,6 +826,92 @@ static void exclude_pump_cpu(int pump_cpu)
 	}
 }
 
+/* Selective Blind 2-RX Orthogonal-Complement IRC (w_perp) retry:
+ * - Zero cost on single-RX or clean bursts without strong directional interference.
+ * - Triggers on dual-RX bursts where Pass 1 failed on strong blocker / candidate-channel energy,
+ *   or decoded a strong (>= +16 dB) ESB interferer that may hide a weak co-channel target.
+ * - Projects y_perp = w_perp^H [x0; x1] (reusing cached 20 Msps CIC-8 buffers after MRC) and runs
+ *   Pass 2 demod + CRC/Chase ONLY when a dominant directional interferer is found AND residual
+ *   orthogonal-subspace power exceeds thermal noise (>= +3.4/+4.5 dB over channel floor). */
+static void maybe_irc_retry(struct worker *w, const struct job *j,
+			    int64_t first, int64_t last, int pass1_hits, int pass1_nsamp)
+{
+	struct esb_pipe *p = w->p;
+
+	if (!p->view.dual_rx || pass1_nsamp < 200)
+		return;
+	if (j->b.floor > 0.0f && (j->b.p0 <= 0.1f * j->b.floor || j->b.p1 <= 0.1f * j->b.floor))
+		return;
+	if (p->cfg.drop_s < 1e8) {
+		int q_approx = atomic_load_explicit(&p->q_depth, memory_order_relaxed);
+
+		if (pass1_hits > 0 && q_approx >= 4)
+			return;
+		if (q_approx >= 24)
+			return;
+		int64_t newest = atomic_load_explicit(&p->newest_sample, memory_order_relaxed);
+
+		if ((double)(newest - j->b.last) / p->cfg.fs > 0.5 * p->cfg.drop_s)
+			return;
+	}
+
+	int ch_cand = 0, dead_ch = 0;
+	uint64_t cb = 0;
+
+	if (j->b.channel >= 0 && j->b.channel < ESB_NCHAN) {
+		int c = j->b.channel;
+		int64_t lp = atomic_load_explicit(&p->ch_last_pkt[c], memory_order_relaxed);
+		int64_t lu = atomic_load_explicit(&p->ch_last_unconf[c], memory_order_relaxed);
+		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
+		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
+		int64_t win = (int64_t)llround(45.0 * p->cfg.fs);
+		int64_t uwin = (int64_t)llround(5.0 * p->cfg.fs);
+
+		ch_cand = (lp > 0 && j->b.last - lp <= win) || (lu > 0 && j->b.last - lu <= uwin);
+		dead_ch = (!ch_cand && wb >= 16 && wp * 50u < wb);
+		cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
+	}
+
+	if (pass1_hits == 0) {
+		int strong_blk = (j->b.floor <= 0.0f || j->b.power >= 10.0f * j->b.floor ||
+				  j->b.p0 >= 10.0f * j->b.floor || j->b.p1 >= 10.0f * j->b.floor);
+
+		if (!strong_blk && !ch_cand)
+			return;
+		if (p->cfg.drop_s < 1e8 && dead_ch && (cb & 3u) != 0)
+			return;
+	} else {
+		int strong_tx = (j->b.floor <= 0.0f || j->b.power >= 40.0f * j->b.floor ||
+				 j->b.p0 >= 40.0f * j->b.floor || j->b.p1 >= 40.0f * j->b.floor);
+
+		if (!strong_tx)
+			return;
+	}
+
+	int64_t out_start = 0;
+	struct esb_irc_info info;
+	int n_irc = esb_ddc_extract_irc(w->ddc, j->b.channel, first, last,
+					j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
+					w->iq, WORKER_MAX_OUT, &out_start, &info);
+
+	if (esb_ddc_lapped(w->ddc) || n_irc < 64 || !info.applied)
+		return;
+	if (j->b.floor > 0.0f) {
+		float res_thr = (pass1_hits > 0) ? 2.8f : 2.2f;
+
+		if (info.peak_res_pwr < res_thr * j->b.floor)
+			return;
+	} else if (info.peak_res_pwr <= 1e-6f) {
+		return;
+	}
+
+	atomic_fetch_add_explicit(&p->irc_attempts, 1, memory_order_relaxed);
+	int hits2 = demod_and_scan(w, j, w->iq, n_irc, out_start);
+
+	if (hits2 > 0)
+		atomic_fetch_add_explicit(&p->irc_recovered, (uint64_t)hits2, memory_order_relaxed);
+}
+
 static void process_job(struct worker *w, const struct job *j)
 {
 	struct esb_pipe *p = w->p;
@@ -843,7 +934,9 @@ static void process_job(struct worker *w, const struct job *j)
 
 	if (esb_ddc_lapped(w->ddc))
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	demod_and_scan(w, j, w->iq, nsamp, out_start);
+	int hits = demod_and_scan(w, j, w->iq, nsamp, out_start);
+
+	maybe_irc_retry(w, j, first, last, hits, nsamp);
 }
 
 static void process_job_pair(struct worker *w, const struct job *j0, const struct job *j1)
@@ -870,8 +963,12 @@ static void process_job_pair(struct worker *w, const struct job *j0, const struc
 			      j0->dc_i, j0->dc_q, j0->dc1_i, j0->dc1_q);
 	if (esb_ddc_lapped(w->ddc))
 		atomic_fetch_add_explicit(&p->bursts_lapped, 1, memory_order_relaxed);
-	demod_and_scan(w, j0, w->iq, n0, os0);
-	demod_and_scan(w, j1, w->iq2, n1, os1);
+	int hits0 = demod_and_scan(w, j0, w->iq, n0, os0);
+
+	maybe_irc_retry(w, j0, f0, l0, hits0, n0);
+	int hits1 = demod_and_scan(w, j1, w->iq2, n1, os1);
+
+	maybe_irc_retry(w, j1, f1, l1, hits1, n1);
 }
 
 static void *worker_main(void *arg)
@@ -926,6 +1023,7 @@ static void *worker_main(void *arg)
 					atomic_fetch_add_explicit(&p->ch_dropped[dch], 1, memory_order_relaxed);
 			}
 			if (p->q_hi_count == 0 && p->q_lo_count == 0) {
+				atomic_store_explicit(&p->q_depth, 0, memory_order_relaxed);
 				pthread_mutex_unlock(&p->q_lock);
 				continue;
 			}
@@ -984,6 +1082,7 @@ static void *worker_main(void *arg)
 		}
 		int64_t inf_first = (has_j2 && j2.b.first < j.b.first) ? j2.b.first : j.b.first;
 
+		atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
 		atomic_store_explicit(&w->inflight_first, inf_first, memory_order_release);
 		pthread_mutex_unlock(&p->q_lock);
 
@@ -1169,6 +1268,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			p->q_hi_count++;
 			if (b->channel >= 0 && b->channel < ESB_NCHAN)
 				p->q_hi_ch_cnt[b->channel]++;
+			atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
 			pthread_cond_signal(&p->q_cv);
 			pthread_mutex_unlock(&p->q_lock);
 			return;
@@ -1186,6 +1286,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		p->q_lo_tail = (p->q_lo_tail + 1) % BURST_QUEUE;
 		p->q_lo_count++;
 	}
+	atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
 	pthread_cond_signal(&p->q_cv);
 	pthread_mutex_unlock(&p->q_lock);
 }
@@ -1568,6 +1669,7 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	p->q_hi_head = p->q_hi_tail = p->q_hi_count = 0;
 	memset(p->q_hi_ch_cnt, 0, sizeof(p->q_hi_ch_cnt));
 	p->q_lo_head = p->q_lo_tail = p->q_lo_count = 0;
+	atomic_store_explicit(&p->q_depth, 0, memory_order_relaxed);
 	atomic_store_explicit(&p->quit, 0, memory_order_release);
 	p->draining = 0;
 	p->start_seq = from_seq;
@@ -1710,6 +1812,8 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->ddc_fast = atomic_load_explicit(&p->ddc_fast, memory_order_relaxed);
 	out->ddc_mrc = atomic_load_explicit(&p->ddc_mrc, memory_order_relaxed);
 	out->ddc_batched = atomic_load_explicit(&p->ddc_batched, memory_order_relaxed);
+	out->irc_attempts = atomic_load_explicit(&p->irc_attempts, memory_order_relaxed);
+	out->irc_recovered = atomic_load_explicit(&p->irc_recovered, memory_order_relaxed);
 
 	esb_track_counts(p->trk, &out->devices_total, &out->devices_confirmed);
 	for (int c = 0; c < ESB_NCHAN; c++) {

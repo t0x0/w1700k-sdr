@@ -1453,8 +1453,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		int has_status = 0;
 		char state[32] = "not running";
 
-		snprintf(fpath, sizeof(fpath), "%s/status.json", sc->run_dir);
-		if (running && read_json_object_file(fpath, svc_json, SVC_JSON_MAX))
+		if (running && sc->run_dir &&
+		    snprintf(fpath, sizeof(fpath), "%s/status.json", sc->run_dir) < (int)sizeof(fpath) &&
+		    read_json_object_file(fpath, svc_json, SVC_JSON_MAX))
 			has_status = 1;
 
 		if (running) {
@@ -1496,9 +1497,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		if (i == SVC_TX) {
 			char ov_mode[16] = "loopback";
 			int ov_band = 0;
-
-			snprintf(fpath, sizeof(fpath), "%s/override.conf", sc->run_dir);
-			FILE *ovf = fopen(fpath, "r");
+			FILE *ovf = (sc->run_dir &&
+				     snprintf(fpath, sizeof(fpath), "%s/override.conf", sc->run_dir) < (int)sizeof(fpath))
+				    ? fopen(fpath, "r") : NULL;
 
 			if (ovf) {
 				char line[128];
@@ -2405,13 +2406,16 @@ static void handoff_upsert_kv(struct cfg_kv *kvs, size_t *nkvs, size_t cap,
 {
 	for (size_t i = 0; i < *nkvs; i++) {
 		if (strcmp(kvs[i].key, key) == 0) {
-			snprintf(kvs[i].val, sizeof(kvs[i].val), "%s", val);
+			snprintf(kvs[i].val, sizeof(kvs[i].val), "%.*s",
+				 (int)(sizeof(kvs[i].val) - 1), val);
 			return;
 		}
 	}
 	if (*nkvs < cap) {
-		snprintf(kvs[*nkvs].key, sizeof(kvs[*nkvs].key), "%s", key);
-		snprintf(kvs[*nkvs].val, sizeof(kvs[*nkvs].val), "%s", val);
+		snprintf(kvs[*nkvs].key, sizeof(kvs[*nkvs].key), "%.*s",
+			 (int)(sizeof(kvs[*nkvs].key) - 1), key);
+		snprintf(kvs[*nkvs].val, sizeof(kvs[*nkvs].val), "%.*s",
+			 (int)(sizeof(kvs[*nkvs].val) - 1), val);
 		(*nkvs)++;
 	}
 }

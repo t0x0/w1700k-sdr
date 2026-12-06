@@ -1166,7 +1166,11 @@ static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int
 			   const struct esb_bit_span *skip_spans, int n_skip,
 			   struct esb_packet *p)
 {
-	int addr_bits = ka->addr_len * 8;
+	const int addr_len = ka->addr_len;
+
+	if (addr_len < ESB_ADDR_MIN || addr_len > ESB_ADDR_MAX)
+		return 0;
+	int addr_bits = addr_len * 8;
 	int body, total, excl_end;
 
 	if (ka->kind == ESB_ENHANCED) {
@@ -1176,7 +1180,7 @@ static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int
 		total = body + 16;
 		excl_end = addr_bits + 6;
 	} else if (ka->kind == ESB_EXT9) {
-		if (ka->addr_len != ESB_ADDR_MAX)
+		if (addr_len != ESB_ADDR_MAX)
 			return 0;
 		body = addr_bits + 257;
 		total = body + 16;
@@ -1191,7 +1195,7 @@ static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int
 		return 0;
 	}
 
-	if (off + total > nbits || total > ESB_SYN16_MAX)
+	if (off < 0 || total <= 0 || off + total > nbits || total > ESB_SYN16_MAX)
 		return 0;
 	if (span_overlaps(skip_spans, n_skip, off, off + total))
 		return 0;
@@ -1225,21 +1229,23 @@ static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int
 	}
 
 	/* Apply flips into a local working copy and strictly re-verify CRC-16 & framing. */
-	uint8_t wbits[ESB_SYN16_MAX];
+	uint8_t wbits[ESB_SYN16_MAX] = { 0 };
 
 	for (int i = 0; i < total; i++)
 		wbits[i] = bits[off + i] & 1u;
 	for (int i = 0; i < n_forced; i++)
-		wbits[forced[i]] ^= 1u;
+		if (forced[i] >= 0 && forced[i] < total)
+			wbits[forced[i]] ^= 1u;
 	for (int i = 0; i < n_extra; i++)
-		wbits[extra[i]] ^= 1u;
+		if (extra[i] >= 0 && extra[i] < total)
+			wbits[extra[i]] ^= 1u;
 
 	uint8_t addr_chk[ESB_ADDR_MAX];
 
-	bits_to_bytes(wbits, 0, ka->addr_len, addr_chk);
-	if (memcmp(addr_chk, ka->addr, (size_t)ka->addr_len) != 0)
+	bits_to_bytes(wbits, 0, addr_len, addr_chk);
+	if (memcmp(addr_chk, ka->addr, (size_t)addr_len) != 0)
 		return 0;
-	if (addr_degenerate(addr_chk, ka->addr_len))
+	if (addr_degenerate(addr_chk, addr_len))
 		return 0;
 
 	uint16_t v_calc = esb_crc16(wbits, body);
@@ -1249,8 +1255,8 @@ static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int
 		return 0;
 
 	memset(p, 0, sizeof(*p));
-	memcpy(p->addr, addr_chk, (size_t)ka->addr_len);
-	p->addr_len = ka->addr_len;
+	memcpy(p->addr, addr_chk, (size_t)addr_len);
+	p->addr_len = addr_len;
 	p->crc_len = 2;
 	p->crc = v_got;
 	p->kind = ka->kind;

@@ -1422,7 +1422,8 @@ void sw_engine_on_gnss(struct sw_engine *e, const struct sw_gnss_sample *g)
 
 	gs->jamming_active = jam_now;
 	if (jam_now && (gs->last_jam_alert_ms == 0 ||
-			g->ts_ms - gs->last_jam_alert_ms >= GNSS_ALERT_COOLDOWN_MS)) {
+			(g->ts_ms >= gs->last_jam_alert_ms &&
+			 g->ts_ms - gs->last_jam_alert_ms >= GNSS_ALERT_COOLDOWN_MS))) {
 		char det[128];
 
 		if (scan_jam && g->jam_peak_db >= GNSS_JAM_PEAK_DB)
@@ -1547,7 +1548,8 @@ void sw_engine_on_gnss(struct sw_engine *e, const struct sw_gnss_sample *g)
 
 	gs->spoofing_active = spoof_now;
 	if (spoof_now && (gs->last_spoof_alert_ms == 0 ||
-			  g->ts_ms - gs->last_spoof_alert_ms >= GNSS_ALERT_COOLDOWN_MS)) {
+			  (g->ts_ms >= gs->last_spoof_alert_ms &&
+			   g->ts_ms - gs->last_spoof_alert_ms >= GNSS_ALERT_COOLDOWN_MS))) {
 		char det[128];
 
 		if (kinematic_spoof)
@@ -2234,7 +2236,8 @@ static void json_sightings_arr_locked(struct sw_engine *e, struct sw_sb *sb, int
 		sw_sb_puts(sb, "}");
 		if (sb->truncated || sb->len + reserve >= sb->cap) {
 			sb->len = mark;
-			sb->buf[mark] = '\0';
+			if (sb->cap > 0 && mark < sb->cap)
+				sb->buf[mark] = '\0';
 			sb->truncated = 1;
 			break;
 		}
@@ -2302,7 +2305,8 @@ static void json_alerts_arr_locked(struct sw_engine *e, struct sw_sb *sb, uint64
 		sw_sb_puts(sb, "}");
 		if (sb->truncated || sb->len + reserve >= sb->cap) {
 			sb->len = mark;
-			sb->buf[mark] = '\0';
+			if (sb->cap > 0 && mark < sb->cap)
+				sb->buf[mark] = '\0';
 			sb->truncated = 1;
 			break;
 		}

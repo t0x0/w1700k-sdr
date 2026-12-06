@@ -605,7 +605,8 @@ static void *gnss_thread_main(void *arg)
 			}
 			if (pr == 0)
 				continue;
-			if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+			if ((pfd.revents & (POLLERR | POLLNVAL)) ||
+			    ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)))
 				break;
 
 			if (blen + 1 >= GNSS_BUF_CAP)
@@ -632,7 +633,10 @@ static void *gnss_thread_main(void *arg)
 						break;
 					continue;
 				}
-				if (strncmp(buf, "HTTP/1.", 7) != 0 || !strstr(buf, " 200"))
+				if (blen < 13 || strncmp(buf, "HTTP/1.", 7) != 0 ||
+				    (buf[7] != '0' && buf[7] != '1') ||
+				    strncmp(buf + 8, " 200", 4) != 0 ||
+				    (buf[12] != ' ' && buf[12] != '\r' && buf[12] != '\n'))
 					break;
 				hdr_done = 1;
 				backoff_ms = 500;

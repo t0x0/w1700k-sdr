@@ -52,30 +52,80 @@ static int is_valid_category(const char *s)
 	return 1;
 }
 
-static int bus_get_str(const char *json, const char *key, char *out, size_t cap)
+/* ---- String-aware, depth-aware top-level JSON object scanner ---- */
+
+static const char *bus_skip_ws(const char *p, const char *end)
 {
-	char pat[32];
-
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(json, pat);
-
-	if (!p)
-		return 0;
-	p += strlen(pat);
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
 		p++;
-	if (*p != ':')
-		return 0;
+	return p;
+}
+
+static const char *bus_skip_str(const char *p, const char *end)
+{
+	if (p >= end || *p != '"')
+		return NULL;
 	p++;
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+	while (p < end) {
+		if (*p == '\\') {
+			if (p + 1 >= end)
+				return NULL;
+			p += 2;
+			continue;
+		}
+		if (*p == '"')
+			return p + 1;
 		p++;
-	if (*p != '"')
+	}
+	return NULL;
+}
+
+static const char *bus_skip_val(const char *p, const char *end)
+{
+	p = bus_skip_ws(p, end);
+	if (p >= end)
+		return NULL;
+	if (*p == '"')
+		return bus_skip_str(p, end);
+	if (*p == '{' || *p == '[') {
+		int depth = 0;
+
+		while (p < end) {
+			if (*p == '"') {
+				p = bus_skip_str(p, end);
+				if (!p)
+					return NULL;
+				continue;
+			}
+			if (*p == '{' || *p == '[') {
+				depth++;
+			} else if (*p == '}' || *p == ']') {
+				depth--;
+				if (depth == 0)
+					return p + 1;
+			}
+			p++;
+		}
+		return NULL;
+	}
+	const char *start = p;
+
+	while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+	       *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+		p++;
+	return p > start ? p : NULL;
+}
+
+static int bus_decode_str(const char *vs, const char *ve, char *out, size_t cap)
+{
+	if (!vs || !ve || vs + 2 > ve || *vs != '"' || *(ve - 1) != '"' || cap == 0)
 		return 0;
-	p++;
+	const char *p = vs + 1;
+	const char *end = ve - 1;
 	size_t o = 0;
 
-	while (*p && *p != '"') {
-		if (*p == '\\' && p[1]) {
+	while (p < end) {
+		if (*p == '\\' && p + 1 < end) {
 			p++;
 			char ch = *p++;
 
@@ -89,35 +139,27 @@ static int bus_get_str(const char *json, const char *key, char *out, size_t cap)
 			out[o++] = *p;
 		p++;
 	}
-	if (*p != '"')
-		return 0;
 	out[o] = '\0';
 	return 1;
 }
 
-static int bus_get_int(const char *json, const char *key, int *out)
+static int bus_decode_int(const char *vs, const char *ve, int *out)
 {
-	char pat[32];
+	if (!vs || !ve || vs >= ve)
+		return 0;
+	char tmp[24];
+	size_t n = (size_t)(ve - vs);
 
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(json, pat);
-
-	if (!p)
+	if (n == 0 || n >= sizeof(tmp))
 		return 0;
-	p += strlen(pat);
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-		p++;
-	if (*p != ':')
+	if (vs[0] != '-' && !isdigit((unsigned char)vs[0]))
 		return 0;
-	p++;
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-		p++;
-	if (*p != '-' && !isdigit((unsigned char)*p))
-		return 0;
+	memcpy(tmp, vs, n);
+	tmp[n] = '\0';
 	char *ep = NULL;
-	long v = strtol(p, &ep, 10);
+	long v = strtol(tmp, &ep, 10);
 
-	if (ep == p)
+	if (ep != tmp + n)
 		return 0;
 	*out = (int)v;
 	return 1;
@@ -128,46 +170,106 @@ int sw_bus_parse_json(const char *json, size_t len, uint64_t ts_ms, struct sw_bu
 	if (!json || !out || len < 2 || len > BUS_DGRAM_MAX)
 		return 0;
 
-	/* Copy into bounded local null-terminated buffer to guard against non-terminated input */
-	char buf[BUS_DGRAM_MAX + 1];
+	const char *p = bus_skip_ws(json, json + len);
+	const char *end = json + len;
 
-	memcpy(buf, json, len);
-	buf[len] = '\0';
-
-	const char *s = buf;
-
-	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
-		s++;
-	const char *e = buf + len;
-
-	while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
-		e--;
-	if (*s != '{' || e <= s || e[-1] != '}')
+	while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+		end--;
+	if (p >= end || *p != '{' || *(end - 1) != '}')
 		return 0;
 
 	memset(out, 0, sizeof(*out));
 	out->ts_ms = ts_ms;
 	out->rssi_dbm = -128;
 
-	if (!bus_get_str(s, "source", out->source, sizeof(out->source)) ||
-	    !is_allowed_source(out->source))
+	int seen_source = 0, seen_severity = 0, seen_category = 0;
+	int seen_title = 0, seen_detail = 0, seen_freq = 0, seen_rssi = 0;
+
+	p++;
+	int need_comma = 0;
+
+	while (p < end) {
+		p = bus_skip_ws(p, end);
+		if (p >= end)
+			return 0;
+		if (*p == '}') {
+			p = bus_skip_ws(p + 1, end);
+			if (p != end)
+				return 0;
+			break;
+		}
+		if (need_comma) {
+			if (*p != ',')
+				return 0;
+			p = bus_skip_ws(p + 1, end);
+		}
+		if (p >= end || *p != '"')
+			return 0;
+		const char *ks = p + 1;
+		const char *ke = bus_skip_str(p, end);
+
+		if (!ke || ke <= ks + 1)
+			return 0;
+		size_t klen = (size_t)((ke - 1) - ks);
+
+		p = bus_skip_ws(ke, end);
+		if (p >= end || *p != ':')
+			return 0;
+		const char *vs = bus_skip_ws(p + 1, end);
+		const char *ve = bus_skip_val(vs, end);
+
+		if (!ve)
+			return 0;
+
+		if (klen == 6 && memcmp(ks, "source", 6) == 0) {
+			if (seen_source || !bus_decode_str(vs, ve, out->source, sizeof(out->source)))
+				return 0;
+			seen_source = 1;
+		} else if (klen == 8 && memcmp(ks, "severity", 8) == 0) {
+			if (seen_severity || !bus_decode_str(vs, ve, out->severity, sizeof(out->severity)))
+				return 0;
+			seen_severity = 1;
+		} else if (klen == 8 && memcmp(ks, "category", 8) == 0) {
+			if (seen_category || !bus_decode_str(vs, ve, out->category, sizeof(out->category)))
+				return 0;
+			seen_category = 1;
+		} else if (klen == 5 && memcmp(ks, "title", 5) == 0) {
+			if (seen_title || !bus_decode_str(vs, ve, out->title, sizeof(out->title)))
+				return 0;
+			seen_title = 1;
+		} else if (klen == 6 && memcmp(ks, "detail", 6) == 0) {
+			if (seen_detail || !bus_decode_str(vs, ve, out->detail, sizeof(out->detail)))
+				return 0;
+			seen_detail = 1;
+		} else if (klen == 8 && memcmp(ks, "freq_mhz", 8) == 0) {
+			int iv = 0;
+
+			if (seen_freq || !bus_decode_int(vs, ve, &iv))
+				return 0;
+			if (iv > 0 && iv <= 65535)
+				out->freq_mhz = (uint16_t)iv;
+			seen_freq = 1;
+		} else if (klen == 4 && memcmp(ks, "rssi", 4) == 0) {
+			int iv = 0;
+
+			if (seen_rssi || !bus_decode_int(vs, ve, &iv))
+				return 0;
+			if (iv >= -128 && iv <= 30)
+				out->rssi_dbm = (int8_t)iv;
+			seen_rssi = 1;
+		}
+		p = ve;
+		need_comma = 1;
+	}
+
+	if (!seen_source || !is_allowed_source(out->source))
 		return 0;
-	if (!bus_get_str(s, "severity", out->severity, sizeof(out->severity)) ||
-	    !is_allowed_severity(out->severity))
+	if (!seen_severity || !is_allowed_severity(out->severity))
 		return 0;
-	if (!bus_get_str(s, "title", out->title, sizeof(out->title)) || !out->title[0])
+	if (!seen_title || !out->title[0])
 		return 0;
-	(void)bus_get_str(s, "category", out->category, sizeof(out->category));
 	if (!is_valid_category(out->category))
 		return 0;
-	(void)bus_get_str(s, "detail", out->detail, sizeof(out->detail));
-
-	int iv = 0;
-
-	if (bus_get_int(s, "freq_mhz", &iv) && iv > 0 && iv <= 65535)
-		out->freq_mhz = (uint16_t)iv;
-	if (bus_get_int(s, "rssi", &iv) && iv >= -128 && iv <= 30)
-		out->rssi_dbm = (int8_t)iv;
 	return 1;
 }
 

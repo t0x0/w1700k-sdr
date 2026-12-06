@@ -249,18 +249,35 @@ static void test_bus_validation_and_live_socket(void)
 	assert(strcmp(ev.category, "DRONE_RID") == 0);
 	assert(ev.freq_mhz == 2440 && ev.rssi_dbm == -62);
 
-	/* Strict allowlist rejections */
+	/* Strict allowlist rejections (including nested-object and duplicate-key bypass attempts) */
 	const char *bad_src = "{\"source\":\"evil\",\"severity\":\"alert\",\"title\":\"x\"}";
 	const char *bad_sev = "{\"source\":\"elrs\",\"severity\":\"critical\",\"title\":\"x\"}";
 	const char *bad_cat = "{\"source\":\"elrs\",\"severity\":\"info\",\"category\":\"A;B\",\"title\":\"x\"}";
 	const char *no_title = "{\"source\":\"esb\",\"severity\":\"info\",\"title\":\"\"}";
+	const char *nested_bypass =
+		"{\"x\":{\"source\":\"droneid\"},\"source\":\"rogue\",\"severity\":\"alert\",\"title\":\"spoof\"}";
+	const char *dup_key_bypass =
+		"{\"source\":\"droneid\",\"source\":\"rogue\",\"severity\":\"alert\",\"title\":\"spoof\"}";
 	const char *garbage = "hello world";
 
 	assert(sw_bus_parse_json(bad_src, strlen(bad_src), 1000, &ev) == 0);
 	assert(sw_bus_parse_json(bad_sev, strlen(bad_sev), 1000, &ev) == 0);
 	assert(sw_bus_parse_json(bad_cat, strlen(bad_cat), 1000, &ev) == 0);
 	assert(sw_bus_parse_json(no_title, strlen(no_title), 1000, &ev) == 0);
+	assert(sw_bus_parse_json(nested_bypass, strlen(nested_bypass), 1000, &ev) == 0);
+	assert(sw_bus_parse_json(dup_key_bypass, strlen(dup_key_bypass), 1000, &ev) == 0);
 	assert(sw_bus_parse_json(garbage, strlen(garbage), 1000, &ev) == 0);
+
+	/* Escaped key-like text inside "detail" before real top-level keys must parse true values */
+	const char *esc_detail =
+		"{\"detail\":\"saw \\\"source\\\":\\\"rogue\\\" \\\"rssi\\\":-99\","
+		"\"source\":\"esb\",\"severity\":\"info\",\"title\":\"Real\",\"rssi\":-55}";
+
+	assert(sw_bus_parse_json(esc_detail, strlen(esc_detail), 1000, &ev) == 1);
+	assert(strcmp(ev.source, "esb") == 0);
+	assert(strcmp(ev.severity, "info") == 0);
+	assert(strcmp(ev.title, "Real") == 0);
+	assert(ev.rssi_dbm == -55);
 
 	/* Live AF_UNIX SOCK_DGRAM end-to-end test via event_emit.h */
 	char sock_path[96];

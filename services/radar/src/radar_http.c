@@ -197,11 +197,15 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 	if (n_src > RADAR_MAX_SOURCES)
 		n_src = RADAR_MAX_SOURCES;
 	for (int i = 0; i < n_src; i++) {
+		size_t rem = cap - (size_t)n;
+
+		if (rem <= 4)
+			break;
 		const struct radar_source_info *s = &f->sources[i];
 		char slbl[48];
 
 		json_escape_str(s->label, slbl, sizeof(slbl));
-		a = snprintf(buf + n, cap - (size_t)n,
+		a = snprintf(buf + n, rem,
 			     "%s{\"id\":%d,\"label\":\"%s\",\"have_ta\":%s,\"frames\":%llu,"
 			     "\"fps\":%.1f,\"snr_db\":%.1f,\"rssi_dbfs\":%.1f,\"cfo_hz\":%.0f,"
 			     "\"motion_score\":%.1f,\"state\":\"%s\",\"peak_doppler_hz\":%.1f,"
@@ -211,7 +215,7 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			     safe_f((double)s->rssi_dbfs), safe_f((double)s->cfo_hz), safe_f((double)s->motion_score),
 			     state_name(s->state), safe_f((double)s->peak_doppler_hz), safe_f((double)s->breath_bpm),
 			     safe_f((double)s->phase_deg), safe_f((double)s->coherence), safe_f(s->age_s));
-		if (a < 0 || (size_t)a >= cap - (size_t)n - 4) {
+		if (a < 0 || (size_t)a >= rem - 4) {
 			buf[n] = '\0';
 			break;
 		}

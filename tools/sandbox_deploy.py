@@ -82,7 +82,7 @@ TX_SERVICES = {
 SERVICES = {**RX_SERVICES, **TX_SERVICES}
 
 OVERLAY_SCRIPTS = (
-    'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
+    'system-update', 'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
     'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
     'w1700k-logcap', 'w1700k-network', 'w1700k-overrides', 'w1700k-radar', 'w1700k-sdr',
     'w1700k-sigwatch', 'w1700k-sniffer', 'w1700k-spectrum',
@@ -361,6 +361,12 @@ def cmd_pack(scratch, with_tx=False):
             dst = unit_dir / 'etc/w1700k' / c
             shutil.copy2(src, dst)
             dst.chmod(0o644)
+    rcs_src = ov / 'etc/init.d/rcS'
+    if rcs_src.is_file():
+        rcs_dst = unit_dir / 'etc/init.d/rcS'
+        rcs_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(rcs_src, rcs_dst)
+        rcs_dst.chmod(0o755)
     inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
     if not with_tx:
         inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]

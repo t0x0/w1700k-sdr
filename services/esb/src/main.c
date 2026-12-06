@@ -53,18 +53,9 @@
 #define GAIN_AUTO 0
 #define GAIN_AGC 1
 #define GAIN_FIXED 2
-#define CLIP 7800
-#define CLIP_LOOKS_STEP 1000		/* >= ~5% sustained clipping before stepping LNA down */
-#define CLIP_LOOKS_UP 20		/* < ~0.1% clipping required to step LNA back up */
-#define HOT_LOOKS_UP 400		/* < ~2% looks >= 3800 (~7410 after +5.8 dB step) to step up */
-#define QUIET_SECONDS 4
 #define GPS_AGAIN_S 2
 #define GPS_SILENT_NS 5000000000ull
 #define GPS_FRESH_NS 250000000ull
-
-static const int ladder[][2] = { { 4, 9 }, { 3, 9 }, { 2, 9 }, { 1, 9 }, { 0, 9 }, { 0, 5 }, { 0, 0 } };
-#define RUNGS ((int)(sizeof(ladder) / sizeof(ladder[0])))
-static const float ladder_less_db[] = { 0.0f, 5.6f, 11.4f, 17.5f, 24.3f, 32.3f, ESB_GAIN_UNKNOWN };
 
 enum replay_fmt {
 	FMT_RAW14 = 0,
@@ -132,6 +123,8 @@ struct app_ctx {
 	pthread_mutex_t lock;
 	struct esb_pipe *pipe;
 	struct esb_band_ctrl band;
+	struct esb_gain_ctrl gain;
+	int per_chain_gain;
 	char state[32];
 	char error[256];
 	int rung;
@@ -827,12 +820,13 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	struct server_stats ps = { 0 };
 	char *devs = malloc(65536);
 	char gps_buf[384] = "{}";
-	int rung, gain_mode, lna, lpf, filter_mhz, active_filter_mhz, file_err = 0;
+	int rung, rung_ch[ESB_GAIN_CHAINS], per_chain_gain;
+	int gain_mode, lna, lpf, filter_mhz, active_filter_mhz, file_err = 0;
 	int inc_pay, try_xn, try_leg, crc8, adaptive_filter, sweep_dwell, sweep_dwell_ms;
 	enum esb_band_mode band_mode;
 	enum esb_filter_reason filter_reason;
 	double active_lo_hz;
-	uint64_t oob_clips, clip_steps, follow_steps, sweep_steps;
+	uint64_t oob_clips, clip_steps, follow_steps, sweep_steps, gain_steps;
 	char state[32], error[256], pcap_listen[64], http_listen[64];
 	struct esb_sb sb;
 
@@ -842,6 +836,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	pthread_mutex_lock(&app->lock);
 	struct esb_pipe *p = app->pipe;
 	rung = app->rung;
+	rung_ch[0] = app->gain.ch[0].rung;
+	rung_ch[1] = app->gain.ch[1].rung;
+	per_chain_gain = app->per_chain_gain;
+	gain_steps = app->gain.steps;
 	gain_mode = app->o->gain_mode;
 	lna = app->o->lna;
 	lpf = app->o->lpf;
@@ -879,8 +877,15 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		server_stats(app->sink->pcap_srv, &ps);
 	locator_report(gps_buf, sizeof(gps_buf));
 
-	int eff_lna = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? ladder[rung][0] : lna;
-	int eff_lpf = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? ladder[rung][1] : lpf;
+	struct esb_gain_rung r0 = esb_gain_ladder_rung(rung_ch[0]);
+	struct esb_gain_rung r1 = esb_gain_ladder_rung(rung_ch[1]);
+	struct esb_gain_rung rmax = esb_gain_ladder_rung(rung);
+	int eff_lna = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? rmax.lna : lna;
+	int eff_lpf = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? rmax.lpf : lpf;
+	int lna_ch0 = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? r0.lna : lna;
+	int lna_ch1 = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? r1.lna : lna;
+	int lpf_ch0 = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? r0.lpf : lpf;
+	int lpf_ch1 = gain_mode == GAIN_AGC ? -1 : gain_mode == GAIN_AUTO ? r1.lpf : lpf;
 	int pcap_port = app->sink->pcap_srv ? server_port(app->sink->pcap_srv) : app->o->pcap_port;
 
 	if (pcap_port <= 0)
@@ -909,7 +914,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"band_mode\":\"%s\",\"lo_hz\":%.0f,\"filter_mhz\":%d,\"active_filter_mhz\":%d,"
 		      "\"filter_reason\":\"%s\",\"adaptive_filter\":%s,\"sweep_dwell\":%d,\"sweep_dwell_ms\":%d,"
 		      "\"oob_clips\":%llu,\"adaptive_clip_steps\":%llu,\"adaptive_follow_steps\":%llu,\"sweep_steps\":%llu,"
-		      "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
+		      "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"lna_ch\":[%d,%d],\"lpf_ch\":[%d,%d],"
+		      "\"per_chain_gain\":%s,\"gain_steps\":%llu,\"noise_dbm\":%.1f,"
 		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
@@ -917,6 +923,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
 		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
 		      "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
+		      "\"mlse_attempts\":%llu,\"mlse_recovered\":%llu,"
 		      "\"top_burst_ch\":[",
 		      ps.listening ? "true" : "false", ps.connected, (unsigned long long)ps.sent,
 		      hs.listening ? "true" : "false", hs.sse_clients,
@@ -929,7 +936,9 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)oob_clips, (unsigned long long)clip_steps,
 		      (unsigned long long)follow_steps, (unsigned long long)sweep_steps,
 		      gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
-		      eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
+		      eff_lna, eff_lpf, lna_ch0, lna_ch1, lpf_ch0, lpf_ch1,
+		      per_chain_gain ? "true" : "false", (unsigned long long)gain_steps,
+		      (double)app->o->pipe.noise_dbm,
 		      inc_pay ? "true" : "false", try_xn ? "true" : "false",
 		      try_leg ? "true" : "false", crc8 ? "true" : "false",
 		      (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
@@ -941,7 +950,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
 		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched,
-		      (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered);
+		      (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered,
+		      (unsigned long long)st.mlse_attempts, (unsigned long long)st.mlse_recovered);
 	{
 		int used[ESB_NCHAN] = { 0 };
 
@@ -1468,6 +1478,7 @@ static int replay(struct app_ctx *app)
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
 	       "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
 	       "\"irc_attempts\":%llu,\"irc_recovered\":%llu,"
+	       "\"mlse_attempts\":%llu,\"mlse_recovered\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
@@ -1478,6 +1489,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
 	       (unsigned long long)st.preamble_rescued,
 	       (unsigned long long)st.irc_attempts, (unsigned long long)st.irc_recovered,
+	       (unsigned long long)st.mlse_attempts, (unsigned long long)st.mlse_recovered,
 	       st.devices_total, st.devices_confirmed,
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),
@@ -1782,14 +1794,6 @@ static int read_eeprom(const char *path, uint8_t *image)
 	return 0;
 }
 
-static float fixed_gain_less_db(int lna, int lpf)
-{
-	for (int i = 0; i < RUNGS; i++)
-		if (ladder[i][0] == lna && ladder[i][1] == lpf)
-			return ladder_less_db[i];
-	return ESB_GAIN_UNKNOWN;
-}
-
 static int session(struct app_ctx *app)
 {
 	struct options *o = app->o;
@@ -1807,19 +1811,23 @@ static int session(struct app_ctx *app)
 	struct esb_pipe *p = NULL;
 	uint8_t *eeprom = NULL;
 	uint32_t req = 0;
-	int rung = 0, quiet = 0, streaming = 0, again = 1, radio_healthy = 0;
+	struct esb_gain_rung r_top = esb_gain_ladder_rung(0);
+	int rung = 0, streaming = 0, again = 1, radio_healthy = 0;
+	int per_chain_gain = o->pipe.dual_rx ? 1 : 0;
 
 	pthread_mutex_lock(&app->lock);
 	esb_band_ctrl_init(&app->band, o->band_mode, o->pipe.lo_hz, o->filter_mhz,
 			   o->adaptive_filter, o->sweep_dwell_ms);
+	esb_gain_ctrl_init(&app->gain, per_chain_gain ? ESB_GAIN_CHAINS : 1);
+	app->per_chain_gain = per_chain_gain;
 	double cur_lo_hz = app->band.active_lo_hz;
 	int cur_filter_mhz = app->band.active_filter_mhz;
 	struct radio_plan plan = {
 		.lo_hz = (uint64_t)llround(cur_lo_hz),
 		.bw = o->pipe.fs == 160e6 ? 2 : o->pipe.fs == 80e6 ? 1 : 0,
 		.filter_mhz = (uint32_t)cur_filter_mhz,
-		.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna,
-		.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf,
+		.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? r_top.lna : o->lna,
+		.lpf = o->gain_mode == GAIN_AUTO ? r_top.lpf : o->lpf,
 	};
 	int init_gm = o->gain_mode, init_lna = o->lna, init_lpf = o->lpf;
 	struct esb_pipe_cfg cfg = o->pipe;
@@ -1894,7 +1902,7 @@ static int session(struct app_ctx *app)
 	if (init_gm == GAIN_AGC)
 		esb_pipe_gain(p, 0, ESB_GAIN_UNKNOWN);
 	else if (init_gm == GAIN_FIXED)
-		esb_pipe_gain(p, 0, fixed_gain_less_db(init_lna, init_lpf));
+		esb_pipe_gain(p, 0, esb_gain_fixed_less_db(init_lna, init_lpf));
 	pthread_mutex_lock(&app->lock);
 	app->pipe = p;
 	pthread_mutex_unlock(&app->lock);
@@ -1928,6 +1936,10 @@ static int session(struct app_ctx *app)
 
 		uint64_t last_tick_ns = mono_ns();
 		int win_ms = 0, win_peak = 0, win_clips = 0, win_oob_clips = 0, win_hots = 0;
+		int g_ms = 0;
+		int g_peak[ESB_GAIN_CHAINS] = { 0, 0 };
+		int g_clips[ESB_GAIN_CHAINS] = { 0, 0 };
+		int g_hots[ESB_GAIN_CHAINS] = { 0, 0 };
 
 		while (!stopping && !atomic_load(&d->done)) {
 			usleep(50000);
@@ -1940,6 +1952,7 @@ static int session(struct app_ctx *app)
 				dt_ms = 1000;
 			last_tick_ns = now;
 			win_ms += dt_ms;
+			g_ms += dt_ms;
 
 			esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
 			int t_peak = esb_pipe_take_peak(p);
@@ -1953,7 +1966,18 @@ static int session(struct app_ctx *app)
 			win_oob_clips += t_oob;
 			win_hots += t_hots;
 
+			for (int ch = 0; ch < ESB_GAIN_CHAINS; ch++) {
+				int c_pk = 0, c_cl = 0, c_ht = 0;
+
+				esb_pipe_take_chain_metrics(p, ch, &c_pk, &c_cl, &c_ht);
+				if (c_pk > g_peak[ch])
+					g_peak[ch] = c_pk;
+				g_clips[ch] += c_cl;
+				g_hots[ch] += c_ht;
+			}
+
 			int is_clip_win = (win_ms >= 1000);
+			int is_gain_tick = (g_ms >= ESB_GAIN_TICK_MS);
 			int f_trk = 0;
 			uint64_t f_lo = 0, f_hi = 0;
 
@@ -1972,6 +1996,8 @@ static int session(struct app_ctx *app)
 				.follow_hi = f_hi,
 			};
 			struct esb_band_action bact = { 0 };
+			struct esb_gain_action gact = { 0 };
+			int do_auto_gain = 0;
 
 			pthread_mutex_lock(&app->lock);
 			if (t_oob > 0)
@@ -1988,6 +2014,8 @@ static int session(struct app_ctx *app)
 			app->pending_lo = 0;
 
 			esb_band_ctrl_step(&app->band, &bsamp, &bact);
+			if (bact.hold_gain)
+				esb_gain_ctrl_hold(&app->gain, 1000);
 			if (bact.set_filter) {
 				do_filter = 1;
 				rf_mhz = bact.filter_mhz;
@@ -1998,6 +2026,18 @@ static int session(struct app_ctx *app)
 				new_cmin = bact.ch_min;
 				new_cmax = bact.ch_max;
 				new_cstr = bact.ch_strict;
+			}
+			if (!do_gain && cur_gm == GAIN_AUTO && is_gain_tick) {
+				struct esb_gain_sample gsamp = {
+					.dt_ms = g_ms,
+					.peak = { g_peak[0], g_peak[1] },
+					.clips = { g_clips[0], g_clips[1] },
+					.hots = { g_hots[0], g_hots[1] },
+					.hold = bact.hold_gain ? 1 : 0,
+				};
+
+				esb_gain_ctrl_step(&app->gain, &gsamp, &gact);
+				do_auto_gain = gact.any_changed;
 			}
 			pthread_mutex_unlock(&app->lock);
 
@@ -2031,34 +2071,67 @@ static int session(struct app_ctx *app)
 						say("gain agc failed: %s", err.text);
 				} else if (gm == GAIN_FIXED) {
 					if (!radio_gain(&io, rlna, rlpf, &err))
-						esb_pipe_gain(p, esb_pipe_newest(p), fixed_gain_less_db(rlna, rlpf));
+						esb_pipe_gain(p, esb_pipe_newest(p), esb_gain_fixed_less_db(rlna, rlpf));
 					else
 						say("gain %d,%d failed: %s", rlna, rlpf, err.text);
 				} else {
-					if (!radio_gain(&io, ladder[0][0], ladder[0][1], &err)) {
+					if (!radio_gain(&io, r_top.lna, r_top.lpf, &err)) {
+						pthread_mutex_lock(&app->lock);
+						esb_gain_ctrl_reset(&app->gain);
 						rung = 0;
-						quiet = 0;
-						esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[0]);
+						pthread_mutex_unlock(&app->lock);
+						esb_pipe_gain(p, esb_pipe_newest(p), r_top.less_db);
 					} else {
 						say("gain auto failed: %s", err.text);
 					}
 				}
-			} else if (cur_gm == GAIN_AUTO && is_clip_win && !bact.hold_gain) {
-				int to = rung;
+			} else if (do_auto_gain) {
+				int applied = 0;
 
-				quiet = (win_clips < CLIP_LOOKS_UP && win_hots < HOT_LOOKS_UP) ? quiet + 1 : 0;
-				if (win_peak >= CLIP && win_clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
-					to = rung + 1;
-				else if (quiet >= QUIET_SECONDS && rung > 0)
-					to = rung - 1;
-				if (to != rung) {
-					esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[to]);
-					if (!radio_gain(&io, ladder[to][0], ladder[to][1], &err)) {
-						rung = to;
-						quiet = 0;
-					} else {
-						esb_pipe_gain(p, esb_pipe_newest(p), ladder_less_db[rung]);
+				if (per_chain_gain && cfg.dual_rx) {
+					int chain_ok = 1;
+
+					for (int ch = 0; ch < ESB_GAIN_CHAINS; ch++) {
+						if (!gact.changed[ch])
+							continue;
+						if (radio_gain_chain(&io, 0, (uint32_t)ch, gact.lna[ch],
+								     gact.lpf[ch], &err) != 0) {
+							chain_ok = 0;
+							break;
+						}
 					}
+					if (chain_ok) {
+						applied = 1;
+					} else {
+						/* Graceful fallback to global radio_gain() on legacy WM firmware. */
+						say("per-chain gain unsupported (%s); falling back to global gain",
+						    err.text);
+						per_chain_gain = 0;
+						pthread_mutex_lock(&app->lock);
+						esb_gain_ctrl_set_chains(&app->gain, 1);
+						app->per_chain_gain = 0;
+						int mr = esb_gain_ctrl_max_rung(&app->gain);
+						pthread_mutex_unlock(&app->lock);
+						struct esb_gain_rung gr = esb_gain_ladder_rung(mr);
+
+						if (!radio_gain(&io, gr.lna, gr.lpf, &err)) {
+							gact.eff_less_db = gr.less_db;
+							applied = 1;
+						}
+					}
+				} else {
+					if (!radio_gain(&io, gact.lna[0], gact.lpf[0], &err))
+						applied = 1;
+				}
+				if (applied)
+					esb_pipe_gain(p, esb_pipe_newest(p), gact.eff_less_db);
+			}
+			if (is_gain_tick) {
+				g_ms = 0;
+				for (int ch = 0; ch < ESB_GAIN_CHAINS; ch++) {
+					g_peak[ch] = 0;
+					g_clips[ch] = 0;
+					g_hots[ch] = 0;
 				}
 			}
 			if (is_clip_win) {
@@ -2069,9 +2142,10 @@ static int session(struct app_ctx *app)
 				win_hots = 0;
 			}
 			pthread_mutex_lock(&app->lock);
+			rung = esb_gain_ctrl_max_rung(&app->gain);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			if (is_clip_win || do_filter || do_lo || do_gain)
+			if (is_clip_win || do_filter || do_lo || do_gain || do_auto_gain)
 				write_status(app);
 			if (do_filter || do_lo || do_gain)
 				publish_state(o, cur_lo_hz, cur_filter_mhz, 1);
@@ -2199,6 +2273,8 @@ int main(int argc, char **argv)
 		return usage();
 	esb_band_ctrl_init(&app.band, o.band_mode, o.pipe.lo_hz, o.filter_mhz,
 			   o.adaptive_filter, o.sweep_dwell_ms);
+	esb_gain_ctrl_init(&app.gain, o.pipe.dual_rx ? ESB_GAIN_CHAINS : 1);
+	app.per_chain_gain = o.pipe.dual_rx ? 1 : 0;
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);

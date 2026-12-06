@@ -478,6 +478,9 @@
  *           in five on another unit's two MT7977s [measured]), as it
  *           does at a new lock. This is the least that switches them: the
  *           synthesizer and the other chains are left alone
+ *   GAIN_CHAIN RF_A_CHAIN = chain (0..chains-1), b = lna (0..4) or RF_GAIN_AGC,
+ *           c = lpf (0..9): sets only MT7996_PHY_RXGAIN(band, chain) and reads
+ *           it back (OUT(0)), leaving the band's other chains untouched
  * res: MT7996_PROBE_CTL_OK; RF_UNLOCKED (TUNE); or a failure code | the
  * failing op of the expansion << 8 (MT7996_PROBE_CTL_STATUS_*), with BAD_OP
  * when our WM has not published its builder and BAD_ARG when it refuses
@@ -485,6 +488,7 @@
  * ------------------------------------------------------------------------ */
 #define   MT7996_PROBE_CTL_RF_A_CMD       HW_GENMASK(7, 0)
 #define   MT7996_PROBE_CTL_RF_A_BAND      HW_GENMASK(15, 8)
+#define   MT7996_PROBE_CTL_RF_A_CHAIN     HW_GENMASK(23, 16)
 #define   MT7996_PROBE_CTL_RF_TUNE        1u
 #define   MT7996_PROBE_CTL_RF_GAIN        2u
 #define   MT7996_PROBE_CTL_RF_FILTER      3u
@@ -494,6 +498,7 @@
 #define   MT7996_PROBE_CTL_RF_BAND        7u
 #define   MT7996_PROBE_CTL_RF_HOLD        8u
 #define   MT7996_PROBE_CTL_RF_REPHASE     9u
+#define   MT7996_PROBE_CTL_RF_GAIN_CHAIN  10u
 /* How far from its last lock a HOLD moves the LO. On the MT7977s the phase between the chains
  * stayed within a few degrees over 16 MHz either way and the settled tuning-voltage reading
  * within 5..26 of its window 3..28 (4900..7100 MHz); the MT7976 uses more of the window for the

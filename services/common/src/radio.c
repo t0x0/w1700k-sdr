@@ -215,22 +215,29 @@ int radio_put_eeprom(const struct radio_io *io, const uint8_t *image, struct rad
 }
 
 RADIO_SMALL
-int radio_rf(const struct radio_io *io, uint32_t command, uint32_t band, uint32_t b, uint32_t c,
-	     uint32_t *outs, struct radio_err *err)
+static int radio_rf_raw(const struct radio_io *io, uint32_t a, uint32_t b, uint32_t c,
+			uint32_t *outs, struct radio_err *err)
 {
-	const uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_RF, command | band << 8, b, c } };
+	const uint32_t op[1][4] = { { MT7996_PROBE_CTL_OP_RF, a, b, c } };
 	uint32_t req = 0, status = 0, res = 0, block[4 + MT7996_PROBE_CTL_RF_OUT_MAX];
 
 	if (post(io, op, 1, &req, err) || finish(io, req, &res, 1, 2000, &status, err))
 		return -1;
 	if (status)
-		return fail(err, "RF command %u on band %u: status %u at op %u of its program", command, band,
-			    status & 0xffu, res >> 8);
+		return fail(err, "RF command %u on band %u: status %u at op %u of its program",
+			    a & 0xffu, (a >> 8) & 0xffu, status & 0xffu, res >> 8);
 	if (rd(io, MT7996_PROBE_CTL_RF_BASE, block, 4 + MT7996_PROBE_CTL_RF_OUT_MAX, err))
 		return -1;
 	if (outs)
 		memcpy(outs, block + 4, MT7996_PROBE_CTL_RF_OUT_MAX * sizeof(*outs));
 	return (int)res;
+}
+
+RADIO_SMALL
+int radio_rf(const struct radio_io *io, uint32_t command, uint32_t band, uint32_t b, uint32_t c,
+	     uint32_t *outs, struct radio_err *err)
+{
+	return radio_rf_raw(io, command | (band << 8), b, c, outs, err);
 }
 
 /* ---- radio commands (firmware/radio/radio_cmd.h) ---------------------------------------------- */
@@ -346,6 +353,19 @@ RADIO_SMALL
 int radio_gain(const struct radio_io *io, int lna, int lpf, struct radio_err *err)
 {
 	return radio_gain_band(io, 0, lna, lpf, err);
+}
+
+RADIO_SMALL
+int radio_gain_chain(const struct radio_io *io, uint32_t band, uint32_t chain, int lna, int lpf,
+		     struct radio_err *err)
+{
+	if (band > 0xffu || chain > 0xffu)
+		return fail(err, "invalid gain target band %u chain %u", band, chain);
+	uint32_t a = MT7996_PROBE_CTL_RF_GAIN_CHAIN | (band << 8) | (chain << 16);
+	int rc = lna < 0 ? radio_rf_raw(io, a, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, err)
+			 : radio_rf_raw(io, a, (uint32_t)lna, (uint32_t)lpf, NULL, err);
+
+	return rc < 0 ? -1 : 0;
 }
 
 /* ---- Warm-radio fast handoff (T0-07) --------------------------------------------------------- */

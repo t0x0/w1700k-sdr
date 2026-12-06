@@ -45,6 +45,8 @@
  * rfctl_gain(band, lna, lpf)  Every chain's RXGAIN forced to (lna 0..4, lpf 0..9) in sets A
  *     and B (phy.h MT7996_PHY_RXGAIN_FORCE_AB), or handed to the AGC with lna = RFCTL_GAIN_AGC;
  *     then every chain's word read back.
+ * rfctl_gain_chain(band, chain, lna, lpf)  Single chain's RXGAIN forced to (lna 0..4, lpf 0..9)
+ *     or handed to the AGC, then read back; leaves the band's other chains untouched.
  * rfctl_filter(band, mhz)  Every chain's analog filter to mhz (20, 40, 80, 160, 320) at whatever
  *     bandwidth the channel has: rfctl_filter_regs' ADIE_RX_BW and ADIE_CHSET_933, on the MT7976
  *     also MT7976_RXF_125 [22:20] and the RC trim; then every chain's ADIE_RX_BW_RB read (on band
@@ -109,6 +111,8 @@ uint32_t rfctl_hold(uint32_t band, uint64_t hz, struct rfctl_op *ops, uint32_t m
 		    uint32_t *health);
 uint32_t rfctl_rephase(uint32_t band, uint32_t chain, struct rfctl_op *ops, uint32_t max);
 uint32_t rfctl_gain(uint32_t band, uint32_t lna, uint32_t lpf, struct rfctl_op *ops, uint32_t max);
+uint32_t rfctl_gain_chain(uint32_t band, uint32_t chain, uint32_t lna, uint32_t lpf,
+			  struct rfctl_op *ops, uint32_t max);
 uint32_t rfctl_filter(uint32_t band, uint32_t mhz, struct rfctl_op *ops, uint32_t max);
 uint32_t rfctl_trim(uint32_t band, uint32_t code, struct rfctl_op *ops, uint32_t max);
 uint32_t rfctl_status(uint32_t band, struct rfctl_op *ops, uint32_t max);

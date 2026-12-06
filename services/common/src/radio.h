@@ -92,6 +92,8 @@ int radio_cmd(const struct radio_io *io, const char *name, uint32_t op, uint32_t
 	      uint32_t a3, int timeout_ms, struct radio_err *err);
 int radio_gain(const struct radio_io *io, int lna, int lpf, struct radio_err *err);
 int radio_gain_band(const struct radio_io *io, uint32_t band, int lna, int lpf, struct radio_err *err);
+int radio_gain_chain(const struct radio_io *io, uint32_t band, uint32_t chain, int lna, int lpf,
+		     struct radio_err *err);
 /* The whole of it, from a WM that has just been downloaded to band 0 selected, set up and in
  * lock. eeprom: RADIO_EEPROM_BYTES. */
 int radio_bring_up(const struct radio_io *io, const struct radio_plan *plan, const uint8_t *eeprom,

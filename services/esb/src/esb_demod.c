@@ -806,3 +806,802 @@ int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq, float *pwr,
 		return 0;
 	return esb_demod_slice(freq, pwr, nf, af, al, sps, mw, p_thr, bits, max_bits, NULL);
 }
+
+/* ---- Preamble/Address-Aided CFO Refinement & 4-State GFSK Viterbi MLSE (PSP + SOVA) ---------- */
+
+/* Abramowitz & Stegun 7.1.26 erf(x) (max error < 1.5e-7; avoids pulling libm erff tables). */
+static float fast_erff(float x)
+{
+	float ax = fabsf(x);
+	float t = 1.0f / (1.0f + 0.3275911f * ax);
+	float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t +
+		      0.254829592f) * t;
+	float y = 1.0f - poly * expf(-ax * ax);
+
+	return x < 0.0f ? -y : y;
+}
+
+/* Exact BT=0.5 3-symbol Gaussian frequency pulse g[0..3*sps-1] normalized so steady +1 yields
+ * unit mean instantaneous frequency per sample across each symbol period. */
+static void gfsk_pulse_bt05(int sps, float *g)
+{
+	const float k_erf = 2.66822313f;	/* sqrt(2) * pi * BT / sqrt(ln 2) for BT = 0.5 */
+	const float half_n = 0.5f * (float)(3 * sps - 1);
+	const float inv_sps = 1.0f / (float)sps;
+
+	for (int i = 0; i < 3 * sps; i++) {
+		float t = ((float)i - half_n) * inv_sps;
+
+		g[i] = 0.5f * (fast_erff(k_erf * (t + 0.5f)) - fast_erff(k_erf * (t - 0.5f)));
+	}
+	float sum = 0.0f;
+
+	for (int j = 0; j < sps; j++)
+		sum += g[j] + g[j + sps] + g[j + 2 * sps];
+	float norm = sum > 1e-9f ? ((float)sps / sum) : 1.0f;
+
+	for (int i = 0; i < 3 * sps; i++)
+		g[i] *= norm;
+}
+
+/* Generate conjugate complex BT=0.5 GFSK reference waveform exp(-j * phi[n]) for `bits[0..nb-1]`
+ * with left/right boundary bits `prev_bit`/`next_bit` (-1 for neutral zero boundary). */
+static void gfsk_conj_ref(const uint8_t *bits, int nb, int prev_bit, int next_bit,
+			  int sps, float h_mod, const float *g, float *rr, float *ri)
+{
+	const float dev = (float)(M_PI * (double)h_mod / (double)sps);
+	const float *g_next = g;
+	const float *g_cur = g + sps;
+	const float *g_prev = g + 2 * sps;
+	float ph = 0.0f;
+
+	for (int k = 0; k < nb; k++) {
+		float bp = (k > 0) ? (bits[k - 1] ? 1.0f : -1.0f)
+				   : (prev_bit < 0 ? 0.0f : (prev_bit ? 1.0f : -1.0f));
+		float bc = bits[k] ? 1.0f : -1.0f;
+		float bn = (k + 1 < nb) ? (bits[k + 1] ? 1.0f : -1.0f)
+					: (next_bit < 0 ? 0.0f : (next_bit ? 1.0f : -1.0f));
+		int base = k * sps;
+
+		for (int j = 0; j < sps; j++) {
+			rr[base + j] = cosf(ph);
+			ri[base + j] = -sinf(ph);
+			ph += dev * (bp * g_prev[j] + bc * g_cur[j] + bn * g_next[j]);
+		}
+	}
+}
+
+struct cfo_match_res {
+	float score;
+	double dw_rad;
+	int offset;
+};
+
+/* Search derotated window `xr/xi[0..win_n-1]` for modulation-stripped reference `rr/ri[0..ref_n-1]`
+ * using `n_blk` coherent sub-blocks across 9 coarse CFO bins in [-0.12, +0.12] rad/sample, then
+ * refine the winning match with full-resolution lag autocorrelation over `[trim, ref_n - trim)`. */
+static __attribute__((noinline)) void cfo_correlate_ref(const float *xr, const float *xi, int win_n,
+			      const float *rr, const float *ri, int ref_n,
+			      int step_o, int n_blk, int trim, int lag_fine,
+			      struct cfo_match_res *best)
+{
+	enum { N_GRID = 9, MAX_BLK = 16 };
+	static const float grid_dw[N_GRID] = {
+		-0.12f, -0.09f, -0.06f, -0.03f, 0.0f, 0.03f, 0.06f, 0.09f, 0.12f
+	};
+
+	if (win_n < ref_n || ref_n < 16 || n_blk < 2 || n_blk > MAX_BLK)
+		return;
+
+	int blk_len = ref_n / n_blk;
+
+	if (blk_len < 1) {
+		n_blk = ref_n;
+		if (n_blk > MAX_BLK)
+			n_blk = MAX_BLK;
+		blk_len = ref_n / n_blk;
+	}
+	float g_cr[N_GRID][MAX_BLK], g_ci[N_GRID][MAX_BLK];
+
+	for (int gi = 0; gi < N_GRID; gi++) {
+		float w = grid_dw[gi];
+
+		for (int b = 0; b < n_blk; b++) {
+			float center = ((float)b + 0.5f) * (float)blk_len;
+			float ang = -w * center;
+
+			g_cr[gi][b] = cosf(ang);
+			g_ci[gi][b] = sinf(ang);
+		}
+	}
+
+	/* Sliding energy prefix for fast normalized correlation magnitude. */
+	int lim = win_n - ref_n + 1;
+	float best_sc = -1.0f;
+	int best_o = -1, best_gi = 4;
+
+	for (int o = 0; o < lim; o += step_o) {
+		float br[MAX_BLK], bi[MAX_BLK];
+		float en = 0.0f;
+
+		for (int b = 0; b < n_blk; b++) {
+			int m0 = b * blk_len;
+			int m1 = (b + 1 == n_blk) ? ref_n : (m0 + blk_len);
+			float sr = 0.0f, si = 0.0f;
+
+			for (int m = m0; m < m1; m++) {
+				float a = xr[o + m], c = xi[o + m];
+				float d = rr[m], e = ri[m];
+
+				en += a * a + c * c;
+				sr += a * d - c * e;
+				si += a * e + c * d;
+			}
+			br[b] = sr;
+			bi[b] = si;
+		}
+		if (en <= 1e-12f)
+			continue;
+		float inv_norm = 1.0f / sqrtf((float)ref_n * en);
+
+		for (int gi = 0; gi < N_GRID; gi++) {
+			float tr = 0.0f, ti = 0.0f;
+
+			for (int b = 0; b < n_blk; b++) {
+				tr += br[b] * g_cr[gi][b] - bi[b] * g_ci[gi][b];
+				ti += br[b] * g_ci[gi][b] + bi[b] * g_cr[gi][b];
+			}
+			float sc = sqrtf(tr * tr + ti * ti) * inv_norm;
+
+			if (sc > best_sc) {
+				best_sc = sc;
+				best_o = o;
+				best_gi = gi;
+			}
+		}
+	}
+
+	if (best_o < 0)
+		return;
+
+	/* Local +-1 sample refinement when coarse search used stride > 1. */
+	if (step_o > 1) {
+		int o_lo = best_o > 0 ? best_o - 1 : 0;
+		int o_hi = best_o + 1 < lim ? best_o + 1 : lim - 1;
+
+		for (int o = o_lo; o <= o_hi; o++) {
+			if (o == best_o)
+				continue;
+			float br[MAX_BLK], bi[MAX_BLK];
+			float en = 0.0f;
+
+			for (int b = 0; b < n_blk; b++) {
+				int m0 = b * blk_len;
+				int m1 = (b + 1 == n_blk) ? ref_n : (m0 + blk_len);
+				float sr = 0.0f, si = 0.0f;
+
+				for (int m = m0; m < m1; m++) {
+					float a = xr[o + m], c = xi[o + m];
+					float d = rr[m], e = ri[m];
+
+					en += a * a + c * c;
+					sr += a * d - c * e;
+					si += a * e + c * d;
+				}
+				br[b] = sr;
+				bi[b] = si;
+			}
+			if (en <= 1e-12f)
+				continue;
+			float inv_norm = 1.0f / sqrtf((float)ref_n * en);
+
+			for (int gi = 0; gi < N_GRID; gi++) {
+				float tr = 0.0f, ti = 0.0f;
+
+				for (int b = 0; b < n_blk; b++) {
+					tr += br[b] * g_cr[gi][b] - bi[b] * g_ci[gi][b];
+					ti += br[b] * g_ci[gi][b] + bi[b] * g_cr[gi][b];
+				}
+				float sc = sqrtf(tr * tr + ti * ti) * inv_norm;
+
+				if (sc > best_sc) {
+					best_sc = sc;
+					best_o = o;
+					best_gi = gi;
+				}
+			}
+		}
+	}
+
+	if (best_sc <= best->score)
+		return;
+
+	/* Full-resolution fine residual CFO via lag autocorrelation on inner [trim, ref_n - trim). */
+	double dw0 = (double)grid_dw[best_gi];
+	int i0 = trim;
+	int i1 = ref_n - trim;
+
+	if (i1 - i0 <= lag_fine + 2) {
+		i0 = 0;
+		i1 = ref_n;
+	}
+	int lag = lag_fine;
+
+	if (lag > 40)
+		lag = 40;
+	if (lag >= i1 - i0)
+		lag = (i1 - i0) / 2;
+	if (lag < 1)
+		lag = 1;
+
+	double ac_r = 0.0, ac_i = 0.0;
+	double sr_step = cos(-dw0), si_step = sin(-dw0);
+	double cr = cos(-dw0 * (double)i0), ci = sin(-dw0 * (double)i0);
+	double cr_l = cos(-dw0 * (double)(i0 + lag)), ci_l = sin(-dw0 * (double)(i0 + lag));
+
+	for (int m = i0; m + lag < i1; m++) {
+		int m2 = m + lag;
+		/* y0 = x[o+m] * ref[m] * exp(-j*dw0*m) */
+		double xr0 = (double)xr[best_o + m], xi0 = (double)xi[best_o + m];
+		double yr0 = xr0 * (double)rr[m] - xi0 * (double)ri[m];
+		double yi0 = xr0 * (double)ri[m] + xi0 * (double)rr[m];
+		double z0r = yr0 * cr - yi0 * ci;
+		double z0i = yr0 * ci + yi0 * cr;
+
+		double xr1 = (double)xr[best_o + m2], xi1 = (double)xi[best_o + m2];
+		double yr1 = xr1 * (double)rr[m2] - xi1 * (double)ri[m2];
+		double yi1 = xr1 * (double)ri[m2] + xi1 * (double)rr[m2];
+		double z1r = yr1 * cr_l - yi1 * ci_l;
+		double z1i = yr1 * ci_l + yi1 * cr_l;
+
+		ac_r += z1r * z0r + z1i * z0i;
+		ac_i += z1i * z0r - z1r * z0i;
+
+		double ncr = cr * sr_step - ci * si_step;
+		ci = cr * si_step + ci * sr_step;
+		cr = ncr;
+		double ncrl = cr_l * sr_step - ci_l * si_step;
+		ci_l = cr_l * si_step + ci_l * sr_step;
+		cr_l = ncrl;
+	}
+	double fine = (ac_r * ac_r + ac_i * ac_i > 1e-24) ? (atan2(ac_i, ac_r) / (double)lag) : 0.0;
+	double dw_tot = dw0 + fine;
+
+	if (dw_tot > 0.16)
+		dw_tot = 0.16;
+	else if (dw_tot < -0.16)
+		dw_tot = -0.16;
+
+	best->score = best_sc;
+	best->dw_rad = dw_tot;
+	best->offset = best_o;
+}
+
+int esb_demod_refine_cfo(const cf *iq, int nsamp, int act_first, int act_last, int sps,
+			 double init_cfo_rad, const struct esb_known_addr *known, int n_known,
+			 struct esb_cfo_ref *out)
+{
+	enum { REF_WIN_MAX = 640, REF_MAX = 320, MAX_KNOWN_TRY = 16 };
+
+	if (!out)
+		return 0;
+	float h_nom = (sps == 32) ? 1.28f : 0.32f;
+
+	out->cfo_rad = init_cfo_rad;
+	out->h_mod = h_nom;
+	out->score = 0.0f;
+	out->anchor_sample = -1;
+	out->anchor_is_known = 0;
+
+	if (!iq || nsamp < 16 * sps || (sps != 4 && sps != 8 && sps != 32))
+		return 0;
+
+	const int dec = (sps == 32) ? 4 : 1;
+	const int sps_e = sps / dec;
+	int pad = 4 * sps;
+	int lo = act_first > pad ? act_first - pad : 0;
+	int hi = act_last + pad < nsamp ? act_last + pad : nsamp;
+
+	if (hi - lo < 16 * sps) {
+		lo = 0;
+		hi = nsamp;
+	}
+	int win_n = (hi - lo) / dec;
+
+	if (win_n > REF_WIN_MAX)
+		win_n = REF_WIN_MAX;
+	if (win_n < 12 * sps_e)
+		return 0;
+
+	/* Derotate prefix [lo, lo + win_n * dec) by -init_cfo_rad (and boxcar-decimate 4x for 250k). */
+	float xr[REF_WIN_MAX], xi[REF_WIN_MAX];
+	double sr = cos(-init_cfo_rad), si = sin(-init_cfo_rad);
+	double cr = 1.0, ci = 0.0;
+
+	if (dec == 1) {
+		for (int i = 0; i < win_n; i++) {
+			double a = (double)crealf(iq[lo + i]);
+			double b = (double)cimagf(iq[lo + i]);
+
+			xr[i] = (float)(a * cr - b * ci);
+			xi[i] = (float)(a * ci + b * cr);
+			double ncr = cr * sr - ci * si;
+
+			ci = cr * si + ci * sr;
+			cr = ncr;
+		}
+	} else {
+		const float inv_d = 1.0f / (float)dec;
+
+		for (int i = 0; i < win_n; i++) {
+			double sumr = 0.0, sumi = 0.0;
+
+			for (int d = 0; d < dec; d++) {
+				int idx = lo + i * dec + d;
+				double a = (double)crealf(iq[idx]);
+				double b = (double)cimagf(iq[idx]);
+
+				sumr += a * cr - b * ci;
+				sumi += a * ci + b * cr;
+				double ncr = cr * sr - ci * si;
+
+				ci = cr * si + ci * sr;
+				cr = ncr;
+			}
+			xr[i] = (float)sumr * inv_d;
+			xi[i] = (float)sumi * inv_d;
+		}
+	}
+
+	float g[3 * 8];
+	float rr[REF_MAX], ri[REF_MAX];
+
+	gfsk_pulse_bt05(sps_e, g);
+
+	/* 1. Try confirmed known addresses first (up to 40-bit coherent integration -> <2 kHz std). */
+	struct cfo_match_res best = { .score = 0.0f, .dw_rad = 0.0, .offset = -1 };
+	int best_known_idx = -1;
+
+	if (known && n_known > 0) {
+		int tries = n_known < MAX_KNOWN_TRY ? n_known : MAX_KNOWN_TRY;
+		int step_o = (sps_e >= 8) ? 2 : 1;
+
+		for (int ki = 0; ki < tries; ki++) {
+			int alen = known[ki].addr_len;
+
+			if (alen < ESB_ADDR_MIN || alen > ESB_ADDR_MAX)
+				continue;
+			uint8_t abits[ESB_ADDR_MAX * 8];
+			int nb = alen * 8;
+			int is_xn = (known[ki].kind == ESB_XN297 || known[ki].kind == ESB_XN297_ENHANCED);
+
+			for (int j = 0; j < alen; j++) {
+				uint8_t byte = known[ki].addr[j];
+
+				if (is_xn)
+					byte ^= xn297_scramble[j];
+				for (int bit = 0; bit < 8; bit++)
+					abits[j * 8 + bit] = (uint8_t)((byte >> (7 - bit)) & 1u);
+			}
+			int ref_n = nb * sps_e;
+
+			if (ref_n > REF_MAX || ref_n > win_n)
+				continue;
+			int prev_b = is_xn ? 1 : (int)(abits[0] ^ 1u);
+
+			gfsk_conj_ref(abits, nb, prev_b, -1, sps_e, h_nom, g, rr, ri);
+			int search_n = ref_n + 44 * sps_e;
+
+			if (search_n > win_n)
+				search_n = win_n;
+			float prev_sc = best.score;
+
+			cfo_correlate_ref(xr, xi, search_n, rr, ri, ref_n, step_o, 16,
+					  sps_e, ref_n / 3, &best);
+			if (best.score > prev_sc) {
+				best_known_idx = ki;
+				if (best.score >= 0.72f)
+					break;
+			}
+		}
+	}
+
+	if (best_known_idx >= 0 && best.score >= 0.45f) {
+		out->cfo_rad = init_cfo_rad + best.dw_rad / (double)dec;
+		out->score = best.score;
+		out->anchor_sample = lo + best.offset * dec;
+		out->anchor_is_known = 1;
+
+		/* Optional 4-point modulation-index check at the single locked offset (<2 us) so
+		 * non-standard clone transmitters (h=0.25..0.46) get matched MLSE templates too. */
+		static const float h_cand_fast[4] = { 0.26f, 0.32f, 0.38f, 0.45f };
+		static const float h_cand_250k[4] = { 1.05f, 1.28f, 1.40f, 1.52f };
+		const float *hc = (sps == 32) ? h_cand_250k : h_cand_fast;
+		const struct esb_known_addr *ka = &known[best_known_idx];
+		uint8_t abits[ESB_ADDR_MAX * 8];
+		int alen = ka->addr_len;
+		int nb = alen * 8;
+		int ref_n = nb * sps_e;
+		int is_xn = (ka->kind == ESB_XN297 || ka->kind == ESB_XN297_ENHANCED);
+
+		for (int j = 0; j < alen; j++) {
+			uint8_t byte = ka->addr[j];
+
+			if (is_xn)
+				byte ^= xn297_scramble[j];
+			for (int bit = 0; bit < 8; bit++)
+				abits[j * 8 + bit] = (uint8_t)((byte >> (7 - bit)) & 1u);
+		}
+		int prev_b = is_xn ? 1 : (int)(abits[0] ^ 1u);
+		float best_hm = h_nom, best_mag = -1.0f;
+		double dwr = best.dw_rad;
+
+		for (int hi_i = 0; hi_i < 4; hi_i++) {
+			gfsk_conj_ref(abits, nb, prev_b, -1, sps_e, hc[hi_i], g, rr, ri);
+			double dcr = 1.0, dci = 0.0, dsr = cos(-dwr), dsi = sin(-dwr);
+			double tr = 0.0, ti = 0.0;
+
+			for (int m = 0; m < ref_n; m++) {
+				double a = (double)xr[best.offset + m];
+				double b = (double)xi[best.offset + m];
+				double yr = a * (double)rr[m] - b * (double)ri[m];
+				double yi = a * (double)ri[m] + b * (double)rr[m];
+
+				tr += yr * dcr - yi * dci;
+				ti += yr * dci + yi * dcr;
+				double ncr = dcr * dsr - dci * dsi;
+
+				dci = dcr * dsi + dci * dsr;
+				dcr = ncr;
+			}
+			float mag = (float)hypot(tr, ti);
+			/* Mild 3% prior preference for nominal nRF24 h while preserving clone h adaptation. */
+			if (hi_i == 1)
+				mag *= 1.03f;
+			if (mag > best_mag) {
+				best_mag = mag;
+				best_hm = hc[hi_i];
+			}
+		}
+		out->h_mod = best_hm;
+		return 1;
+	}
+
+	/* 2. Preamble-only fallback (0xAA / 0x55 8-bit modulation-stripped coherent search). */
+	static const uint8_t pre_pats[2][8] = {
+		{ 1, 0, 1, 0, 1, 0, 1, 0 },
+		{ 0, 1, 0, 1, 0, 1, 0, 1 },
+	};
+	int ref_n = 8 * sps_e;
+	int search_n = ref_n + 24 * sps_e;
+
+	if (search_n > win_n)
+		search_n = win_n;
+	best = (struct cfo_match_res){ .score = 0.0f, .dw_rad = 0.0, .offset = -1 };
+	for (int pi = 0; pi < 2; pi++) {
+		gfsk_conj_ref(pre_pats[pi], 8, pre_pats[pi][1], pre_pats[pi][0], sps_e, h_nom, g, rr, ri);
+		cfo_correlate_ref(xr, xi, search_n, rr, ri, ref_n, 1, 8, sps_e, 3 * sps_e, &best);
+	}
+	if (best.score >= 0.55f) {
+		out->cfo_rad = init_cfo_rad + best.dw_rad / (double)dec;
+		out->score = best.score;
+		out->anchor_sample = lo + best.offset * dec;
+		out->anchor_is_known = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* 4-State GFSK Viterbi MLSE with Per-Survivor Phase+Frequency Processing (PSP) and 2-step SOVA.
+ * State s = (b_{k-1}, b_k) in {0..3}; transition (s, b_{k+1}) -> ns = ((s & 1) << 1) | b_{k+1}.
+ * Sliding-window traceback of depth 32 requires only 640 B stack and zero heap allocations. */
+int esb_demod_mlse4(const cf *iq, int nsamp, int act_first, int act_last, int sps,
+		    double cfo_rad, float h_mod, int anchor_sample,
+		    uint8_t *bits, float *llr, int max_bits, int *start_sample_out)
+{
+	enum { TB_DEPTH = 32, TB_MASK = TB_DEPTH - 1 };
+
+	if (!iq || !bits || nsamp < 4 * sps || (sps != 4 && sps != 8 && sps != 32) || max_bits <= 0)
+		return 0;
+
+	if (h_mod <= 0.05f)
+		h_mod = (sps == 32) ? 1.28f : 0.32f;
+
+	int pad = 4 * sps;
+	int lo = act_first > pad ? act_first - pad : 0;
+	int hi = act_last + pad < nsamp ? act_last + pad : nsamp;
+
+	if (hi - lo < 4 * sps) {
+		lo = 0;
+		hi = nsamp;
+	}
+
+	int s0 = lo;
+
+	if (anchor_sample >= 0 && anchor_sample + sps <= hi) {
+		if (anchor_sample >= lo)
+			s0 = anchor_sample - ((anchor_sample - lo) / sps) * sps;
+		else
+			s0 = anchor_sample;
+	} else {
+		/* Click-free complex differential eye-opening phase search across 0..sps-1. */
+		float metric[MAX_SPS] = { 0 };
+		int search_hi = lo + 128 * sps;
+
+		if (search_hi > hi - 1)
+			search_hi = hi - 1;
+		float dr_c = cosf((float)(-cfo_rad)), di_c = sinf((float)(-cfo_rad));
+		int phase = 0;
+
+		for (int start = lo; start + sps <= search_hi; start++) {
+			float zr = 0.0f, zi = 0.0f;
+
+			for (int j = 0; j < sps; j++) {
+				float ar = crealf(iq[start + j + 1]), ai = cimagf(iq[start + j + 1]);
+				float pr = crealf(iq[start + j]), pi_v = cimagf(iq[start + j]);
+				float re = ar * pr + ai * pi_v;
+				float im = ai * pr - ar * pi_v;
+
+				zr += re * dr_c - im * di_c;
+				zi += re * di_c + im * dr_c;
+			}
+			(void)zr;
+			metric[phase] += fabsf(zi);
+			if (++phase == sps)
+				phase = 0;
+		}
+		int best_p = 0;
+
+		for (int p = 1; p < sps; p++)
+			if (metric[p] > metric[best_p])
+				best_p = p;
+		s0 = lo + best_p;
+	}
+
+	if (start_sample_out)
+		*start_sample_out = s0;
+
+	int n_syms = (hi - s0) / sps;
+
+	if (n_syms > max_bits)
+		n_syms = max_bits;
+	if (n_syms < 4)
+		return 0;
+
+	/* Precompute exact BT=0.5 3-symbol phase templates for triples 0..3 (4..7 are conjugates). */
+	float g[3 * MAX_SPS];
+	float tpl_r[4][MAX_SPS], tpl_i[4][MAX_SPS];
+	float end_r[8], end_i[8];
+
+	gfsk_pulse_bt05(sps, g);
+	const float dev = (float)(M_PI * (double)h_mod / (double)sps);
+	const float inv_sps = 1.0f / (float)sps;
+	const float *g_next = g;
+	const float *g_cur = g + sps;
+	const float *g_prev = g + 2 * sps;
+
+	for (int trip = 0; trip < 4; trip++) {
+		float bp = (trip & 4) ? 1.0f : -1.0f;
+		float bc = (trip & 2) ? 1.0f : -1.0f;
+		float bn = (trip & 1) ? 1.0f : -1.0f;
+		float ph = 0.0f;
+
+		for (int j = 0; j < sps; j++) {
+			tpl_r[trip][j] = cosf(ph) * inv_sps;
+			tpl_i[trip][j] = -sinf(ph) * inv_sps;
+			ph += dev * (bp * g_prev[j] + bc * g_cur[j] + bn * g_next[j]);
+		}
+		float er = cosf(ph), ei = sinf(ph);
+
+		end_r[trip] = er;
+		end_i[trip] = ei;
+		end_r[7 - trip] = er;
+		end_i[7 - trip] = -ei;
+	}
+
+	/* Per-survivor Viterbi state + 32-symbol sliding traceback buffer (640 B on stack). */
+	float pm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	float ph_r[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	float ph_i[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	float dw_st[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	uint8_t tb[TB_DEPTH][4];
+	float mg[TB_DEPTH][4];
+	const float alpha = (anchor_sample >= 0) ? 0.22f : 0.24f;
+	const float beta_freq = (anchor_sample >= 0) ? 0.008f : 0.015f;
+
+	/* Seed initial carrier phase from first active symbol so PSP locks immediately on bit 0. */
+	{
+		float sr0 = 0.0f, si0 = 0.0f;
+
+		for (int j = 0; j < sps; j++) {
+			sr0 += crealf(iq[s0 + j]);
+			si0 += cimagf(iq[s0 + j]);
+		}
+		float m0 = hypotf(sr0, si0);
+
+		if (m0 > 1e-9f) {
+			float pr0 = sr0 / m0, pi0 = si0 / m0;
+
+			for (int s = 0; s < 4; s++) {
+				ph_r[s] = pr0;
+				ph_i[s] = pi0;
+			}
+		}
+	}
+
+	double rot_sr = cos(-cfo_rad), rot_si = sin(-cfo_rad);
+	double rot_cr = 1.0, rot_ci = 0.0;
+
+	for (int k = 0; k < n_syms; k++) {
+		float sr[MAX_SPS], si[MAX_SPS];
+		int base = s0 + k * sps;
+
+		for (int j = 0; j < sps; j++) {
+			double a = (double)crealf(iq[base + j]);
+			double b = (double)cimagf(iq[base + j]);
+
+			sr[j] = (float)(a * rot_cr - b * rot_ci);
+			si[j] = (float)(a * rot_ci + b * rot_cr);
+			double ncr = rot_cr * rot_sr - rot_ci * rot_si;
+
+			rot_ci = rot_cr * rot_si + rot_ci * rot_sr;
+			rot_cr = ncr;
+		}
+		if ((k & 63) == 63) {
+			double rn = hypot(rot_cr, rot_ci);
+
+			if (rn > 1e-12) {
+				rot_cr /= rn;
+				rot_ci /= rn;
+			}
+		}
+
+		/* Compute all 8 complex matched correlations using conjugate symmetry (4 loops). */
+		float c_r[8], c_i[8];
+
+		for (int trip = 0; trip < 4; trip++) {
+			float ur = 0.0f, ui = 0.0f, vr = 0.0f, vi = 0.0f;
+			const float *tr = tpl_r[trip];
+			const float *ti = tpl_i[trip];
+
+			for (int j = 0; j < sps; j++) {
+				ur += sr[j] * tr[j];
+				ui += si[j] * tr[j];
+				vr += sr[j] * ti[j];
+				vi += si[j] * ti[j];
+			}
+			c_r[trip] = ur - vi;
+			c_i[trip] = ui + vr;
+			c_r[7 - trip] = ur + vi;
+			c_i[7 - trip] = ui - vr;
+		}
+
+		float new_pm[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+		float alt_pm[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+		float new_phr[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		float new_phi[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float new_dw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		int win_s[4] = { 0, 0, 0, 0 };
+		int win_trip[4] = { 0, 0, 0, 0 };
+		int slot = k & TB_MASK;
+
+		for (int s = 0; s < 4; s++) {
+			float spr = ph_r[s], spi = ph_i[s];
+
+			for (int bn = 0; bn < 2; bn++) {
+				int trip = (s << 1) | bn;
+				int ns = trip & 3;
+				float bm = c_r[trip] * spr + c_i[trip] * spi;
+				float cand = pm[s] + bm;
+
+				if (cand > new_pm[ns]) {
+					alt_pm[ns] = new_pm[ns];
+					new_pm[ns] = cand;
+					win_s[ns] = s;
+					win_trip[ns] = trip;
+				} else if (cand > alt_pm[ns]) {
+					alt_pm[ns] = cand;
+				}
+			}
+		}
+
+		float pm_max = new_pm[0];
+
+		for (int ns = 1; ns < 4; ns++)
+			if (new_pm[ns] > pm_max)
+				pm_max = new_pm[ns];
+
+		/* Update Per-Survivor carrier phase + residual frequency ONLY for the 4 winners. */
+		for (int ns = 0; ns < 4; ns++) {
+			int s = win_s[ns];
+			int trip = win_trip[ns];
+			float spr = ph_r[s], spi = ph_i[s];
+			float cr_v = c_r[trip], ci_v = c_i[trip];
+			float dot_re = cr_v * spr + ci_v * spi;
+			float dot_im = ci_v * spr - cr_v * spi;
+			float err = fast_atan2f(dot_im, dot_re);
+			float ndw = 0.98f * dw_st[s] + beta_freq * err;
+
+			if (ndw > 0.35f)
+				ndw = 0.35f;
+			else if (ndw < -0.35f)
+				ndw = -0.35f;
+			float dphi = alpha * err + ndw;
+			float dr = cosf(dphi), di = sinf(dphi);
+			float er = spr * dr - spi * di;
+			float ei = spr * di + spi * dr;
+			float nr = er * end_r[trip] - ei * end_i[trip];
+			float ni = er * end_i[trip] + ei * end_r[trip];
+
+			if ((k & 31) == 31) {
+				float nm = hypotf(nr, ni);
+
+				if (nm > 1e-9f) {
+					nr /= nm;
+					ni /= nm;
+				}
+			}
+			new_phr[ns] = nr;
+			new_phi[ns] = ni;
+			new_dw[ns] = ndw;
+			tb[slot][ns] = (uint8_t)s;
+			mg[slot][ns] = new_pm[ns] - alt_pm[ns];
+			pm[ns] = new_pm[ns] - pm_max;
+		}
+		for (int ns = 0; ns < 4; ns++) {
+			ph_r[ns] = new_phr[ns];
+			ph_i[ns] = new_phi[ns];
+			dw_st[ns] = new_dw[ns];
+		}
+
+		if (k >= TB_DEPTH - 1) {
+			int st = 0;
+
+			for (int s = 1; s < 4; s++)
+				if (pm[s] > pm[st])
+					st = s;
+			float m1 = 1e30f, m2 = 1e30f;
+
+			for (int d = 0; d < TB_DEPTH - 1; d++) {
+				m2 = m1;
+				m1 = mg[(k - d) & TB_MASK][st];
+				st = tb[(k - d) & TB_MASK][st];
+			}
+			int emit_k = k - (TB_DEPTH - 1);
+			uint8_t b = (uint8_t)((st >> 1) & 1);
+
+			bits[emit_k] = b;
+			if (llr) {
+				float rel = m1 < m2 ? m1 : m2;
+
+				llr[emit_k] = b ? rel : -rel;
+			}
+		}
+	}
+
+	/* Flush final min(TB_DEPTH - 1, n_syms) symbols from winning end state. */
+	int st = 0;
+
+	for (int s = 1; s < 4; s++)
+		if (pm[s] > pm[st])
+			st = s;
+	int tail = n_syms < (TB_DEPTH - 1) ? n_syms : (TB_DEPTH - 1);
+	float m1 = mg[(n_syms - 1) & TB_MASK][st];
+	float m2 = m1;
+
+	for (int d = 0; d < tail; d++) {
+		int idx = n_syms - 1 - d;
+		uint8_t b = (uint8_t)((st >> 1) & 1);
+
+		bits[idx] = b;
+		if (llr) {
+			float rel = m1 < m2 ? m1 : m2;
+
+			llr[idx] = b ? rel : -rel;
+		}
+		m2 = m1;
+		m1 = mg[idx & TB_MASK][st];
+		st = tb[idx & TB_MASK][st];
+	}
+	return n_syms;
+}

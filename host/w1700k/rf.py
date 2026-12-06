@@ -36,7 +36,7 @@ STATUS = {1: 'bad op', 2: 'timeout', 3: 'too many ops', 4: 'RF-SPI semaphore not
              '(what could transmit, an eFuse, an access that wedges a die). For development, unlock it: '
              '"raw_access": true in the configuration'}
 # RF commands (include/hw/mt7996/probe_page.h "RF commands"): op RF, a = command | band << 8.
-RF_TUNE, RF_GAIN, RF_FILTER, RF_TRIM, RF_STATUS, RF_LOCKS, RF_BAND, RF_HOLD, RF_REPHASE = range(1, 10)
+RF_TUNE, RF_GAIN, RF_FILTER, RF_TRIM, RF_STATUS, RF_LOCKS, RF_BAND, RF_HOLD, RF_REPHASE, RF_GAIN_CHAIN = range(1, 11)
 RF_REFUSED = 7                    # an RF op's status: the command or its argument refused
 # How far from its last lock a HOLD moves each band's LO (probe_page.h RF_HOLD_REACH_MHZ, _MT7976_MHZ).
 HOLD_REACH_HZ = {0: 12_000_000, 1: 16_000_000, 2: 16_000_000}

@@ -158,6 +158,7 @@ struct esb_pipe {
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
 	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	_Atomic uint64_t irc_attempts, irc_recovered;
+	_Atomic uint64_t mlse_attempts, mlse_recovered;
 	_Atomic uint64_t packets, packets_confirmed, duplicates;
 	_Atomic uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
 	_Atomic uint64_t located, clock_sets;
@@ -716,6 +717,7 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 			int abs_slice_off = 0;
 			int nbits = 0;
 			double eff_cfo_hz = cfo_hz;
+			double mlse_init_w = mean_w;
 
 			if (r == 0) {
 				nbits = esb_demod_slice_soft(w->freq, w->pwr, nf, act_first, act_last,
@@ -749,6 +751,7 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 							     rates[r].sps, filt_mw, filt_pthr,
 							     w->bits, w->llr, WORKER_MAX_BITS, &slice_off);
 				abs_slice_off = seg_lo + slice_off;
+				mlse_init_w = mean_w + filt_mw;
 			}
 
 			if (nbits < 40)
@@ -781,6 +784,57 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 			if (n_known > 0)
 				esb_scan_known_chase(w->bits, w->llr, nbits, &scfg, known, n_known,
 						     sc.spans, sc.n_spans, 2, on_packet_found, &sc);
+
+			/* Selective 4-state GFSK Viterbi MLSE + preamble/address CFO refinement retry:
+			 * triggered ONLY when Pass-1 hard slicing + Chase decoded zero strong CRC-16 hits
+			 * AND confirmed devices exist at this rate (zero false devices, backpressure-gated).
+			 * Runs directly on raw DDC IQ (coherent matched filter -> no pre-LPF ISI distortion). */
+			if (sc.strong_hits == 0 && n_known > 0 &&
+			    (act_last - act_first) <= 2400 * rates[r].sps &&
+			    (p->view.final || atomic_load_explicit(&p->q_depth, memory_order_relaxed) < 16)) {
+				struct esb_cfo_ref cref;
+				int mlse_off = 0;
+				int mlse_max_bits = WORKER_MAX_BITS < 2048 ? WORKER_MAX_BITS : 2048;
+
+				atomic_fetch_add_explicit(&p->mlse_attempts, 1, memory_order_relaxed);
+				esb_demod_refine_cfo(iq, nsamp, act_first, act_last, rates[r].sps,
+						     mlse_init_w, known, n_known, &cref);
+				int m_nbits = esb_demod_mlse4(iq, nsamp, act_first, act_last,
+							      rates[r].sps, cref.cfo_rad, cref.h_mod,
+							      cref.anchor_sample, w->bits, w->llr,
+							      mlse_max_bits, &mlse_off);
+
+				if (m_nbits >= 40) {
+					double m_cfo_hz = cref.cfo_rad * (ESB_CHAN_FS_HZ / (2.0 * M_PI));
+					int64_t m_start = out_start +
+							  (int64_t)llround((double)mlse_off * (p->cfg.fs / ESB_CHAN_FS_HZ));
+					struct scan_ctx msc = {
+						.p = p,
+						.b = &j->b,
+						.pwr = w->pwr,
+						.nf = nf,
+						.slice_off = mlse_off,
+						.out_start = m_start,
+						.rate_bps = rates[r].rate_bps,
+						.sps = rates[r].sps,
+						.cfo_hz = m_cfo_hz,
+						.sig_pwr = sig_pwr,
+						.rssi_dbfs = rssi_dbfs,
+						.noise_dbfs = noise_dbfs,
+						.hits = 0,
+					};
+
+					esb_scan_known_chase(w->bits, w->llr, m_nbits, &scfg, known, n_known,
+							     NULL, 0, 2, on_packet_found, &msc);
+					if (msc.hits > 0) {
+						atomic_fetch_add_explicit(&p->mlse_recovered, (uint64_t)msc.hits,
+									  memory_order_relaxed);
+						sc.hits += msc.hits;
+						sc.strong_hits += msc.strong_hits;
+					}
+				}
+			}
+
 			total_hits += sc.hits;
 			if (sc.strong_hits > 0)
 				break;
@@ -1814,6 +1868,8 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->ddc_batched = atomic_load_explicit(&p->ddc_batched, memory_order_relaxed);
 	out->irc_attempts = atomic_load_explicit(&p->irc_attempts, memory_order_relaxed);
 	out->irc_recovered = atomic_load_explicit(&p->irc_recovered, memory_order_relaxed);
+	out->mlse_attempts = atomic_load_explicit(&p->mlse_attempts, memory_order_relaxed);
+	out->mlse_recovered = atomic_load_explicit(&p->mlse_recovered, memory_order_relaxed);
 
 	esb_track_counts(p->trk, &out->devices_total, &out->devices_confirmed);
 	for (int c = 0; c < ESB_NCHAN; c++) {
@@ -1842,6 +1898,20 @@ int esb_pipe_take_oob_clips(struct esb_pipe *p)
 int esb_pipe_take_hots(struct esb_pipe *p)
 {
 	return p && p->det ? esb_detect_take_hots(p->det) : 0;
+}
+
+void esb_pipe_take_chain_metrics(struct esb_pipe *p, int chain, int *peak, int *clips, int *hots)
+{
+	if (p && p->det) {
+		esb_detect_take_chain_metrics(p->det, chain, peak, clips, hots);
+		return;
+	}
+	if (peak)
+		*peak = 0;
+	if (clips)
+		*clips = 0;
+	if (hots)
+		*hots = 0;
 }
 
 void esb_pipe_follow_state(struct esb_pipe *p, int *tracking, uint64_t *lo, uint64_t *hi)

@@ -213,6 +213,7 @@ int esb_detect_take_peak(struct esb_detect *d);
 int esb_detect_take_clips(struct esb_detect *d);
 int esb_detect_take_oob_clips(struct esb_detect *d);
 int esb_detect_take_hots(struct esb_detect *d);
+void esb_detect_take_chain_metrics(struct esb_detect *d, int chain, int *peak, int *clips, int *hots);
 float esb_detect_floor(const struct esb_detect *d, int ch);
 uint64_t esb_detect_images(const struct esb_detect *d);
 
@@ -326,6 +327,28 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq_scratch, float *pwr_scratch,
 		   uint8_t *bits, int max_bits, double *mean_freq, float *mean_pwr);
 
+/* Preamble / known-address coherent CFO & modulation-index refinement output. */
+struct esb_cfo_ref {
+	double cfo_rad;			/* refined carrier offset in rad/sample at 8.0 Msps */
+	float h_mod;			/* estimated or nominal modulation index h */
+	float score;			/* normalized coherent correlation score in [0, 1] */
+	int anchor_sample;		/* sample index of matched preamble/address start (-1 if none) */
+	int anchor_is_known;		/* 1 if locked onto a confirmed address, 0 if preamble-only */
+};
+
+/* Refine carrier frequency offset (removing DC-imbalance & FM-click bias) and symbol anchor
+ * via modulation-stripped coherent correlation against known addresses and/or 0xAA/0x55 preamble. */
+int esb_demod_refine_cfo(const cf *iq, int nsamp, int act_first, int act_last, int sps,
+			 double init_cfo_rad, const struct esb_known_addr *known, int n_known,
+			 struct esb_cfo_ref *out);
+
+/* 4-state GFSK Viterbi MLSE with Per-Survivor Phase+Frequency Processing (PSP) and 2-step SOVA
+ * soft LLRs. Uses exact BT=0.5 3-symbol Gaussian phase templates and a 32-bit sliding-window
+ * traceback (zero heap allocation, <4 KiB stack). If h_mod <= 0, uses nominal nRF24 h. */
+int esb_demod_mlse4(const cf *iq, int nsamp, int act_first, int act_last, int sps,
+		    double cfo_rad, float h_mod, int anchor_sample,
+		    uint8_t *bits, float *llr, int max_bits, int *start_sample_out);
+
 /* ---- thread-safe per-device tracker (esb_track.c) --------------------------------------------- */
 
 #define ESB_TRACK_MAX 512
@@ -419,6 +442,7 @@ struct esb_pipe_stats {
 	int tracking, tracked_channels;
 	uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	uint64_t irc_attempts, irc_recovered;
+	uint64_t mlse_attempts, mlse_recovered;
 	float floor_dbfs[ESB_NCHAN];
 	uint64_t ch_bursts[ESB_NCHAN];
 	uint64_t ch_dropped[ESB_NCHAN];
@@ -440,6 +464,7 @@ int esb_pipe_take_peak(struct esb_pipe *p);
 int esb_pipe_take_clips(struct esb_pipe *p);
 int esb_pipe_take_oob_clips(struct esb_pipe *p);
 int esb_pipe_take_hots(struct esb_pipe *p);
+void esb_pipe_take_chain_metrics(struct esb_pipe *p, int chain, int *peak, int *clips, int *hots);
 void esb_pipe_follow_state(struct esb_pipe *p, int *tracking, uint64_t *lo, uint64_t *hi);
 void esb_pipe_set_lo(struct esb_pipe *p, double lo_hz, int ch_min, int ch_max, int ch_strict, uint64_t after_seq);
 int esb_pipe_fix(struct esb_pipe *p, int64_t at, const struct gps_fix *fix);
@@ -593,6 +618,71 @@ void esb_band_ctrl_set_filter(struct esb_band_ctrl *c, int filter_mhz, struct es
 void esb_band_ctrl_set_adaptive(struct esb_band_ctrl *c, int enabled, struct esb_band_action *act);
 void esb_band_ctrl_step(struct esb_band_ctrl *c, const struct esb_band_sample *s,
 			struct esb_band_action *act);
+
+/* ---- 10 Hz LPF-first per-chain auto-gain controller (esb_band.c) ------------------------------ */
+
+#define ESB_GAIN_CHAINS          2
+#define ESB_GAIN_RUNGS           10
+#define ESB_GAIN_TICK_MS         100
+#define ESB_GAIN_CLIP_LEVEL      7800
+#define ESB_GAIN_CLIP_100MS      80	/* >= ~4-8% clipping in 100 ms -> step down 1 rung */
+#define ESB_GAIN_CLIP_FAST_100MS 400	/* >= ~20-40% hard rail saturation -> step down 2 rungs */
+#define ESB_GAIN_CLIP_UP_100MS   2	/* < ~0.1-0.2% clipping -> quiet */
+#define ESB_GAIN_HOT_UP_100MS    40	/* < ~2-4% hot looks (>= 3800) -> quiet */
+#define ESB_GAIN_RELEASE_MIN_MS  2000	/* smooth release after 2.0 s quiet */
+#define ESB_GAIN_RELEASE_MAX_MS  8000	/* anti-flap release backoff ceiling */
+#define ESB_GAIN_FLAP_WIN_MS     3000	/* re-clip within 3 s of release doubles hold */
+#define ESB_GAIN_CLEAN_RESET_MS  10000
+
+struct esb_gain_rung {
+	int lna;
+	int lpf;
+	float less_db;
+};
+
+struct esb_gain_chain_state {
+	int rung;
+	int quiet_ms;
+	int release_hold_ms;
+	int clean_ms;
+	int raised_recently_ms;
+};
+
+struct esb_gain_ctrl {
+	int n_chains;			/* 1 = global single/shared gain, 2 = independent per-chain */
+	int hold_ms;			/* temporary hold (e.g. after 320->160 MHz filter switch) */
+	struct esb_gain_chain_state ch[ESB_GAIN_CHAINS];
+	uint64_t steps;
+};
+
+struct esb_gain_sample {
+	int dt_ms;
+	int peak[ESB_GAIN_CHAINS];
+	int clips[ESB_GAIN_CHAINS];
+	int hots[ESB_GAIN_CHAINS];
+	int hold;			/* 1 -> suppress down-step this tick */
+};
+
+struct esb_gain_action {
+	int changed[ESB_GAIN_CHAINS];
+	int any_changed;
+	int rung[ESB_GAIN_CHAINS];
+	int lna[ESB_GAIN_CHAINS];
+	int lpf[ESB_GAIN_CHAINS];
+	float less_db[ESB_GAIN_CHAINS];
+	float eff_less_db;
+};
+
+struct esb_gain_rung esb_gain_ladder_rung(int rung);
+float esb_gain_fixed_less_db(int lna, int lpf);
+float esb_gain_effective_less_db(int n_chains, const float less_db[ESB_GAIN_CHAINS]);
+void esb_gain_ctrl_init(struct esb_gain_ctrl *g, int n_chains);
+void esb_gain_ctrl_reset(struct esb_gain_ctrl *g);
+void esb_gain_ctrl_set_chains(struct esb_gain_ctrl *g, int n_chains);
+void esb_gain_ctrl_hold(struct esb_gain_ctrl *g, int ms);
+int esb_gain_ctrl_max_rung(const struct esb_gain_ctrl *g);
+void esb_gain_ctrl_step(struct esb_gain_ctrl *g, const struct esb_gain_sample *s,
+			struct esb_gain_action *act);
 
 /* Embedded SPA (generated by esb/build.py from esb/web/index.html). */
 extern const unsigned char esb_web_index_html[];

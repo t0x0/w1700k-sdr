@@ -99,6 +99,9 @@ struct esb_detect {
 	_Atomic int clip_looks;
 	_Atomic int oob_clip_looks;
 	_Atomic int hot_looks;
+	_Atomic int peak_ch[2];
+	_Atomic int clip_looks_ch[2];
+	_Atomic int hot_looks_ch[2];
 	_Atomic uint64_t images;
 	int primed;
 	int n_open;
@@ -1054,6 +1057,23 @@ int esb_detect_take_hots(struct esb_detect *d)
 	return atomic_exchange_explicit(&d->hot_looks, 0, memory_order_relaxed);
 }
 
+void esb_detect_take_chain_metrics(struct esb_detect *d, int chain, int *peak, int *clips, int *hots)
+{
+	int pk = 0, cl = 0, ht = 0;
+
+	if (d && (chain == 0 || chain == 1)) {
+		pk = atomic_exchange_explicit(&d->peak_ch[chain], 0, memory_order_relaxed);
+		cl = atomic_exchange_explicit(&d->clip_looks_ch[chain], 0, memory_order_relaxed);
+		ht = atomic_exchange_explicit(&d->hot_looks_ch[chain], 0, memory_order_relaxed);
+	}
+	if (peak)
+		*peak = pk;
+	if (clips)
+		*clips = cl;
+	if (hots)
+		*hots = ht;
+}
+
 uint64_t esb_detect_images(const struct esb_detect *d)
 {
 	return atomic_load_explicit(&d->images, memory_order_relaxed);
@@ -1113,7 +1133,8 @@ static void close_burst(struct esb_detect *d, int ch)
 static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 {
 	float re[N_MAX], im[N_MAX], re1[N_MAX], im1[N_MAX], p[N_MAX];
-	float sum_i = 0.0f, sum_q = 0.0f, sum1_i = 0.0f, sum1_q = 0.0f, top = 0.0f;
+	float sum_i = 0.0f, sum_q = 0.0f, sum1_i = 0.0f, sum1_q = 0.0f;
+	float top = 0.0f, top0 = 0.0f, top1 = 0.0f;
 	const int n = d->n, half = n >> 1;
 	const float dc_i = d->dc_i, dc_q = d->dc_q;
 
@@ -1125,7 +1146,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		float32x4_t v_dc1i = vdupq_n_f32(dc1_i), v_dc1q = vdupq_n_f32(dc1_q);
 		int32x4_t v_s0i = vdupq_n_s32(0), v_s0q = vdupq_n_s32(0);
 		int32x4_t v_s1i = vdupq_n_s32(0), v_s1q = vdupq_n_s32(0);
-		int16x8_t v_top = vdupq_n_s16(0);
+		int16x8_t v_top0 = vdupq_n_s16(0), v_top1 = vdupq_n_s16(0);
 
 		for (int i = 0; i < n; i += 8) {
 			const uint64_t *bp = (const uint64_t *)(const void *)(words + 2 * i);
@@ -1140,8 +1161,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			int16x8_t q1_16 = vshrq_n_s16(vshlq_n_s16(raw1.val[0], 2), 2);
 			int16x8_t i1_16 = vshrq_n_s16(vshlq_n_s16(raw1.val[1], 2), 2);
 
-			v_top = vmaxq_s16(v_top, vmaxq_s16(vabsq_s16(i0_16), vabsq_s16(q0_16)));
-			v_top = vmaxq_s16(v_top, vmaxq_s16(vabsq_s16(i1_16), vabsq_s16(q1_16)));
+			v_top0 = vmaxq_s16(v_top0, vmaxq_s16(vabsq_s16(i0_16), vabsq_s16(q0_16)));
+			v_top1 = vmaxq_s16(v_top1, vmaxq_s16(vabsq_s16(i1_16), vabsq_s16(q1_16)));
 			v_s0i = vpadalq_s16(v_s0i, i0_16);
 			v_s0q = vpadalq_s16(v_s0q, q0_16);
 			v_s1i = vpadalq_s16(v_s1i, i1_16);
@@ -1164,7 +1185,9 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		sum_q = (float)vaddvq_s32(v_s0q);
 		sum1_i = (float)vaddvq_s32(v_s1i);
 		sum1_q = (float)vaddvq_s32(v_s1q);
-		top = (float)vmaxvq_s16(v_top);
+		top0 = (float)vmaxvq_s16(v_top0);
+		top1 = (float)vmaxvq_s16(v_top1);
+		top = top0 > top1 ? top0 : top1;
 		for (int i = 0; i < n; i++) {
 			unsigned int r = d->bitrev[i];
 
@@ -1190,10 +1213,10 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				sum_q += v0q;
 				sum1_i += v1i;
 				sum1_q += v1q;
-				if (a0i > top) top = a0i;
-				if (a0q > top) top = a0q;
-				if (a1i > top) top = a1i;
-				if (a1q > top) top = a1q;
+				if (a0i > top0) top0 = a0i;
+				if (a0q > top0) top0 = a0q;
+				if (a1i > top1) top1 = a1i;
+				if (a1q > top1) top1 = a1q;
 				int r = d->bitrev[i + k];
 				float win = d->window[i + k];
 
@@ -1203,6 +1226,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				im1[r] = (v1q - dc1_q) * win;
 			}
 		}
+		top = top0 > top1 ? top0 : top1;
 #endif
 	} else {
 #if defined(__ARM_NEON)
@@ -1263,12 +1287,28 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		}
 #endif
 	}
+	if (!d->dual_rx)
+		top0 = top;
 	if ((int)top > atomic_load_explicit(&d->peak, memory_order_relaxed))
 		atomic_store_explicit(&d->peak, (int)top, memory_order_relaxed);
 	if (top >= CLIP_LEVEL)
 		atomic_fetch_add_explicit(&d->clip_looks, 1, memory_order_relaxed);
 	if (top >= HOT_LEVEL)
 		atomic_fetch_add_explicit(&d->hot_looks, 1, memory_order_relaxed);
+	if ((int)top0 > atomic_load_explicit(&d->peak_ch[0], memory_order_relaxed))
+		atomic_store_explicit(&d->peak_ch[0], (int)top0, memory_order_relaxed);
+	if (top0 >= CLIP_LEVEL)
+		atomic_fetch_add_explicit(&d->clip_looks_ch[0], 1, memory_order_relaxed);
+	if (top0 >= HOT_LEVEL)
+		atomic_fetch_add_explicit(&d->hot_looks_ch[0], 1, memory_order_relaxed);
+	if (d->dual_rx) {
+		if ((int)top1 > atomic_load_explicit(&d->peak_ch[1], memory_order_relaxed))
+			atomic_store_explicit(&d->peak_ch[1], (int)top1, memory_order_relaxed);
+		if (top1 >= CLIP_LEVEL)
+			atomic_fetch_add_explicit(&d->clip_looks_ch[1], 1, memory_order_relaxed);
+		if (top1 >= HOT_LEVEL)
+			atomic_fetch_add_explicit(&d->hot_looks_ch[1], 1, memory_order_relaxed);
+	}
 	{
 		float alpha = d->primed ? (d->primed < PRIME_LOOKS ? 1.0f / 16.0f : 1.0f / 256.0f) : 1.0f;
 

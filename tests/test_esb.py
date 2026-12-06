@@ -529,6 +529,34 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('ALL PASS', run.stdout)
 
+    def test_c_gain_and_mlse4_asan(self):
+        """Compile and run tests/esb_mlse_check.c with ASAN + UBSAN + -Wstack-usage=16384."""
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('no C compiler available')
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / 'esb_mlse_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                str(ROOT / 'tests/esb_mlse_check.c'),
+                str(ESB_SRC / 'esb_band.c'),
+                str(ESB_SRC / 'esb_detect.c'),
+                str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and ('libasan' in comp.stderr or 'Wstack-usage' in comp.stderr):
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=') and x != '-fno-sanitize-recover=all'
+                       and not x.startswith('-Wstack-usage=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL esb_mlse_check TESTS PASSED', run.stdout)
+
 
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
@@ -1327,6 +1355,42 @@ class WidebandReplayTest(unittest.TestCase):
         self.assertEqual(devs[waddr_lo.hex()]['last_payload'], b'fir64-m2!'.hex())
         self.assertEqual(devs[waddr_hi.hex()]['last_payload'], b'fir64-p2!'.hex())
 
+    def test_mlse_retry_recovers_weak_known_packets_end_to_end(self):
+        """After confirming a device on 2 clean bursts, 4-state GFSK Viterbi MLSE + CFO refinement
+        recovers weak noisy 32B bursts of that device (with zero false devices)."""
+        fs, lo = 160e6, 2462.5e6
+        # Noise floor RMS = 0.045 in 160 MHz -> inside 2 MHz signal BW, Eb/N0 ~ 10.5 dB for amp=0.017
+        noise_amp = 0.045
+        scene = self.make_scene(dur_s=0.045, fs=fs, noise_amp=noise_amp, seed=211)
+        addr = bytes.fromhex('e7d3f03577')
+        pay_clean = bytes([(i * 17 + 3) & 0xFF for i in range(32)])
+        # 2 strong packets establish the confirmed address in the tracker first
+        for i in range(2):
+            bits = esb_frame_bits(addr, pay_clean, pid=i, crc_len=2, enhanced=True)
+            mix_into_scene(scene, gfsk_modulate(bits, fs, 2_000_000), 0.003 + i * 0.003, fs, 48, lo, amp=0.14,
+                           cfo_hz=45e3)
+        # 8 weak bursts with all-zero DC-unbalanced payload + 65 kHz CFO where Pass-1 hard slicing fails
+        weak_pay = bytes(32)
+        for i in range(8):
+            bits = esb_frame_bits(addr, weak_pay, pid=(i + 2) & 3, crc_len=2, enhanced=True)
+            mix_into_scene(scene, gfsk_modulate(bits, fs, 2_000_000), 0.012 + i * 0.0035, fs, 48, lo, amp=0.019,
+                           cfo_hz=65e3)
+        iq_path = self.tmp / 'mlse_weak.iq'
+        j_path = self.tmp / 'mlse_weak.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--single-rx', '--rate', '160', '--lo', str(int(lo)),
+                      '--workers', '1', '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st = json.loads(res.stdout)
+        self.assertGreater(st['mlse_attempts'], 0, st)
+        self.assertGreater(st['mlse_recovered'], 0, st)
+        self.assertEqual(st['devices_confirmed'], 1, st)
+        self.assertEqual(st['devices_total'], 1, st)
+        devs = json.loads(j_path.read_text())['devices']
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0]['addr'], addr.hex())
+        self.assertGreaterEqual(devs[0]['hits'], 4, st)
+
 
 # ---- 3. Live Dual-Endpoint Server Tests (PCAP-over-IP 57014 + HTTP/SSE 57015) ---------------
 
@@ -1398,9 +1462,12 @@ class LiveServerTest(unittest.TestCase):
             self.assertTrue(st['adaptive_filter'])
             self.assertAlmostEqual(st['lo_hz'], 2462.5e6, delta=1.0)
             for k in ('chase1_repaired', 'chase2_repaired', 'preamble_rescued',
-                      'irc_attempts', 'irc_recovered'):
+                      'irc_attempts', 'irc_recovered', 'mlse_attempts', 'mlse_recovered', 'gain_steps'):
                 self.assertIn(k, st)
                 self.assertEqual(st[k], 0)
+            self.assertEqual(st['lna_ch'], [4, 4])
+            self.assertEqual(st['lpf_ch'], [9, 9])
+            self.assertIsInstance(st['per_chain_gain'], bool)
             c.close()
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)

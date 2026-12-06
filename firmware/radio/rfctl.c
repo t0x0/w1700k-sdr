@@ -511,6 +511,25 @@ uint32_t rfctl_gain(uint32_t band, uint32_t lna, uint32_t lpf, struct rfctl_op *
 	return done(&p);
 }
 
+uint32_t rfctl_gain_chain(uint32_t band, uint32_t chain, uint32_t lna, uint32_t lpf,
+			  struct rfctl_op *ops, uint32_t max)
+{
+	struct prog p = { ops, 0, max };
+	uint32_t word;
+
+	if (band >= RFCTL_BANDS || chain >= chains[band])
+		return 0;
+	if (lna == RFCTL_GAIN_AGC)
+		word = MT7996_PHY_RXGAIN_AGC;
+	else if (lna <= MT7996_PHY_RXGAIN_LNA_UH && lpf <= MT7996_PHY_RXGAIN_LPF_MAX)
+		word = MT7996_PHY_RXGAIN_FORCE_AB(lna, lpf);
+	else
+		return 0;
+	w32(&p, MT7996_PHY_RXGAIN(band, chain), word);
+	r32(&p, MT7996_PHY_RXGAIN(band, chain));
+	return done(&p);
+}
+
 uint32_t rfctl_filter_regs(uint32_t band, uint32_t code, struct rfctl_filter *f)
 {
 	uint32_t cal;
@@ -662,6 +681,11 @@ uint32_t rfctl_build(uint32_t a, uint32_t b, uint32_t c, struct rfctl_prog *p)
 	case MT7996_PROBE_CTL_RF_GAIN:
 		n = rfctl_gain(band, b, c, rfctl_buf, RFCTL_MAX_OPS);
 		out = n / 2u;			/* the read-backs */
+		break;
+	case MT7996_PROBE_CTL_RF_GAIN_CHAIN:
+		n = rfctl_gain_chain(band, HW_GET(MT7996_PROBE_CTL_RF_A_CHAIN, a), b, c,
+				     rfctl_buf, RFCTL_MAX_OPS);
+		out = n / 2u;			/* the single read-back */
 		break;
 	case MT7996_PROBE_CTL_RF_FILTER:
 		n = rfctl_filter(band, b, rfctl_buf, RFCTL_MAX_OPS);

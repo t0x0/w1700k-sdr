@@ -435,3 +435,227 @@ void esb_band_ctrl_step(struct esb_band_ctrl *c, const struct esb_band_sample *s
 		act->filter_mhz = want_filter;
 	}
 }
+
+/* ---- 10 Hz LPF-first per-chain auto-gain controller ------------------------------------------- */
+
+/* LPF-first ladder: sheds 4..8 dB via baseband LPF (9->7->5) BEFORE stepping down the LNA
+ * so receiver noise figure stays pinned near ~2.5 dB under moderate blockers. Measured MT7976
+ * attenuation steps are strictly monotonic across all rungs. */
+static const struct esb_gain_rung esb_gain_ladder[ESB_GAIN_RUNGS] = {
+	{ 4, 9, 0.0f },
+	{ 4, 7, 4.0f },
+	{ 4, 5, 8.0f },
+	{ 3, 7, 9.6f },
+	{ 3, 5, 13.6f },
+	{ 2, 7, 15.4f },
+	{ 2, 5, 19.4f },
+	{ 1, 5, 25.5f },
+	{ 0, 5, 32.3f },
+	{ 0, 0, ESB_GAIN_UNKNOWN },
+};
+
+struct esb_gain_rung esb_gain_ladder_rung(int rung)
+{
+	if (rung < 0)
+		rung = 0;
+	else if (rung >= ESB_GAIN_RUNGS)
+		rung = ESB_GAIN_RUNGS - 1;
+	return esb_gain_ladder[rung];
+}
+
+float esb_gain_fixed_less_db(int lna, int lpf)
+{
+	static const float lna_less_db[5] = { 24.3f, 17.5f, 11.4f, 5.6f, 0.0f };
+
+	if (lna < 0 || lna > 4 || lpf <= 0 || lpf > 9)
+		return ESB_GAIN_UNKNOWN;
+	return lna_less_db[lna] + 2.0f * (float)(9 - lpf);
+}
+
+float esb_gain_effective_less_db(int n_chains, const float less_db[ESB_GAIN_CHAINS])
+{
+	if (!less_db)
+		return ESB_GAIN_UNKNOWN;
+	if (n_chains <= 1)
+		return less_db[0];
+	float d0 = less_db[0], d1 = less_db[1];
+
+	if (d0 == ESB_GAIN_UNKNOWN && d1 == ESB_GAIN_UNKNOWN)
+		return ESB_GAIN_UNKNOWN;
+	if (d0 == ESB_GAIN_UNKNOWN)
+		return d1 + 3.0103f;
+	if (d1 == ESB_GAIN_UNKNOWN)
+		return d0 + 3.0103f;
+	if (fabsf(d0 - d1) < 1e-4f)
+		return d0;
+	double lin = 0.5 * (pow(10.0, -(double)d0 / 10.0) + pow(10.0, -(double)d1 / 10.0));
+
+	return (float)(-10.0 * log10(lin));
+}
+
+void esb_gain_ctrl_init(struct esb_gain_ctrl *g, int n_chains)
+{
+	if (!g)
+		return;
+	memset(g, 0, sizeof(*g));
+	g->n_chains = (n_chains >= 2) ? ESB_GAIN_CHAINS : 1;
+	for (int c = 0; c < ESB_GAIN_CHAINS; c++)
+		g->ch[c].release_hold_ms = ESB_GAIN_RELEASE_MIN_MS;
+}
+
+void esb_gain_ctrl_reset(struct esb_gain_ctrl *g)
+{
+	if (!g)
+		return;
+	int nc = g->n_chains;
+	uint64_t prev_steps = g->steps;
+
+	esb_gain_ctrl_init(g, nc);
+	g->steps = prev_steps;
+}
+
+void esb_gain_ctrl_set_chains(struct esb_gain_ctrl *g, int n_chains)
+{
+	if (!g)
+		return;
+	int nc = (n_chains >= 2) ? ESB_GAIN_CHAINS : 1;
+
+	if (nc == 1 && g->n_chains > 1) {
+		int mr = esb_gain_ctrl_max_rung(g);
+
+		g->ch[0].rung = mr;
+		g->ch[0].quiet_ms = 0;
+		g->ch[1] = g->ch[0];
+	}
+	g->n_chains = nc;
+}
+
+void esb_gain_ctrl_hold(struct esb_gain_ctrl *g, int ms)
+{
+	if (!g || ms <= 0)
+		return;
+	if (ms > g->hold_ms)
+		g->hold_ms = ms;
+}
+
+int esb_gain_ctrl_max_rung(const struct esb_gain_ctrl *g)
+{
+	if (!g)
+		return 0;
+	int mr = g->ch[0].rung;
+
+	if (g->n_chains > 1 && g->ch[1].rung > mr)
+		mr = g->ch[1].rung;
+	return mr;
+}
+
+static int scale_thresh(int per_100ms, int dt_ms, int min_v)
+{
+	int v = (per_100ms * dt_ms + 50) / 100;
+
+	return v < min_v ? min_v : v;
+}
+
+void esb_gain_ctrl_step(struct esb_gain_ctrl *g, const struct esb_gain_sample *s,
+			struct esb_gain_action *act)
+{
+	if (act)
+		memset(act, 0, sizeof(*act));
+	if (!g || !s || !act)
+		return;
+
+	int dt_ms = s->dt_ms > 0 ? s->dt_ms : ESB_GAIN_TICK_MS;
+	int held = s->hold ? 1 : 0;
+
+	if (g->hold_ms > 0) {
+		held = 1;
+		g->hold_ms -= dt_ms;
+		if (g->hold_ms < 0)
+			g->hold_ms = 0;
+	}
+
+	int clip_step = scale_thresh(ESB_GAIN_CLIP_100MS, dt_ms, 1);
+	int clip_fast = scale_thresh(ESB_GAIN_CLIP_FAST_100MS, dt_ms, 2);
+	int clip_up = scale_thresh(ESB_GAIN_CLIP_UP_100MS, dt_ms, 1);
+	int hot_up = scale_thresh(ESB_GAIN_HOT_UP_100MS, dt_ms, 1);
+	int nc = g->n_chains >= 2 ? ESB_GAIN_CHAINS : 1;
+
+	for (int c = 0; c < nc; c++) {
+		struct esb_gain_chain_state *st = &g->ch[c];
+		int pk = s->peak[c];
+		int cl = s->clips[c];
+		int ht = s->hots[c];
+
+		if (nc == 1) {
+			if (s->peak[1] > pk)
+				pk = s->peak[1];
+			if (s->clips[1] > cl)
+				cl = s->clips[1];
+			if (s->hots[1] > ht)
+				ht = s->hots[1];
+		}
+
+		if (st->raised_recently_ms > 0) {
+			st->raised_recently_ms -= dt_ms;
+			if (st->raised_recently_ms < 0)
+				st->raised_recently_ms = 0;
+		}
+		if (st->release_hold_ms < ESB_GAIN_RELEASE_MIN_MS)
+			st->release_hold_ms = ESB_GAIN_RELEASE_MIN_MS;
+
+		int prev_rung = st->rung;
+		int to = prev_rung;
+
+		if (!held && pk >= ESB_GAIN_CLIP_LEVEL && cl >= clip_step && prev_rung + 1 < ESB_GAIN_RUNGS) {
+			int step = (cl >= clip_fast && prev_rung + 2 < ESB_GAIN_RUNGS) ? 2 : 1;
+
+			to = prev_rung + step;
+			st->quiet_ms = 0;
+			st->clean_ms = 0;
+			if (st->raised_recently_ms > 0) {
+				st->release_hold_ms *= 2;
+				if (st->release_hold_ms > ESB_GAIN_RELEASE_MAX_MS)
+					st->release_hold_ms = ESB_GAIN_RELEASE_MAX_MS;
+				st->raised_recently_ms = 0;
+			}
+		} else if (cl < clip_up && ht < hot_up) {
+			st->clean_ms += dt_ms;
+			if (st->clean_ms >= ESB_GAIN_CLEAN_RESET_MS) {
+				st->clean_ms = ESB_GAIN_CLEAN_RESET_MS;
+				st->release_hold_ms = ESB_GAIN_RELEASE_MIN_MS;
+			}
+			if (prev_rung > 0) {
+				st->quiet_ms += dt_ms;
+				if (st->quiet_ms >= st->release_hold_ms) {
+					to = prev_rung - 1;
+					st->quiet_ms = 0;
+					st->raised_recently_ms = ESB_GAIN_FLAP_WIN_MS;
+				}
+			}
+		} else {
+			st->quiet_ms = 0;
+			st->clean_ms = 0;
+		}
+
+		if (to != prev_rung) {
+			st->rung = to;
+			act->changed[c] = 1;
+			act->any_changed = 1;
+			g->steps++;
+		}
+	}
+
+	if (nc == 1) {
+		g->ch[1] = g->ch[0];
+		act->changed[1] = act->changed[0];
+	}
+	for (int c = 0; c < ESB_GAIN_CHAINS; c++) {
+		struct esb_gain_rung r = esb_gain_ladder_rung(g->ch[c].rung);
+
+		act->rung[c] = g->ch[c].rung;
+		act->lna[c] = r.lna;
+		act->lpf[c] = r.lpf;
+		act->less_db[c] = r.less_db;
+	}
+	act->eff_less_db = esb_gain_effective_less_db(nc, act->less_db);
+}

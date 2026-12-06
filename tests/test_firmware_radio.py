@@ -369,6 +369,36 @@ class RadioCode(unittest.TestCase):
                              (rf.RF_REPHASE | 3 << 8, 0, 0))
         self.assertEqual([p['res'] for p in refused], [CTL_BAD_ARG] * 4)
 
+    def test_gain_chain_sets_one_chain_and_nothing_else(self):
+        """RF_GAIN_CHAIN writes and reads back only MT7996_PHY_RXGAIN(band, chain), leaving the
+        band's other chains untouched; out-of-range band, chain, lna or lpf are refused."""
+        csd = lambda band, chain: 0x83000000 + (band << 20) + (chain << 16) + 0xC4    # noqa: E731
+        ops = lambda p: [tuple(o) for o in p['ops']]    # noqa: E731
+        c0, c1, c4, agc = self.rfctl(
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 0 << 16, 4, 7),
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 1 << 16, 3, 5),
+            (rf.RF_GAIN_CHAIN | 2 << 8 | 4 << 16, 2, 9),
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 1 << 16, rf.RF_GAIN_AGC, 0),
+        )
+        self.assertEqual(c0['res'], 0)
+        self.assertEqual(c0['out'], 1)
+        self.assertEqual(ops(c0), [rf.w32(csd(0, 0), 0x747403), rf.r32(csd(0, 0))])
+        self.assertEqual(c1['res'], 0)
+        self.assertEqual(c1['out'], 1)
+        self.assertEqual(ops(c1), [rf.w32(csd(0, 1), 0x535303), rf.r32(csd(0, 1))])
+        self.assertEqual(c4['res'], 0)
+        self.assertEqual(ops(c4), [rf.w32(csd(2, 4), 0x929203), rf.r32(csd(2, 4))])
+        self.assertEqual(agc['res'], 0)
+        self.assertEqual(ops(agc), [rf.w32(csd(0, 1), 0), rf.r32(csd(0, 1))])
+        refused = self.rfctl(
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 4 << 16, 4, 9),
+            (rf.RF_GAIN_CHAIN | 2 << 8 | 5 << 16, 4, 9),
+            (rf.RF_GAIN_CHAIN | 3 << 8 | 0 << 16, 4, 9),
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 0 << 16, 5, 9),
+            (rf.RF_GAIN_CHAIN | 0 << 8 | 0 << 16, 4, 10),
+        )
+        self.assertEqual([p['res'] for p in refused], [CTL_BAD_ARG] * 5)
+
     def test_programs(self):
         """Gain, filter, trim, status, locks and band switch as rf.py built them."""
         csd = lambda band, chain: 0x83000000 + (band << 20) + (chain << 16) + 0xC4    # noqa: E731

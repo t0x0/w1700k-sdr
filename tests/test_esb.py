@@ -1890,8 +1890,9 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('if [ -x {ESB} ]; then {ESB} stop; fi', radio_py)
         self.assertIn("RADAR = '/usr/sbin/w1700k-radar'", radio_py)
         self.assertIn('if [ -x {RADAR} ]; then {RADAR} stop; fi', radio_py)
-        rootfs_py = (ROOT / 'platform/rootfs/build.py').read_text()
-        self.assertIn("ESB = ROOT / 'services/esb/build/unit/w1700k-esbd'", rootfs_py)
+        manifest = json.loads((ROOT / 'services/manifest.json').read_text())
+        self.assertIn('services/esb/build/unit/w1700k-esbd',
+                      [s['unit_artifact'] for s in manifest['services']])
 
     def test_static_aarch64_unit_binary_smoke(self):
         cross = shutil.which('aarch64-linux-gnu-gcc')

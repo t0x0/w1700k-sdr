@@ -33,6 +33,8 @@ from buildlib import (BUILD, BUILDROOT_OUT, DOWNLOADS, HOST_BIN, LOGS, PLATFORM,
                       require, rmtree, run, write_if_changed)
 import fetch
 import partitions
+sys.path.insert(0, str(ROOT / 'tools'))
+import service_manifest
 
 OVERLAY = BUILD / 'rootfs-overlay'
 DEFCONFIG = BUILDROOT_OUT / 'w1700k_defconfig'
@@ -41,21 +43,16 @@ CLIENT_DIR = ROOT / 'kernel/w1700k_sdr/build'
 CLIENTS = ('mt7996-probe', 'mt7996-download', 'mt7996-stream', 'mt7996-ctl', 'w1700k-led',
            'w1700k-key', 'w1700k-gps-line', 'w1700k-efr32-line', 'w1700k-port-link')
 LICENSE = ROOT / 'kernel/w1700k_sdr/LICENSE.mt76'
-SNIFFER = ROOT / 'services/sniffer/build/unit/w1700k-sniffd'
-SIGWATCH = ROOT / 'services/sigwatch/build/unit/w1700k-sigwatchd'
-GPS = ROOT / 'services/gps/build/unit/w1700k-gpsd'
-ELRS = ROOT / 'services/elrs/build/unit/w1700k-elrsd'
-ESB = ROOT / 'services/esb/build/unit/w1700k-esbd'
-ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
-DRONEID = ROOT / 'services/droneid/build/unit/w1700k-droneidd'
-SPECTRUM = ROOT / 'services/spectrum/build/unit/w1700k-specd'
-RADAR = ROOT / 'services/radar/build/unit/w1700k-radard'
-HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'
-SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'
-TX = ROOT / 'services/tx/build/unit/w1700k-txd'
-# Overlay files and inittab line included only when building the --with-tx path.
-TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
-TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
+_MANIFEST = service_manifest.load_manifest()
+RX_SERVICE_BINARIES = tuple(ROOT / rel for rel in _MANIFEST.unit_artifacts(with_tx=False))
+TX_SERVICE_BINARIES = tuple(
+    ROOT / rel for rel in _MANIFEST.unit_artifacts(with_tx=True)
+    if rel not in set(_MANIFEST.unit_artifacts(with_tx=False))
+)
+# Overlay files and inittab lines included only when building the --with-tx path.
+TX_OVERLAY_FILES = _MANIFEST.tx_overlay_files()
+TX_INITTAB_LINES = _MANIFEST.tx_inittab_lines()
+TX_INITTAB_LINE = next(iter(sorted(TX_INITTAB_LINES)))
 SNIFFER_LICENSES = {'kissfft/COPYING': ROOT / 'services/common/third_party/kissfft/COPYING',
                     'minmea/LICENSE.MIT': ROOT / 'services/common/third_party/minmea/LICENSE.MIT',
                     'minmea/LICENSE.grants': ROOT / 'services/common/third_party/minmea/LICENSE.grants'}
@@ -188,14 +185,19 @@ def overlay_files(with_sdr, with_tx=False):
             data = path.read_bytes()
             if not with_tx and name == 'etc/inittab':
                 lines = [line for line in data.decode().splitlines(keepends=True)
-                         if line.strip() != TX_INITTAB_LINE]
+                         if line.strip() not in TX_INITTAB_LINES]
                 data = ''.join(lines).encode()
             files[name] = (data, overlay_mode(name))
+    expected_radio_owners = _MANIFEST.render_radio_owners().encode()
+    if 'etc/w1700k/radio-owners.list' in files:
+        require(files['etc/w1700k/radio-owners.list'][0] == expected_radio_owners,
+                'overlay etc/w1700k/radio-owners.list is out of sync with services/manifest.json; '
+                'run uv run tools/service_manifest.py radio-owners --write')
+    files['etc/w1700k/radio-owners.list'] = (expected_radio_owners, 0o644)
     files['etc/fw_env.config'] = (fw_env_config().encode(), 0o644)
     if with_sdr:
-        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), SNIFFER, SIGWATCH, GPS, ELRS, ESB, ESB_VIDEO, DRONEID, SPECTRUM, RADAR, HUB, SDRD]
-        if with_tx:
-            needed.append(TX)
+        service_bins = [*RX_SERVICE_BINARIES, *(TX_SERVICE_BINARIES if with_tx else ())]
+        needed = [MODULE, *(CLIENT_DIR / name for name in CLIENTS), *service_bins]
         missing = [path for path in needed if not path.is_file()]
         hint = '; run uv run platform/linux/sdr.py' + (' --with-tx' if with_tx else '')
         require(not missing, 'missing ' + ', '.join(str(p.relative_to(ROOT)) for p in missing) + hint)
@@ -203,19 +205,8 @@ def overlay_files(with_sdr, with_tx=False):
         for name in CLIENTS:
             files[f'usr/sbin/{name}'] = ((CLIENT_DIR / name).read_bytes(), 0o755)
         files['usr/share/licenses/w1700k_sdr/LICENSE.mt76'] = (LICENSE.read_bytes(), 0o644)
-        files[f'usr/sbin/{SNIFFER.name}'] = (SNIFFER.read_bytes(), 0o755)
-        files[f'usr/sbin/{SIGWATCH.name}'] = (SIGWATCH.read_bytes(), 0o755)
-        files[f'usr/sbin/{GPS.name}'] = (GPS.read_bytes(), 0o755)
-        files[f'usr/sbin/{ELRS.name}'] = (ELRS.read_bytes(), 0o755)
-        files[f'usr/sbin/{ESB.name}'] = (ESB.read_bytes(), 0o755)
-        files[f'usr/sbin/{ESB_VIDEO.name}'] = (ESB_VIDEO.read_bytes(), 0o755)
-        files[f'usr/sbin/{DRONEID.name}'] = (DRONEID.read_bytes(), 0o755)
-        files[f'usr/sbin/{SPECTRUM.name}'] = (SPECTRUM.read_bytes(), 0o755)
-        files[f'usr/sbin/{RADAR.name}'] = (RADAR.read_bytes(), 0o755)
-        files[f'usr/sbin/{HUB.name}'] = (HUB.read_bytes(), 0o755)
-        files[f'usr/sbin/{SDRD.name}'] = (SDRD.read_bytes(), 0o755)
-        if with_tx:
-            files[f'usr/sbin/{TX.name}'] = (TX.read_bytes(), 0o755)
+        for path in service_bins:
+            files[f'usr/sbin/{path.name}'] = (path.read_bytes(), 0o755)
         for name, path in SNIFFER_LICENSES.items():
             files[f'usr/share/licenses/{name}'] = (path.read_bytes(), 0o644)
         files.update(firmware_files())

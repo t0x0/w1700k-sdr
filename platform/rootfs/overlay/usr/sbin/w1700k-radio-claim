@@ -1,0 +1,172 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Single-radio mutual-exclusion helper for W1700K MT7996 services.
+#
+#   w1700k-radio-claim <self>        stop every OTHER radio owner in radio-owners.list
+#   w1700k-radio-claim claim <self>  same as above
+#   w1700k-radio-claim busy <self>   exit 0 if another radio owner or stream/download holds the radio
+#   w1700k-radio-claim list          print declared radio-owner service IDs
+#
+# Reads /etc/w1700k/radio-owners.list (generated from services/manifest.json).
+# Strictly zero-NAND: touches only /tmp lockdir, /run service states, and pidof.
+set -u
+
+SCRIPT_DIR=$(dirname "$0")
+if [ -n "${W1700K_RADIO_OWNERS:-}" ]; then
+	OWNERS_LIST=$W1700K_RADIO_OWNERS
+elif [ -r /etc/w1700k/radio-owners.list ]; then
+	OWNERS_LIST=/etc/w1700k/radio-owners.list
+elif [ -r "$SCRIPT_DIR/../../etc/w1700k/radio-owners.list" ]; then
+	OWNERS_LIST=$SCRIPT_DIR/../../etc/w1700k/radio-owners.list
+else
+	OWNERS_LIST=/etc/w1700k/radio-owners.list
+fi
+STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
+LOCK_DIR=${W1700K_RADIO_CLAIM_LOCK:-/tmp/w1700k-radio-claim.lock}
+LOCK_HELD=0
+
+say() { echo "w1700k-radio-claim: $*" >&2; }
+die() { say "$*"; exit 1; }
+usage() {
+	echo "usage: w1700k-radio-claim [claim|busy] <service> | list" >&2
+	exit 2
+}
+
+release_lock() {
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		rm -rf "$LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+
+acquire_lock() {
+	[ "$LOCK_DIR" = "none" ] && return 0
+	mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+	tries=0
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		if [ -r "$LOCK_DIR/pid" ]; then
+			owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+			case "$owner_pid" in
+			''|*[!0-9]*) ;;
+			*)
+				if ! kill -0 "$owner_pid" 2>/dev/null; then
+					rm -rf "$LOCK_DIR" 2>/dev/null || true
+					continue
+				fi
+				;;
+			esac
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -lt 300 ] || die "timed out waiting for lock $LOCK_DIR"
+		sleep 0.1
+	done
+	LOCK_HELD=1
+	trap 'release_lock' EXIT
+	trap 'release_lock; exit 130' INT
+	trap 'release_lock; exit 143' TERM
+	trap 'release_lock; exit 129' HUP
+	printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+}
+
+validate_self() {
+	case "$1" in
+	''|-*|*[!a-z0-9-]*)
+		say "invalid service name '$1'"
+		exit 2
+		;;
+	esac
+	[ -r "$OWNERS_LIST" ] || die "cannot read $OWNERS_LIST"
+	found=0
+	while read -r id script daemon envvar extra || [ -n "${id:-}" ]; do
+		case "$id" in ''|'#'*) continue ;; esac
+		if [ "$id" = "$1" ]; then
+			found=1
+			break
+		fi
+	done < "$OWNERS_LIST"
+	if [ "$found" -ne 1 ]; then
+		say "unknown radio owner '$1'"
+		exit 2
+	fi
+}
+
+list_owners() {
+	[ -r "$OWNERS_LIST" ] || die "cannot read $OWNERS_LIST"
+	while read -r id script daemon envvar extra || [ -n "${id:-}" ]; do
+		case "$id" in ''|'#'*) continue ;; esac
+		printf '%s\n' "$id"
+	done < "$OWNERS_LIST"
+}
+
+claim() {
+	self=$1
+	validate_self "$self"
+	acquire_lock
+	while read -r id script daemon envvar extra || [ -n "${id:-}" ]; do
+		case "$id" in ''|'#'*) continue ;; esac
+		[ "$id" = "$self" ] && continue
+		override=
+		case "${envvar:-}" in
+		''|*[!A-Z0-9_]*) ;;
+		*) eval "override=\${$envvar:-}" ;;
+		esac
+		[ -n "$override" ] && script=$override
+		if [ -n "$script" ] && [ -x "$script" ]; then
+			"$script" stop || die "could not stop $script"
+		fi
+	done < "$OWNERS_LIST"
+	return 0
+}
+
+busy() {
+	self=$1
+	validate_self "$self"
+	daemons="mt7996-stream mt7996-download"
+	other_ids=""
+	while read -r id script daemon envvar extra || [ -n "${id:-}" ]; do
+		case "$id" in ''|'#'*) continue ;; esac
+		[ "$id" = "$self" ] && continue
+		case "$daemon" in
+		''|*[!A-Za-z0-9._-]*) ;;
+		*) daemons="$daemons $daemon" ;;
+		esac
+		other_ids="$other_ids $id"
+	done < "$OWNERS_LIST"
+	set -f
+	# shellcheck disable=SC2086
+	if pidof $daemons > /dev/null 2>&1; then
+		set +f
+		return 0
+	fi
+	if [ -r "$STATE" ]; then
+		# shellcheck disable=SC2086
+		for id in $other_ids; do
+			if grep -q "\"session\"[[:space:]]*:[[:space:]]*\"$id\"" "$STATE" 2>/dev/null; then
+				set +f
+				return 0
+			fi
+		done
+	fi
+	set +f
+	return 1
+}
+
+case $# in
+1)
+	case "$1" in
+	list) list_owners ;;
+	claim|busy) usage ;;
+	*) claim "$1" ;;
+	esac
+	;;
+2)
+	case "$1" in
+	claim) claim "$2" ;;
+	busy)  busy "$2" ;;
+	*)     usage ;;
+	esac
+	;;
+*)
+	usage
+	;;
+esac

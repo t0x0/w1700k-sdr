@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Generated from services/manifest.json — keep in sync (validated by tests/test_service_manifest.py).
+# Format: <service_id> <script_path> <daemon_name> <env_var>
+sniffer /usr/sbin/w1700k-sniffer w1700k-sniffd W1700K_SNIFFER
+elrs /usr/sbin/w1700k-elrs w1700k-elrsd W1700K_ELRS
+esb /usr/sbin/w1700k-esb w1700k-esbd W1700K_ESB
+droneid /usr/sbin/w1700k-droneid w1700k-droneidd W1700K_DRONEID
+spectrum /usr/sbin/w1700k-spectrum w1700k-specd W1700K_SPECTRUM
+radar /usr/sbin/w1700k-radar w1700k-radard W1700K_RADAR
+sdr /usr/sbin/w1700k-sdr w1700k-sdrd W1700K_SDR
+tx /usr/sbin/w1700k-tx w1700k-txd W1700K_TX

@@ -80,7 +80,7 @@ Details on packings, non-jumbo links (`export.piece: 1456`), and RTL8159 5 GbE U
 
 ## On-Unit Services & Control Hub
 
-The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores (1 GbE is plenty). The **Control Hub** (`w1700k-hubd`) stays permanently available at `http://10.77.0.1/` without touching `/dev/w1700k-sdr`, reports 5-second aggregate/per-core CPU load, and coordinates exclusive radio ownership across services:
+The unit demodulates directly from the 160 Msps DMA ring on its Cortex-A53 cores (1 GbE is plenty). All on-unit services are declared in [`services/manifest.json`](services/manifest.json) (consumed by `build.py`, `platform/`, and `tools/sandbox_deploy.py`), and radio-owning wrappers coordinate mutual exclusion through `/usr/sbin/w1700k-radio-claim` + `/etc/w1700k/radio-owners.list`. The **Control Hub** (`w1700k-hubd`) stays permanently available at `http://10.77.0.1/` without touching `/dev/w1700k-sdr`, reports 5-second aggregate/per-core CPU load, and coordinates exclusive radio ownership across services:
 
 | Service | Endpoint / Port | Unit CLI | Description |
 | --- | --- | --- | --- |
@@ -163,6 +163,7 @@ See [docs/led.md](docs/led.md) for the complete legend and paperclip reset-butto
 ├── build.py                     # Unified PEP 723 build orchestrator (native Linux or Docker/Podman)
 ├── docs/                        # Centralized project documentation (all guides & hardware notes)
 ├── services/                    # On-unit user-space C11 daemons (cross-compiled to aarch64 musl)
+│   ├── manifest.json            #   Declarative service catalog (build targets, ports, radio ownership, overlay metadata)
 │   ├── common/                  #   Shared radio, dBm calibration (cal.c), GPS, server, Viterbi, kissfft & minmea
 │   ├── hub/                     #   w1700k-hubd (Control Hub + CPU meter) & w1700k-sdrd
 │   ├── sniffer/                 #   w1700k-sniffd (Tri-band 802.11 Wi-Fi sniffer)

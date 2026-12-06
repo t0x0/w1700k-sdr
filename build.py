@@ -59,6 +59,51 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 
+
+def _load_service_metadata():
+    """Load service build targets, clean dirs, and export artifacts from services/manifest.json.
+
+    Falls back to built-in defaults if build.py is executed standalone outside a checkout
+    (e.g. unit tests copying only build.py into a TemporaryDirectory).
+    """
+    manifest_path = ROOT / 'services/manifest.json'
+    tools_dir = ROOT / 'tools'
+    if manifest_path.is_file() and (tools_dir / 'service_manifest.py').is_file():
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import service_manifest
+        m = service_manifest.load_manifest(manifest_path)
+        rx_targets = m.build_targets(with_tx=False)
+        all_targets = m.build_targets(with_tx=True)
+        tx_targets = {k: v for k, v in all_targets.items() if k not in rx_targets}
+        return rx_targets, tx_targets, m.clean_dirs(), m.export_artifacts()
+    rx_targets = {
+        'sniffer': ('services/sniffer/build.py', ('services/sniffer/build/unit/w1700k-sniffd',)),
+        'sigwatch': ('services/sigwatch/build.py', ('services/sigwatch/build/unit/w1700k-sigwatchd',)),
+        'gps': ('services/gps/build.py', ('services/gps/build/unit/w1700k-gpsd',)),
+        'elrs': ('services/elrs/build.py', ('services/elrs/build/unit/w1700k-elrsd',)),
+        'esb': ('services/esb/build.py', ('services/esb/build/unit/w1700k-esbd',)),
+        'esb-video': ('services/esb-video/build.py', ('services/esb-video/build/unit/w1700k-esb-videod',)),
+        'droneid': ('services/droneid/build.py', ('services/droneid/build/unit/w1700k-droneidd',)),
+        'spectrum': ('services/spectrum/build.py', ('services/spectrum/build/unit/w1700k-specd',)),
+        'radar': ('services/radar/build.py', ('services/radar/build/unit/w1700k-radard',)),
+        'hub': ('services/hub/build.py', ('services/hub/build/unit/w1700k-hubd', 'services/hub/build/unit/w1700k-sdrd')),
+    }
+    tx_targets = {
+        'tx': ('services/tx/build.py', ('services/tx/build/unit/w1700k-txd',)),
+    }
+    clean_dirs = tuple(f'{Path(script).parent.as_posix()}/build' for script, _ in (*rx_targets.values(), *tx_targets.values()))
+    export_artifacts = tuple(
+        (f'{Path(script).parent.as_posix()}/build/{kind}', tuple(Path(b).name for b in bins))
+        for script, bins in (*rx_targets.values(), *tx_targets.values())
+        for kind in ('host', 'unit')
+    )
+    return rx_targets, tx_targets, clean_dirs, export_artifacts
+
+
+_RX_SERVICE_TARGETS, _TX_SERVICE_TARGETS, _SERVICE_CLEAN_DIRS, _SERVICE_ARTIFACTS = _load_service_metadata()
+_ALL_SERVICE_TARGETS = {**_RX_SERVICE_TARGETS, **_TX_SERVICE_TARGETS}
+
 # target: (the targets it needs first, the commands it runs)
 TARGETS = {
     'toolchain': ((), [['platform/rootfs/build.py', 'toolchain']]),
@@ -71,18 +116,8 @@ TARGETS = {
     'dumper': (('toolchain',), [['platform/dumper/build.py']]),
     'restorer': (('toolchain',), [['platform/restorer/build.py']]),
     'host': ((), [['host/build.py']]),
-    'sniffer': ((), [['services/sniffer/build.py', 'host']]),
-    'sigwatch': ((), [['services/sigwatch/build.py', 'host']]),
-    'gps': ((), [['services/gps/build.py', 'host']]),
-    'elrs': ((), [['services/elrs/build.py', 'host']]),
-    'esb': ((), [['services/esb/build.py', 'host']]),
-    'esb-video': ((), [['services/esb-video/build.py', 'host']]),
-    'droneid': ((), [['services/droneid/build.py', 'host']]),
-    'spectrum': ((), [['services/spectrum/build.py', 'host']]),
-    'radar': ((), [['services/radar/build.py', 'host']]),
-    'hub': ((), [['services/hub/build.py', 'host']]),
-    'tx': ((), [['services/tx/build.py', 'host']]),
-    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', 'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub'), []),
+    **{target: ((), [[script, 'host']]) for target, (script, _) in _ALL_SERVICE_TARGETS.items()},
+    'all': (('images', 'dumper', 'restorer', 'firmware', 'host', *_RX_SERVICE_TARGETS), []),
     'check': ((), [['tools/check_hw_names.py'], ['tools/test_report.py']]),
     'sweep': ((), [['tools/unit_sweep.py']]),
     'bench': ((), [['tools/host_bench.py']]),
@@ -92,16 +127,16 @@ TARGETS = {
 TX_AWARE_TARGETS = {'firmware', 'sdr', 'rootfs'}
 # Targets that build only on Linux: elsewhere they are a container's work.
 LINUX_ONLY = {'toolchain', 'linux', 'sdr', 'rootfs', 'loader', 'images', 'dumper', 'restorer', 'host',
-              'sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'hub', 'tx'}
+              *_ALL_SERVICE_TARGETS}
 CLEAN = ('platform/build/buildroot', 'platform/build/linux', 'platform/build/loader', 'platform/build/dumper',
          'platform/build/restorer', 'platform/build/mkimage', 'platform/build/bootstrap', 'platform/build/images',
          'platform/build/rootfs-overlay', 'platform/build/logs', 'firmware/build', 'kernel/w1700k_sdr/build',
          'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-         'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/hub/build', 'services/tx/build',
+         *_SERVICE_CLEAN_DIRS,
          'tools/dsp/build', 'tests/build')
 DISTCLEAN = ('platform/build', 'firmware/build', 'kernel/w1700k_sdr/build',
              'host/stream/build', 'host/spectrum/build', 'host/recv/build', 'host/soapy/build',
-             'services/sniffer/build', 'services/sigwatch/build', 'services/gps/build', 'services/elrs/build', 'services/esb/build', 'services/esb-video/build', 'services/droneid/build', 'services/spectrum/build', 'services/radar/build', 'services/hub/build', 'services/tx/build',
+             *_SERVICE_CLEAN_DIRS,
              'tools/dsp/build', 'tests/build')
 
 # ---- the container ---------------------------------------------------------------------------
@@ -115,17 +150,7 @@ OUTPUT_DIRS = {'build', '__pycache__', '.git', '.gemini', 'out', 'node_modules',
 ARTIFACTS = (('platform/build/images', None), ('firmware/build', None), ('tests/build', ('report.html', 'report.json')),
              ('host/stream/build', ('w1700k-stream',)), ('host/spectrum/build', ('w1700k-spectrum',)),
              ('host/recv/build', ('sdr-recv',)), ('host/soapy/build', ('libw1700kSupport.so',)),
-             ('services/sniffer/build/host', ('w1700k-sniffd',)), ('services/sniffer/build/unit', ('w1700k-sniffd',)),
-             ('services/sigwatch/build/host', ('w1700k-sigwatchd',)), ('services/sigwatch/build/unit', ('w1700k-sigwatchd',)),
-             ('services/gps/build/host', ('w1700k-gpsd',)), ('services/gps/build/unit', ('w1700k-gpsd',)),
-             ('services/elrs/build/host', ('w1700k-elrsd',)), ('services/elrs/build/unit', ('w1700k-elrsd',)),
-             ('services/esb/build/host', ('w1700k-esbd',)), ('services/esb/build/unit', ('w1700k-esbd',)),
-             ('services/esb-video/build/host', ('w1700k-esb-videod',)), ('services/esb-video/build/unit', ('w1700k-esb-videod',)),
-             ('services/droneid/build/host', ('w1700k-droneidd',)), ('services/droneid/build/unit', ('w1700k-droneidd',)),
-             ('services/spectrum/build/host', ('w1700k-specd',)), ('services/spectrum/build/unit', ('w1700k-specd',)),
-             ('services/radar/build/host', ('w1700k-radard',)), ('services/radar/build/unit', ('w1700k-radard',)),
-             ('services/hub/build/host', ('w1700k-hubd', 'w1700k-sdrd')), ('services/hub/build/unit', ('w1700k-hubd', 'w1700k-sdrd')),
-             ('services/tx/build/host', ('w1700k-txd',)), ('services/tx/build/unit', ('w1700k-txd',)),
+             *_SERVICE_ARTIFACTS,
              ('kernel/w1700k_sdr/build', ('w1700k_sdr.ko',)), ('platform/build/logs', None))
 
 
@@ -140,7 +165,7 @@ def order(targets, with_tx=False):
     def visit(name):
         needs = TARGETS[name][0]
         if name == 'all' and with_tx:
-            needs = (*needs, 'tx')
+            needs = (*needs, *_TX_SERVICE_TARGETS)
         for needed in needs:
             visit(needed)
         if name not in out:
@@ -399,7 +424,7 @@ def main(argv=None):
     if args.list:
         for name, (needs, _) in TARGETS.items():
             if name == 'all' and with_tx:
-                needs = (*needs, 'tx')
+                needs = (*needs, *_TX_SERVICE_TARGETS)
             print(f'{name:<10} {" ".join(needs)}')
         return 0
     targets = args.targets or ['all']

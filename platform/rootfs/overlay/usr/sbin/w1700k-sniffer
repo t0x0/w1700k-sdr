@@ -20,13 +20,16 @@ FW=${W1700K_FIRMWARE:-/usr/share/w1700k/firmware}
 RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
 DEV=${W1700K_DEVICE:-/dev/w1700k-sdr}
 STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
-ELRS=${W1700K_ELRS:-/usr/sbin/w1700k-elrs}
-ESB=${W1700K_ESB:-/usr/sbin/w1700k-esb}
-DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
-SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
-RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
-SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
-TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
+SCRIPT_DIR=$(dirname "$0")
+if [ -n "${W1700K_RADIO_CLAIM:-}" ]; then
+	RADIO_CLAIM=$W1700K_RADIO_CLAIM
+elif [ -x /usr/sbin/w1700k-radio-claim ]; then
+	RADIO_CLAIM=/usr/sbin/w1700k-radio-claim
+elif [ -x "$SCRIPT_DIR/w1700k-radio-claim" ]; then
+	RADIO_CLAIM=$SCRIPT_DIR/w1700k-radio-claim
+else
+	RADIO_CLAIM=/usr/sbin/w1700k-radio-claim
+fi
 GPS=${W1700K_GPS:-w1700k-gps}
 GPS_PORT=${W1700K_GPS_PORT:-/dev/ttyS2}
 HOLD=$RUN/hold
@@ -86,17 +89,7 @@ arguments() {
 running() { pidof "$DAEMON" > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
-	if [ -r "$STATE" ]; then
-		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"esb"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null && return 0
-	fi
-	return 1
+	[ -x "$RADIO_CLAIM" ] && W1700K_STATE="$STATE" "$RADIO_CLAIM" busy sniffer
 }
 
 run() {
@@ -147,27 +140,8 @@ stop() {
 }
 
 start() {
-	if [ -x "$ELRS" ]; then
-		"$ELRS" stop || die "could not stop $ELRS"
-	fi
-	if [ -x "$ESB" ]; then
-		"$ESB" stop || die "could not stop $ESB"
-	fi
-	if [ -x "$DRONEID" ]; then
-		"$DRONEID" stop || die "could not stop $DRONEID"
-	fi
-	if [ -x "$SPECTRUM" ]; then
-		"$SPECTRUM" stop || die "could not stop $SPECTRUM"
-	fi
-	if [ -x "$RADAR" ]; then
-		"$RADAR" stop || die "could not stop $RADAR"
-	fi
-	if [ -x "$SDR" ]; then
-		"$SDR" stop || die "could not stop $SDR"
-	fi
-	if [ -x "$TX" ]; then
-		"$TX" stop || die "could not stop $TX"
-	fi
+	[ -x "$RADIO_CLAIM" ] || die "missing $RADIO_CLAIM"
+	"$RADIO_CLAIM" sniffer || die "could not claim radio"
 	mkdir -p "$RUN"
 	: > "$RUN/wanted"		# also where the configuration says not at boot
 	rm -f "$HOLD"

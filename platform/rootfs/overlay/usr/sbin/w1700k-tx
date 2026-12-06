@@ -13,14 +13,17 @@ CONF=${W1700K_TX_CONF:-/etc/w1700k/tx.conf}
 RUN=${W1700K_TX_RUN:-/run/w1700k-tx}
 DEV=${W1700K_DEVICE:-/dev/w1700k-sdr}
 STATE=${W1700K_STATE:-/tmp/w1700k-state.json}
-SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
-ELRS=${W1700K_ELRS:-/usr/sbin/w1700k-elrs}
-ESB=${W1700K_ESB:-/usr/sbin/w1700k-esb}
+SCRIPT_DIR=$(dirname "$0")
+if [ -n "${W1700K_RADIO_CLAIM:-}" ]; then
+	RADIO_CLAIM=$W1700K_RADIO_CLAIM
+elif [ -x /usr/sbin/w1700k-radio-claim ]; then
+	RADIO_CLAIM=/usr/sbin/w1700k-radio-claim
+elif [ -x "$SCRIPT_DIR/w1700k-radio-claim" ]; then
+	RADIO_CLAIM=$SCRIPT_DIR/w1700k-radio-claim
+else
+	RADIO_CLAIM=/usr/sbin/w1700k-radio-claim
+fi
 ESB_VIDEO=${W1700K_ESB_VIDEO:-/usr/sbin/w1700k-esb-video}
-DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
-SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
-RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
-SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 HOLD=$RUN/hold
 OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-txd
@@ -51,17 +54,7 @@ arguments() {
 running() { pidof "$DAEMON" > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-sdrd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
-	if [ -r "$STATE" ]; then
-		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"esb"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
-		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
-	fi
-	return 1
+	[ -x "$RADIO_CLAIM" ] && W1700K_STATE="$STATE" "$RADIO_CLAIM" busy tx
 }
 
 run() {
@@ -110,11 +103,11 @@ stop() {
 }
 
 start() {
-	for svc in "$SNIFFER" "$ELRS" "$ESB" "$ESB_VIDEO" "$DRONEID" "$SPECTRUM" "$RADAR" "$SDR"; do
-		if [ -x "$svc" ]; then
-			"$svc" stop || die "could not stop $svc"
-		fi
-	done
+	[ -x "$RADIO_CLAIM" ] || die "missing $RADIO_CLAIM"
+	"$RADIO_CLAIM" tx || die "could not claim radio"
+	if [ -x "$ESB_VIDEO" ]; then
+		"$ESB_VIDEO" stop || die "could not stop $ESB_VIDEO"
+	fi
 	# If already running, stop via hold first so init does not respawn during restart.
 	if running; then
 		stop || die "could not restart $DAEMON"

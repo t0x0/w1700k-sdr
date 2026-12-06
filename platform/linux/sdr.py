@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
+import service_manifest                        # noqa: E402
 
 SDR = ROOT / 'kernel/w1700k_sdr'
 HOST_BIN = ROOT / 'platform/build/buildroot/host/bin'
@@ -71,96 +72,33 @@ def clients():
     return built
 
 
-def sniffer():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/sniffer/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the sniffer did not build')
-    return ROOT / 'services/sniffer/build/unit/w1700k-sniffd'
+def _make_service_step(target, build_script, unit_artifacts):
+    def _step():
+        env = environment()
+        env['CROSS_COMPILE'] = cross()
+        if subprocess.run([sys.executable, str(ROOT / build_script), 'unit'], env=env).returncode:
+            raise cbuild.BuildFailed(f'the {target} service did not build')
+        paths = [ROOT / rel for rel in unit_artifacts]
+        return paths[0] if len(paths) == 1 else paths
+    _step.__name__ = target.replace('-', '_')
+    _step.build_script = build_script
+    _step.unit_artifacts = tuple(unit_artifacts)
+    return _step
 
 
-def hub():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/hub/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the hub did not build')
-    return [ROOT / 'services/hub/build/unit/w1700k-hubd', ROOT / 'services/hub/build/unit/w1700k-sdrd']
+_MANIFEST = service_manifest.load_manifest()
+_RX_SERVICE_TARGETS = _MANIFEST.build_targets(with_tx=False)
+_ALL_SERVICE_TARGETS = _MANIFEST.build_targets(with_tx=True)
+_TX_SERVICE_TARGETS = {k: v for k, v in _ALL_SERVICE_TARGETS.items() if k not in _RX_SERVICE_TARGETS}
 
-
-def sigwatch():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/sigwatch/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the sigwatch service did not build')
-    return ROOT / 'services/sigwatch/build/unit/w1700k-sigwatchd'
-
-
-def gps():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/gps/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the gps service did not build')
-    return ROOT / 'services/gps/build/unit/w1700k-gpsd'
-
-
-def elrs():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/elrs/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the elrs sniffer did not build')
-    return ROOT / 'services/elrs/build/unit/w1700k-elrsd'
-
-
-def esb():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/esb/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the esb sniffer did not build')
-    return ROOT / 'services/esb/build/unit/w1700k-esbd'
-
-
-def esb_video():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/esb-video/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the esb-video monitor did not build')
-    return ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'
-
-
-def droneid():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/droneid/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the droneid tracker did not build')
-    return ROOT / 'services/droneid/build/unit/w1700k-droneidd'
-
-
-def spectrum():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/spectrum/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the spectrum analyzer did not build')
-    return ROOT / 'services/spectrum/build/unit/w1700k-specd'
-
-
-def radar():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/radar/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the micro-Doppler radar did not build')
-    return ROOT / 'services/radar/build/unit/w1700k-radard'
-
-
-def tx():
-    env = environment()
-    env['CROSS_COMPILE'] = cross()
-    if subprocess.run([sys.executable, str(ROOT / 'services/tx/build.py'), 'unit'], env=env).returncode:
-        raise cbuild.BuildFailed('the TX SDR service did not build')
-    return ROOT / 'services/tx/build/unit/w1700k-txd'
-
-
-RX_STEPS = {'module': module, 'clients': clients, 'sniffer': sniffer, 'sigwatch': sigwatch, 'gps': gps, 'elrs': elrs, 'esb': esb, 'esb-video': esb_video, 'droneid': droneid, 'spectrum': spectrum, 'radar': radar, 'hub': hub}
-TX_STEPS = {'tx': tx}
+RX_STEPS = {
+    'module': module,
+    'clients': clients,
+    **{t: _make_service_step(t, script, bins) for t, (script, bins) in _RX_SERVICE_TARGETS.items()},
+}
+TX_STEPS = {
+    t: _make_service_step(t, script, bins) for t, (script, bins) in _TX_SERVICE_TARGETS.items()
+}
 STEPS = {**RX_STEPS, **TX_STEPS}
 
 

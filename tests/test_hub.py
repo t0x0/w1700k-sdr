@@ -1719,13 +1719,14 @@ class HubUnitAndSourceTest(unittest.TestCase):
         inittab = (ROOT / 'platform/rootfs/overlay/etc/inittab').read_text()
         self.assertIn('::respawn:/usr/sbin/w1700k-hub run', inittab)
         self.assertIn('::respawn:/usr/sbin/w1700k-sdr run', inittab)
-        rootfs_py = (ROOT / 'platform/rootfs/build.py').read_text()
-        self.assertIn("HUB = ROOT / 'services/hub/build/unit/w1700k-hubd'", rootfs_py)
-        self.assertIn("SDRD = ROOT / 'services/hub/build/unit/w1700k-sdrd'", rootfs_py)
+        manifest = json.loads((ROOT / 'services/manifest.json').read_text())
+        by_id = {s['id']: s for s in manifest['services']}
+        self.assertEqual(by_id['hub']['unit_artifact'], 'services/hub/build/unit/w1700k-hubd')
+        self.assertEqual(by_id['sdr']['unit_artifact'], 'services/hub/build/unit/w1700k-sdrd')
         if ESB_VIDEO_SCRIPT.is_file():
             self.assertIn('::respawn:/usr/sbin/w1700k-esb-video run', inittab)
-            self.assertIn("ESB_VIDEO = ROOT / 'services/esb-video/build/unit/w1700k-esb-videod'", rootfs_py)
-        self.assertIn("'services/hub/build.py'", (ROOT / 'platform/linux/sdr.py').read_text())
+            self.assertEqual(by_id['esb-video']['unit_artifact'], 'services/esb-video/build/unit/w1700k-esb-videod')
+        self.assertEqual(by_id['hub']['build_script'], 'services/hub/build.py')
         for spa in ('services/elrs/web/index.html', 'services/esb/web/index.html', 'services/droneid/web/index.html'):
             if (ROOT / spa).is_file():
                 self.assertIn('Hub', (ROOT / spa).read_text(), spa)

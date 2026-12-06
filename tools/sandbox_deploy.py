@@ -63,39 +63,76 @@ DEFAULT_KEY = Path(
     )
 )
 
-RX_SERVICES = {
-    'sniffer':   ('services/sniffer/build.py',   ['services/sniffer/build/unit/w1700k-sniffd']),
-    'sigwatch':  ('services/sigwatch/build.py',  ['services/sigwatch/build/unit/w1700k-sigwatchd']),
-    'gps':       ('services/gps/build.py',       ['services/gps/build/unit/w1700k-gpsd']),
-    'spectrum':  ('services/spectrum/build.py',  ['services/spectrum/build/unit/w1700k-specd']),
-    'radar':     ('services/radar/build.py',     ['services/radar/build/unit/w1700k-radard']),
-    'elrs':      ('services/elrs/build.py',      ['services/elrs/build/unit/w1700k-elrsd']),
-    'esb':       ('services/esb/build.py',       ['services/esb/build/unit/w1700k-esbd']),
-    'esb-video': ('services/esb-video/build.py', ['services/esb-video/build/unit/w1700k-esb-videod']),
-    'droneid':   ('services/droneid/build.py',   ['services/droneid/build/unit/w1700k-droneidd']),
-    'hub':       ('services/hub/build.py',       ['services/hub/build/unit/w1700k-hubd',
-                                                  'services/hub/build/unit/w1700k-sdrd']),
-}
-TX_SERVICES = {
-    'tx':        ('services/tx/build.py',        ['services/tx/build/unit/w1700k-txd']),
-}
+def _load_manifest_tables():
+    """Load service build targets, overlay scripts/confs, and TX metadata from services/manifest.json."""
+    tools_dir = ROOT / 'tools'
+    manifest_path = ROOT / 'services/manifest.json'
+    if manifest_path.is_file() and (tools_dir / 'service_manifest.py').is_file():
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import service_manifest
+        m = service_manifest.load_manifest(manifest_path)
+        rx_svcs = {k: (script, list(bins)) for k, (script, bins) in m.build_targets(with_tx=False).items()}
+        all_svcs = {k: (script, list(bins)) for k, (script, bins) in m.build_targets(with_tx=True).items()}
+        tx_svcs = {k: v for k, v in all_svcs.items() if k not in rx_svcs}
+        return (
+            m,
+            rx_svcs,
+            tx_svcs,
+            m.overlay_scripts(with_tx=False),
+            m.tx_overlay_scripts(),
+            m.overlay_confs(with_tx=False),
+            m.tx_overlay_confs(),
+            m.tx_inittab_lines(),
+            m.tx_stale_paths(),
+        )
+    rx_svcs = {
+        'sniffer':   ('services/sniffer/build.py',   ['services/sniffer/build/unit/w1700k-sniffd']),
+        'sigwatch':  ('services/sigwatch/build.py',  ['services/sigwatch/build/unit/w1700k-sigwatchd']),
+        'gps':       ('services/gps/build.py',       ['services/gps/build/unit/w1700k-gpsd']),
+        'spectrum':  ('services/spectrum/build.py',  ['services/spectrum/build/unit/w1700k-specd']),
+        'radar':     ('services/radar/build.py',     ['services/radar/build/unit/w1700k-radard']),
+        'elrs':      ('services/elrs/build.py',      ['services/elrs/build/unit/w1700k-elrsd']),
+        'esb':       ('services/esb/build.py',       ['services/esb/build/unit/w1700k-esbd']),
+        'esb-video': ('services/esb-video/build.py', ['services/esb-video/build/unit/w1700k-esb-videod']),
+        'droneid':   ('services/droneid/build.py',   ['services/droneid/build/unit/w1700k-droneidd']),
+        'hub':       ('services/hub/build.py',       ['services/hub/build/unit/w1700k-hubd',
+                                                      'services/hub/build/unit/w1700k-sdrd']),
+    }
+    tx_svcs = {
+        'tx':        ('services/tx/build.py',        ['services/tx/build/unit/w1700k-txd']),
+    }
+    ov_scripts = (
+        'system-update', 'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
+        'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
+        'w1700k-logcap', 'w1700k-network', 'w1700k-overrides', 'w1700k-radar', 'w1700k-radio-claim',
+        'w1700k-sdr', 'w1700k-sigwatch', 'w1700k-sniffer', 'w1700k-spectrum',
+    )
+    tx_ov_scripts = ('w1700k-tx',)
+    ov_confs = (
+        'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
+        'hub.conf', 'radar.conf', 'radio-owners.list', 'sdr.conf', 'sigwatch.conf',
+        'spectrum.conf', 'thermal.conf',
+    )
+    tx_ov_confs = ('tx.conf',)
+    tx_inittab = {'::respawn:/usr/sbin/w1700k-tx run'}
+    tx_stale = ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf')
+    return None, rx_svcs, tx_svcs, ov_scripts, tx_ov_scripts, ov_confs, tx_ov_confs, tx_inittab, tx_stale
+
+
+(
+    _MANIFEST,
+    RX_SERVICES,
+    TX_SERVICES,
+    OVERLAY_SCRIPTS,
+    TX_OVERLAY_SCRIPTS,
+    OVERLAY_CONFS,
+    TX_OVERLAY_CONFS,
+    TX_INITTAB_LINES,
+    TX_STALE_PATHS,
+) = _load_manifest_tables()
 SERVICES = {**RX_SERVICES, **TX_SERVICES}
-
-OVERLAY_SCRIPTS = (
-    'system-update', 'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
-    'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
-    'w1700k-logcap', 'w1700k-network', 'w1700k-overrides', 'w1700k-radar', 'w1700k-sdr',
-    'w1700k-sigwatch', 'w1700k-sniffer', 'w1700k-spectrum',
-)
-TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
-
-OVERLAY_CONFS = (
-    'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
-    'hub.conf', 'radar.conf', 'sdr.conf', 'sigwatch.conf', 'spectrum.conf',
-    'thermal.conf',
-)
-TX_OVERLAY_CONFS = ('tx.conf',)
-TX_INITTAB_LINE = '::respawn:/usr/sbin/w1700k-tx run'
+TX_INITTAB_LINE = next(iter(sorted(TX_INITTAB_LINES)))
 
 
 def _find_squashfs_tool(scratch, name):
@@ -361,6 +398,15 @@ def cmd_pack(scratch, with_tx=False):
             dst = unit_dir / 'etc/w1700k' / c
             shutil.copy2(src, dst)
             dst.chmod(0o644)
+    if _MANIFEST is not None:
+        owners_dst = unit_dir / 'etc/w1700k/radio-owners.list'
+        expected_owners = _MANIFEST.render_radio_owners()
+        if owners_dst.is_file() and owners_dst.read_text(encoding='utf-8') != expected_owners:
+            raise SystemExit(
+                'SAFETY ABORT: overlay etc/w1700k/radio-owners.list is out of sync with services/manifest.json'
+            )
+        owners_dst.write_text(expected_owners, encoding='utf-8', newline='\n')
+        owners_dst.chmod(0o644)
     rcs_src = ov / 'etc/init.d/rcS'
     if rcs_src.is_file():
         rcs_dst = unit_dir / 'etc/init.d/rcS'
@@ -369,8 +415,8 @@ def cmd_pack(scratch, with_tx=False):
         rcs_dst.chmod(0o755)
     inittab_lines = (ov / 'etc/inittab').read_text(encoding='utf-8').splitlines()
     if not with_tx:
-        inittab_lines = [ln for ln in inittab_lines if ln.strip() != TX_INITTAB_LINE]
-        for stale in ('usr/sbin/w1700k-txd', 'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
+        inittab_lines = [ln for ln in inittab_lines if ln.strip() not in TX_INITTAB_LINES]
+        for stale in TX_STALE_PATHS:
             (unit_dir / stale).unlink(missing_ok=True)
     (unit_dir / 'etc/inittab').write_text('\n'.join(inittab_lines) + '\n', encoding='utf-8', newline='\n')
 

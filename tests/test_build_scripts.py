@@ -490,17 +490,22 @@ class HostBuildTest(unittest.TestCase):
 
     def test_the_units_programs_are_the_ones_its_root_installs(self):
         rootfs = (ROOT / 'platform/rootfs/build.py').read_text(encoding='utf-8')
+        rootfs_mod = load('rootfs_build_script', ROOT / 'platform/rootfs/build.py')
         for name in [*sdr.SDR_CLIENTS.values(), *sdr.UNIT_PROGRAMS.values()]:
             self.assertIn(f"'{name}'", rootfs, name)
         for source in [*sdr.SDR_CLIENTS, *sdr.UNIT_PROGRAMS]:
             self.assertTrue((ROOT / 'kernel/w1700k_sdr' / f'{source}.c').is_file(), source)
-        self.assertIn("'services/sniffer/build/unit/w1700k-sniffd'", rootfs)
-        self.assertIn("'services/elrs/build/unit/w1700k-elrsd'", rootfs)
-        self.assertIn("'services/esb/build/unit/w1700k-esbd'", rootfs)
-        self.assertIn("'services/esb-video/build/unit/w1700k-esb-videod'", rootfs)
-        self.assertIn("'services/droneid/build/unit/w1700k-droneidd'", rootfs)
-        self.assertIn("'services/hub/build/unit/w1700k-hubd'", rootfs)
-        self.assertIn("'services/hub/build/unit/w1700k-sdrd'", rootfs)
+        unit_bins = {p.relative_to(ROOT).as_posix() for p in rootfs_mod.RX_SERVICE_BINARIES}
+        for rel in (
+            'services/sniffer/build/unit/w1700k-sniffd',
+            'services/elrs/build/unit/w1700k-elrsd',
+            'services/esb/build/unit/w1700k-esbd',
+            'services/esb-video/build/unit/w1700k-esb-videod',
+            'services/droneid/build/unit/w1700k-droneidd',
+            'services/hub/build/unit/w1700k-hubd',
+            'services/hub/build/unit/w1700k-sdrd',
+        ):
+            self.assertIn(rel, unit_bins, rel)
 
 
 class CrossPlatformPortabilityTest(unittest.TestCase):

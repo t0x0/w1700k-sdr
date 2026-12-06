@@ -1683,10 +1683,10 @@ class UnitCoexistenceTest(unittest.TestCase):
         inittab = (OVERLAY / 'etc/inittab').read_text().splitlines()
         self.assertIn('::respawn:/usr/sbin/w1700k-elrs run', inittab)
 
-        rootfs_txt = (ROOT / 'platform/rootfs/build.py').read_text()
-        self.assertIn("'services/elrs/build/unit/w1700k-elrsd'", rootfs_txt)
-        sdr_txt = (ROOT / 'platform/linux/sdr.py').read_text()
-        self.assertIn("'services/elrs/build.py'", sdr_txt)
+        manifest = json.loads((ROOT / 'services/manifest.json').read_text())
+        by_id = {s['id']: s for s in manifest['services']}
+        self.assertEqual(by_id['elrs']['unit_artifact'], 'services/elrs/build/unit/w1700k-elrsd')
+        self.assertEqual(by_id['elrs']['build_script'], 'services/elrs/build.py')
 
     @unittest.skipUnless(shutil.which('busybox'), 'needs BusyBox')
     def test_busybox_reads_elrs_script(self):

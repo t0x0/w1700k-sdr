@@ -1031,8 +1031,9 @@ class UnitCoexistenceTest(unittest.TestCase):
         radio_py = (ROOT / 'host/w1700k/radio.py').read_text()
         self.assertIn("DRONEID = '/usr/sbin/w1700k-droneid'", radio_py)
         self.assertIn('if [ -x {DRONEID} ]; then {DRONEID} stop; fi', radio_py)
-        self.assertIn("DRONEID = ROOT / 'services/droneid/build/unit/w1700k-droneidd'",
-                      (ROOT / 'platform/rootfs/build.py').read_text())
+        manifest = json.loads((ROOT / 'services/manifest.json').read_text())
+        self.assertIn('services/droneid/build/unit/w1700k-droneidd',
+                      [s['unit_artifact'] for s in manifest['services']])
 
     def test_static_aarch64_unit_binary_smoke(self):
         cross = shutil.which('aarch64-linux-gnu-gcc')

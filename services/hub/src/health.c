@@ -2,12 +2,16 @@
 #define _GNU_SOURCE
 #include "health.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 
 void health_paths_defaults(struct health_paths *p)
@@ -354,6 +358,171 @@ void health_sample_net(const char *net_dir, const char *iface,
 	}
 }
 
+static int iface_priority(const char *name)
+{
+	if (!strcmp(name, "eth1")) return 0;
+	if (!strcmp(name, "eth2")) return 1;
+	if (!strcmp(name, "lan3")) return 2;
+	if (!strcmp(name, "lan4")) return 3;
+	if (!strcmp(name, "eth0")) return 5;
+	return 4;
+}
+
+static int iface_cmp(const struct net_iface_info *a, const struct net_iface_info *b)
+{
+	int pa = iface_priority(a->name);
+	int pb = iface_priority(b->name);
+
+	if (pa != pb)
+		return pa - pb;
+	return strcmp(a->name, b->name);
+}
+
+static int valid_net_name(const char *s)
+{
+	if (!s || !*s || !isalnum((unsigned char)s[0]) || !strcmp(s, "lo") || strstr(s, "..") != NULL)
+		return 0;
+	size_t n = 0;
+
+	for (const char *p = s; *p; p++) {
+		unsigned char ch = (unsigned char)*p;
+
+		if (++n > 15)
+			return 0;
+		if (!isalnum(ch) && ch != '-' && ch != '_' && ch != '.')
+			return 0;
+	}
+	return 1;
+}
+
+static void sanitize_token(const char *src, char *dst, size_t cap)
+{
+	if (!dst || cap == 0)
+		return;
+	size_t o = 0;
+
+	for (const char *p = src ? src : ""; *p && o + 1 < cap; p++) {
+		unsigned char ch = (unsigned char)*p;
+
+		if (isalnum(ch) || ch == '-' || ch == '_')
+			dst[o++] = (char)ch;
+		else
+			break;
+	}
+	dst[o] = '\0';
+}
+
+int health_sample_all_net(const char *net_dir, struct net_iface_info *out, int max_out)
+{
+	if (!net_dir || !*net_dir || !out || max_out <= 0)
+		return 0;
+	DIR *dir = opendir(net_dir);
+
+	if (!dir)
+		return 0;
+	int count = 0;
+	struct dirent *de;
+
+	while ((de = readdir(dir)) != NULL) {
+		if (!valid_net_name(de->d_name))
+			continue;
+		/* ZERO PRIVATE DATA: NEVER read <net_dir>/<iface>/address (MAC). */
+		char path[512];
+		long v = 0;
+
+		if (snprintf(path, sizeof(path), "%s/%s/mtu", net_dir, de->d_name) >= (int)sizeof(path) ||
+		    !read_long_file(path, &v) || v <= 0 || v > 65536l)
+			continue;
+
+		struct net_iface_info ni;
+
+		memset(&ni, 0, sizeof(ni));
+		snprintf(ni.name, sizeof(ni.name), "%.15s", de->d_name);
+		ni.mtu = (int)v;
+		ni.carrier = -1;
+		ni.speed_mbps = -1;
+		ni.internal = (strcmp(ni.name, "eth0") == 0) ? 1 : 0;
+
+		char raw[32];
+
+		if (snprintf(path, sizeof(path), "%s/%s/operstate", net_dir, de->d_name) < (int)sizeof(path) &&
+		    read_small_file(path, raw, sizeof(raw)) > 0) {
+			trim_ws(raw);
+			sanitize_token(raw, ni.state, sizeof(ni.state));
+		}
+		if (!ni.state[0])
+			snprintf(ni.state, sizeof(ni.state), "unknown");
+
+		long car = -1;
+
+		if (snprintf(path, sizeof(path), "%s/%s/carrier", net_dir, de->d_name) < (int)sizeof(path) &&
+		    read_long_file(path, &car))
+			ni.carrier = (car != 0) ? 1 : 0;
+
+		int is_down = (ni.carrier == 0) ||
+			      !strcmp(ni.state, "down") || !strcmp(ni.state, "dormant") ||
+			      !strcmp(ni.state, "notpresent") || !strcmp(ni.state, "lowerlayerdown");
+
+		if (is_down) {
+			ni.speed_mbps = 0;
+		} else if (snprintf(path, sizeof(path), "%s/%s/speed", net_dir, de->d_name) < (int)sizeof(path) &&
+			   read_long_file(path, &v) && v > 0 && v <= 400000l) {
+			ni.speed_mbps = (int)v;
+		}
+
+		if (!is_down &&
+		    snprintf(path, sizeof(path), "%s/%s/duplex", net_dir, de->d_name) < (int)sizeof(path) &&
+		    read_small_file(path, raw, sizeof(raw)) > 0) {
+			trim_ws(raw);
+			if (!strcmp(raw, "full"))
+				snprintf(ni.duplex, sizeof(ni.duplex), "full");
+			else if (!strcmp(raw, "half"))
+				snprintf(ni.duplex, sizeof(ni.duplex), "half");
+		}
+
+		/* Insert in deterministic display order so high-priority ports are never evicted. */
+		int pos = count;
+
+		if (count == max_out) {
+			if (iface_cmp(&ni, &out[max_out - 1]) >= 0)
+				continue;
+			pos = max_out - 1;
+		} else {
+			count++;
+		}
+		while (pos > 0 && iface_cmp(&ni, &out[pos - 1]) < 0) {
+			out[pos] = out[pos - 1];
+			pos--;
+		}
+		out[pos] = ni;
+	}
+	closedir(dir);
+
+	/* Populate primary IPv4 ONLY against real /sys/class/net so unit tests stay deterministic. */
+	if (count > 0 && strcmp(net_dir, "/sys/class/net") == 0) {
+		struct ifaddrs *ifap = NULL;
+
+		if (getifaddrs(&ifap) == 0 && ifap) {
+			for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+				if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+					continue;
+				for (int i = 0; i < count; i++) {
+					if (out[i].ipv4[0] == '\0' && strcmp(out[i].name, ifa->ifa_name) == 0) {
+						const struct sockaddr_in *sin =
+							(const struct sockaddr_in *)ifa->ifa_addr;
+
+						(void)inet_ntop(AF_INET, &sin->sin_addr,
+								out[i].ipv4, sizeof(out[i].ipv4));
+						break;
+					}
+				}
+			}
+			freeifaddrs(ifap);
+		}
+	}
+	return count;
+}
+
 void health_sample(const struct health_paths *paths, struct sys_health *out, uint64_t now)
 {
 	if (!paths || !out)
@@ -383,6 +552,7 @@ void health_sample(const struct health_paths *paths, struct sys_health *out, uin
 	health_sample_net(paths->net_dir, paths->net_iface,
 			  &out->have_eth1_mbps, &out->eth1_mbps,
 			  &out->have_eth1_mtu, &out->eth1_mtu);
+	out->iface_count = health_sample_all_net(paths->net_dir, out->ifaces, HEALTH_MAX_IFACES);
 
 	char bbuf[64];
 	size_t bn = read_small_file(paths->board_file, bbuf, sizeof(bbuf));

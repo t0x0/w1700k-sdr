@@ -22,6 +22,11 @@ h1{margin:0;font-size:16px;color:var(--acc);letter-spacing:.02em}
 .ok{border-color:var(--ok);color:var(--ok)}.warn{border-color:var(--warn);color:var(--warn)}.bad{border-color:var(--bad);color:var(--bad)}.dim{color:var(--dim)}
 .health-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 18px;background:#11161d;border-bottom:1px solid var(--bd)}
 .health-strip.empty{display:none}
+.nic-list{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}
+.nic-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:12px;border:1px solid var(--bd);font-size:11.5px;background:#0d1117}
+.nic-pill .nic-name{font-weight:700}
+.nic-pill .nic-tag{font-size:10px;padding:0 4px;border-radius:6px;border:1px solid var(--bd);color:var(--dim)}
+.nic-pill .nic-meta{color:var(--dim);font-size:11px}
 main{display:grid;gap:14px;padding:16px 18px;max-width:1360px;margin:0 auto}
 .banner{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 14px}
 .banner.ota-warn{border-color:var(--warn);background:#221c10}
@@ -98,7 +103,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
 </header>
 <div id="health-strip" class="health-strip empty" aria-label="Hardware health">
   <span id="hub-therm" class="pill dim" style="display:none"></span>
-  <span id="hub-net" class="pill dim" style="display:none"></span>
+  <span id="hub-net" class="nic-list" style="display:none" aria-label="Network interfaces"></span>
   <span id="hub-mem" class="pill dim" style="display:none"></span>
   <span id="hub-work" class="pill dim" style="display:none"></span>
   <span id="hub-sysinfo" class="pill dim" style="display:none"></span>
@@ -120,6 +125,12 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <span id="banner-host" class="dim"></span>
   </div>
   <div id="cards" class="grid"></div>
+  <datalist id="sdr-link-presets">
+    <option value="1000"></option>
+    <option value="2500"></option>
+    <option value="5000"></option>
+    <option value="10000"></option>
+  </datalist>
 </main>
 <div id="cfg-modal" class="drawer-bg" role="dialog" aria-modal="true" aria-labelledby="cfg-title">
   <div class="drawer">
@@ -208,7 +219,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
 const $ = id => document.getElementById(id);
 let busyAction = false;
 let polling = false;
-const sdrForm = {band: '1', rate: '160', lo_mhz: '', packing: 'auto', dst_ip: '10.77.0.10'};
+const sdrForm = {band: '1', rate: '160', lo_mhz: '', packing: 'auto', link_mbps: '', dst_ip: '10.77.0.10'};
 let sdrFormTouched = false;
 const txForm = {mode: 'loopback', band: '0'};
 let txFormTouched = false;
@@ -251,11 +262,13 @@ function serviceMetrics(s, radio) {
     if (st) {
       const lo = st.lo_hz ? (st.lo_hz / 1e6).toFixed(1) + ' MHz' : '—';
       const rate = st.rate_msps ? st.rate_msps + ' Msps' : '—';
+      const pmode = st.packing_req === 'auto' ? ' auto' : (st.packing_req ? ' manual' : '');
+      const cap = (typeof st.link_mbps_cap === 'number' && st.link_mbps_cap > 0) ? ' (cap ' + fmtLink(st.link_mbps_cap) + ')' : '';
       return [
         ['Band / RF', 'B' + (st.band ?? '?') + ' · ' + rate + ' @ ' + lo],
-        ['Packing', (st.packing || '—') + (st.transport ? ' (' + st.transport + ')' : '')],
+        ['Packing', (st.packing || '—') + pmode + (st.transport ? ' (' + st.transport + ')' : '')],
         ['Target UDP', (st.dst_ip || '10.77.0.10') + ':' + (st.port || s.pcap_port || 7700)],
-        ['Link / MTU', (st.link_mbps || '?') + 'M / ' + (st.mtu || '?')],
+        ['Link / MTU', (st.link_mbps ? fmtLink(st.link_mbps) : '?') + cap + ' / MTU ' + (st.mtu || '?')],
       ];
     }
     if (s.running && radio) {
@@ -475,6 +488,7 @@ async function doAction(service, action, extra) {
         showToast('TX set to ' + m + ' · Band ' + b + (d.live ? ' (live, no reboot)' : ' (saved for Launch)'), true);
       } else {
         if (service === 'tx' && action === 'start') txFormTouched = false;
+        if (service === 'sdr' && action === 'start') sdrFormTouched = false;
         const hwLabel = service === 'gps' ? 'GPS' : service === 'efr32' ? 'BLE (EFR32)' : '';
         let verb = action === 'start' ? 'Launched ' : action === 'stop' ? 'Stopped ' : (hwLabel + ' ' + action + ' ');
         let hint = '';
@@ -563,6 +577,86 @@ function setPill(el, txt, cls, tip) {
   return true;
 }
 
+function renderInterfaces(sys) {
+  const box = $('hub-net');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  const ifaces = sys && Array.isArray(sys.interfaces) ? sys.interfaces : [];
+  if (ifaces.length > 0) {
+    box.style.display = '';
+    for (const ni of ifaces) {
+      if (!ni || !ni.name) continue;
+      const isInternal = !!(ni.internal || ni.role === 'dsa' || ni.name === 'eth0');
+      const isDown = ni.carrier === 0 || ni.state === 'down' || ni.state === 'dormant' ||
+        ni.state === 'notpresent' || ni.state === 'lowerlayerdown' || ni.speed_mbps === 0;
+      const isUp = !isDown && (ni.carrier === 1 || ni.state === 'up' ||
+        (typeof ni.speed_mbps === 'number' && ni.speed_mbps > 0));
+      let cls = 'dim';
+      if (!isInternal) {
+        if (isUp) cls = 'ok';
+        else if (ni.name === 'eth1' || ni.ipv4) cls = 'warn';
+      }
+      const pill = document.createElement('span');
+      pill.className = 'nic-pill ' + cls;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'nic-name';
+      nameEl.textContent = ni.name;
+      pill.appendChild(nameEl);
+
+      if (isInternal) {
+        const tag = document.createElement('span');
+        tag.className = 'nic-tag';
+        tag.textContent = 'DSA';
+        pill.appendChild(tag);
+      }
+
+      const spdEl = document.createElement('span');
+      if (typeof ni.speed_mbps === 'number') spdEl.textContent = fmtLink(ni.speed_mbps);
+      else spdEl.textContent = isDown ? 'down' : (ni.state || '—');
+      pill.appendChild(spdEl);
+
+      const meta = [];
+      if (!isDown && ni.duplex) meta.push(ni.duplex);
+      if (typeof ni.mtu === 'number' && ni.mtu > 0) meta.push('MTU ' + ni.mtu);
+      if (ni.ipv4) meta.push(ni.ipv4);
+      if (meta.length > 0) {
+        const metaEl = document.createElement('span');
+        metaEl.className = 'nic-meta';
+        metaEl.textContent = meta.join(' \u00b7 ');
+        pill.appendChild(metaEl);
+      }
+
+      const tip = [ni.name + (isInternal ? ' (internal DSA master)' : '')];
+      if (ni.state) tip.push('state=' + ni.state);
+      if (typeof ni.carrier === 'number' && ni.carrier >= 0) tip.push('carrier=' + ni.carrier);
+      if (typeof ni.speed_mbps === 'number') tip.push('speed=' + (ni.speed_mbps > 0 ? ni.speed_mbps + ' Mbps' : 'down'));
+      if (ni.duplex) tip.push('duplex=' + ni.duplex);
+      if (typeof ni.mtu === 'number' && ni.mtu > 0) tip.push('mtu=' + ni.mtu);
+      if (ni.ipv4) tip.push('ipv4=' + ni.ipv4);
+      pill.title = tip.join(' \u00b7 ');
+      box.appendChild(pill);
+    }
+    return box.childNodes.length > 0;
+  }
+
+  const hasSpd = sys && typeof sys.eth1_mbps === 'number';
+  const hasMtu = sys && typeof sys.eth1_mtu === 'number';
+  if (hasSpd || hasMtu) {
+    box.style.display = '';
+    const pill = document.createElement('span');
+    pill.className = 'nic-pill ' + (hasSpd ? (sys.eth1_mbps === 0 ? 'warn' : 'ok') : 'dim');
+    const p = ['eth1'];
+    if (hasSpd) p.push(fmtLink(sys.eth1_mbps));
+    if (hasMtu) p.push('MTU ' + sys.eth1_mtu);
+    pill.textContent = p.join(' ');
+    pill.title = 'Export link speed & MTU';
+    box.appendChild(pill);
+    return true;
+  }
+  box.style.display = 'none';
+  return false;
+}
+
 function renderHealth(sys) {
   let any = false;
   const hasT = sys && typeof sys.temp_c === 'number';
@@ -582,17 +676,7 @@ function renderHealth(sys) {
     setPill($('hub-therm'), '', 'dim', '');
   }
 
-  const hasSpd = sys && typeof sys.eth1_mbps === 'number';
-  const hasMtu = sys && typeof sys.eth1_mtu === 'number';
-  if (hasSpd || hasMtu) {
-    const p = ['eth1'];
-    if (hasSpd) p.push(fmtLink(sys.eth1_mbps));
-    if (hasMtu) p.push('MTU ' + sys.eth1_mtu);
-    const cls = hasSpd ? (sys.eth1_mbps === 0 ? 'warn' : 'ok') : 'dim';
-    any = setPill($('hub-net'), p.join(' '), cls, 'Export link speed & MTU') || any;
-  } else {
-    setPill($('hub-net'), '', 'dim', '');
-  }
+  any = renderInterfaces(sys) || any;
 
   if (sys && typeof sys.mem_avail_mb === 'number') {
     const cls = sys.mem_avail_mb < 64 ? 'bad' : sys.mem_avail_mb < 192 ? 'warn' : 'ok';
@@ -662,6 +746,10 @@ function collectSdrPayload() {
   };
   const lo = parseFloat(sdrForm.lo_mhz);
   if (!Number.isNaN(lo) && lo > 0) out.lo_hz = Math.round(lo * 1e6);
+  const lm = String(sdrForm.link_mbps || '').trim();
+  if (lm !== '') {
+    out.link_mbps = /^\d+$/.test(lm) ? parseInt(lm, 10) : lm;
+  }
   if (sdrForm.dst_ip.trim()) out.dst_ip = sdrForm.dst_ip.trim();
   return out;
 }
@@ -741,7 +829,10 @@ function render(data) {
     if (s.id === 'sdr' && s.status && !sdrFormTouched) {
       if (s.status.band != null) sdrForm.band = String(s.status.band);
       if (s.status.rate_msps) sdrForm.rate = String(s.status.rate_msps);
-      if (s.status.packing) sdrForm.packing = String(s.status.packing);
+      if (s.status.packing_req) sdrForm.packing = String(s.status.packing_req);
+      if (typeof s.status.link_mbps_cap === 'number') {
+        sdrForm.link_mbps = s.status.link_mbps_cap > 0 ? String(s.status.link_mbps_cap) : '';
+      }
       if (s.status.dst_ip) sdrForm.dst_ip = s.status.dst_ip;
     }
     if (s.id === 'tx' && !txFormTouched) {
@@ -795,20 +886,23 @@ function render(data) {
     const parts = cores.map((v, i) => 'C' + i + ' ' + Math.round(v) + '%');
     if (typeof sys.load1 === 'number') parts.push('load ' + sys.load1.toFixed(2));
     cpuPill.title = 'System CPU (' + (sys.sample_s || 5) + 's avg): ' + pct.toFixed(1) + '%' + (parts.length ? ' · ' + parts.join(' · ') : '');
-    if (cores.length) {
-      cpuCores.innerHTML = cores.map((v, i) => {
-        const cv = Math.max(0, Math.min(100, v));
-        const cc = cv >= 90 ? 'bad' : cv >= 70 ? 'warn' : '';
-        return `<i class="${cc}" title="Core ${i}: ${cv.toFixed(1)}%"><em style="height:${Math.max(8, Math.round(cv))}%"></em></i>`;
-      }).join('');
-    } else {
-      cpuCores.innerHTML = '';
+    while (cpuCores.firstChild) cpuCores.removeChild(cpuCores.firstChild);
+    for (let i = 0; i < cores.length; i++) {
+      const cv = Math.max(0, Math.min(100, cores[i]));
+      const bar = document.createElement('i');
+      if (cv >= 90) bar.className = 'bad';
+      else if (cv >= 70) bar.className = 'warn';
+      bar.title = 'Core ' + i + ': ' + cv.toFixed(1) + '%';
+      const fill = document.createElement('em');
+      fill.style.height = Math.max(8, Math.round(cv)) + '%';
+      bar.appendChild(fill);
+      cpuCores.appendChild(bar);
     }
   } else {
     cpuPill.className = 'pill dim cpu-pill';
     cpuTxt.textContent = 'CPU: —';
     cpuFill.style.width = '0%';
-    cpuCores.innerHTML = '';
+    while (cpuCores.firstChild) cpuCores.removeChild(cpuCores.firstChild);
   }
 
   renderHealth(sys);
@@ -869,6 +963,9 @@ function render(data) {
               <option value="8" ${sdrForm.packing === '8' ? 'selected' : ''}>8b reduced</option>
               <option value="7" ${sdrForm.packing === '7' ? 'selected' : ''}>7b reduced</option>
             </select>
+          </label>
+          <label>Link Cap Mbps (blank = auto)
+            <input type="text" list="sdr-link-presets" data-sdr-field="link_mbps" placeholder="auto (e.g. 2500)" value="${esc(sdrForm.link_mbps)}">
           </label>
           <label>Host Target IP
             <input type="text" data-sdr-field="dst_ip" value="${esc(sdrForm.dst_ip)}">

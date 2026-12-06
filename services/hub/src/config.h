@@ -15,6 +15,7 @@ enum cfg_val_type {
 	CFG_ESB_CHANNELS,
 	CFG_IPV4,
 	CFG_LO_HZ,
+	CFG_IFACE,
 };
 
 struct cfg_field_spec {

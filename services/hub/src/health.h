@@ -5,10 +5,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define HEALTH_MAX_IFACES 16
+
 enum health_level {
 	HEALTH_OK = 0,
 	HEALTH_WARN = 1,
 	HEALTH_CRIT = 2
+};
+
+struct net_iface_info {
+	char name[16];			/* sanitized interface name (e.g. "eth1", "lan3", "eth0") */
+	char state[16];			/* operstate ("up", "down", "dormant", "unknown", ...) */
+	char duplex[8];			/* "full", "half", or "" (unknown -> JSON null) */
+	char ipv4[16];			/* primary IPv4 (real /sys/class/net only) or "" (JSON null) */
+	int carrier;			/* 0, 1, or -1 (unknown / admin-down) */
+	int speed_mbps;			/* >0 Mbps, 0 if down/no-carrier, or -1 (unknown -> JSON null) */
+	int mtu;			/* interface MTU (> 0) */
+	int internal;			/* 1 for internal DSA CPU master (eth0), 0 for external ports */
 };
 
 struct health_paths {
@@ -36,6 +49,8 @@ struct sys_health {
 	int eth1_mbps;			/* link speed in Mbps (0 when carrier down) */
 	int have_eth1_mtu;
 	int eth1_mtu;			/* interface MTU */
+	int iface_count;
+	struct net_iface_info ifaces[HEALTH_MAX_IFACES];
 	int have_board;
 	char board[32];			/* sanitized board identifier */
 	int have_uptime;
@@ -53,6 +68,7 @@ void health_sample_hwmon(const char *hwmon_dir, int *have_temp, double *temp_c,
 			 int *have_fan, int *fan_rpm);
 void health_sample_net(const char *net_dir, const char *iface,
 		       int *have_mbps, int *mbps, int *have_mtu, int *mtu);
+int health_sample_all_net(const char *net_dir, struct net_iface_info *out, int max_out);
 void health_sample(const struct health_paths *paths, struct sys_health *out, uint64_t now);
 enum health_level health_temp_level(int have_temp, double temp_c);
 enum health_level health_fan_level(int have_fan, int fan_rpm);

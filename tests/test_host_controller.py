@@ -562,6 +562,35 @@ class Streaming(ControllerTest):
         self.ctl.start()
         self.assertEqual(self.ctl.state()['stream']['packing'], 'full')
 
+    def test_restore_clamps_link_mbps_to_config_cap(self):
+        """Restoring a unit-written link_mbps (e.g. 10000) must clamp against export.link_mbps."""
+        self.loaded(1)
+        self.ctl.configure(1, sample_rate=160_000_000)
+        self.ctl.start()
+        saved = json.loads(self.unit.files['/tmp/w1700k-state.json'])
+        saved['link_mbps'] = 10000
+        self.unit.files['/tmp/w1700k-state.json'] = json.dumps(saved).encode()
+
+        # Host configured for 2.5G link cap: restore clamps 10000 -> 2500
+        ctl_2g5 = Controller(replace(self.config, export=replace(self.config.export, link_mbps=2500)),
+                             unit=self.unit)
+        self.addCleanup(ctl_2g5.close)
+        ctl_2g5.attach()
+        self.assertEqual(ctl_2g5.link_mbps, 2500)
+        self.assertEqual(ctl_2g5._packing_at(160_000_000), '14')
+
+        # Lower restored speed (1000) is preserved under a higher cap (2500)
+        saved['link_mbps'] = 1000
+        self.unit.files['/tmp/w1700k-state.json'] = json.dumps(saved).encode()
+        ctl_2g5.attach()
+        self.assertEqual(ctl_2g5.link_mbps, 1000)
+
+        # Missing/null restored speed still takes the configured cap (2500)
+        saved['link_mbps'] = None
+        self.unit.files['/tmp/w1700k-state.json'] = json.dumps(saved).encode()
+        ctl_2g5.attach()
+        self.assertEqual(ctl_2g5.link_mbps, 2500)
+
     def test_a_port_without_a_speed_counts_as_10g(self):
         self.loaded(1)
         self.dev.link_mbps = None

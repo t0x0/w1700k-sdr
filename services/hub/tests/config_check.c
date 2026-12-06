@@ -41,6 +41,13 @@ static void test_whitelist_validation(void)
 	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "1", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_DST_IP", "10.77.0.20", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_LO", "5250000000", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "eth2", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "lan3", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "2500", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "0", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "100000", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "1456", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "0", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "wide", err, sizeof(err)) == 0);
@@ -96,6 +103,17 @@ static void test_whitelist_validation(void)
 	assert(cfg_validate_kv("spectrum", "SPECTRUM_PERF", "8", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("sdr", "SDR_DST_IP", "999.1.2.3", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("sdr", "SDR_LO", "3500000000", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "..", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", ".", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "lo", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "a..b", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "../etc", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "-eth1", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "eth1;id", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_IFACE", "interfacenametoolong", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "5", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "-1", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sdr", "SDR_LINK_MBPS", "100001", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "100", err, sizeof(err)) != 0);
 }
 

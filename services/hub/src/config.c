@@ -100,6 +100,8 @@ static const struct cfg_field_spec SDR_FIELDS[] = {
 	{ "SDR_PACKING", "Packing", CFG_ENUM, "auto|raw|half|full|split|16|14|8|7", 0, 0, 0, "auto" },
 	{ "SDR_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
 	{ "SDR_DST_IP", "Host Target IPv4", CFG_IPV4, NULL, 0, 0, 0, "10.77.0.10" },
+	{ "SDR_IFACE", "Export Interface (blank=auto)", CFG_IFACE, NULL, 0, 0, 1, "" },
+	{ "SDR_LINK_MBPS", "Link Cap (Mbps, 0=auto)", CFG_INT, NULL, 0, 100000, 1, "" },
 	{ "SDR_PIECE", "UDP Piece (0=whole)", CFG_INT, NULL, 0, 8192, 1, "" },
 };
 
@@ -306,6 +308,11 @@ int cfg_validate_field(const struct cfg_field_spec *f, const char *val, char *er
 				snprintf(err, err_cap, "SDR_PIECE must be 0 or 256..8192");
 			return -1;
 		}
+		if (strcmp(f->key, "SDR_LINK_MBPS") == 0 && v != 0 && (v < 10 || v > 100000)) {
+			if (err && err_cap)
+				snprintf(err, err_cap, "SDR_LINK_MBPS must be 0 or 10..100000");
+			return -1;
+		}
 		return 0;
 	}
 	case CFG_GAIN:
@@ -355,6 +362,26 @@ int cfg_validate_field(const struct cfg_field_spec *f, const char *val, char *er
 			if (err && err_cap)
 				snprintf(err, err_cap, "%s out of range (2070-2750 or 4640-8000 MHz in Hz)", f->key);
 			return -1;
+		}
+		return 0;
+	}
+	case CFG_IFACE: {
+		size_t ilen = strlen(val);
+
+		if (ilen < 1 || ilen > 15 || !isalnum((unsigned char)val[0]) ||
+		    strcmp(val, "lo") == 0 || strstr(val, "..") != NULL) {
+			if (err && err_cap)
+				snprintf(err, err_cap, "%s must be a valid interface name (1..15 chars)", f->key);
+			return -1;
+		}
+		for (size_t i = 0; i < ilen; i++) {
+			unsigned char ch = (unsigned char)val[i];
+
+			if (!isalnum(ch) && ch != '_' && ch != '-' && ch != '.') {
+				if (err && err_cap)
+					snprintf(err, err_cap, "%s contains invalid interface characters", f->key);
+				return -1;
+			}
 		}
 		return 0;
 	}
@@ -891,6 +918,7 @@ static const char *type_name(enum cfg_val_type t)
 	case CFG_ESB_CHANNELS: return "channels";
 	case CFG_IPV4: return "ipv4";
 	case CFG_LO_HZ: return "lo_hz";
+	case CFG_IFACE: return "iface";
 	}
 	return "text";
 }

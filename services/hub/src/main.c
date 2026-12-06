@@ -1575,6 +1575,38 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_printf(&sb, ",\"eth1_mtu\":%d", h->health.eth1_mtu);
 	else
 		sb_puts(&sb, ",\"eth1_mtu\":null");
+	sb_puts(&sb, ",\"interfaces\":[");
+	for (int i = 0; i < h->health.iface_count; i++) {
+		const struct net_iface_info *ni = &h->health.ifaces[i];
+
+		if (i > 0)
+			sb_puts(&sb, ",");
+		sb_puts(&sb, "{\"name\":");
+		sb_put_json_str(&sb, ni->name);
+		sb_puts(&sb, ",\"state\":");
+		sb_put_json_str(&sb, ni->state);
+		sb_printf(&sb, ",\"carrier\":%d", ni->carrier);
+		if (ni->speed_mbps >= 0)
+			sb_printf(&sb, ",\"speed_mbps\":%d", ni->speed_mbps);
+		else
+			sb_puts(&sb, ",\"speed_mbps\":null");
+		sb_puts(&sb, ",\"duplex\":");
+		if (ni->duplex[0])
+			sb_put_json_str(&sb, ni->duplex);
+		else
+			sb_puts(&sb, "null");
+		sb_printf(&sb, ",\"mtu\":%d,\"ipv4\":", ni->mtu);
+		if (ni->ipv4[0])
+			sb_put_json_str(&sb, ni->ipv4);
+		else
+			sb_puts(&sb, "null");
+		if (ni->internal)
+			sb_puts(&sb, ",\"role\":\"dsa\",\"internal\":true");
+		else
+			sb_puts(&sb, ",\"internal\":false");
+		sb_puts(&sb, "}");
+	}
+	sb_puts(&sb, "]");
 	sb_puts(&sb, ",\"board\":");
 	if (h->health.have_board)
 		sb_put_json_str(&sb, h->health.board);
@@ -1618,21 +1650,47 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 /* ---- Optional validated SDR launch override writer ------------------------------------------- */
 
+static int valid_iface_name(const char *s);
+
 static int write_sdr_override(const char *run_dir, const char *body, char *err, size_t err_cap)
 {
-	int64_t band = -1, rate = -1, lo_hz = -1, piece = -1;
-	char packing[16] = "", dst_ip[32] = "";
+	int64_t band = -1, rate = -1, lo_hz = -1, piece = -1, link_mbps = -1;
+	char packing[16] = "", dst_ip[32] = "", iface[32] = "";
 	int have_band = json_get_i64(body, "band", &band);
 	int have_rate = json_get_i64(body, "rate", &rate);
 	int have_lo = json_get_i64(body, "lo_hz", &lo_hz);
 	int have_piece = json_get_i64(body, "piece", &piece);
+	int have_link = json_get_i64(body, "link_mbps", &link_mbps);
 	int have_pack = json_get_str(body, "packing", packing, sizeof(packing));
 	int have_dst = json_get_str(body, "dst_ip", dst_ip, sizeof(dst_ip));
+	int have_iface = json_get_str(body, "iface", iface, sizeof(iface));
+	const char *link_raw = json_find_val(body, "link_mbps");
+	const char *iface_raw = json_find_val(body, "iface");
 	char path[PATH_MAX];
+
+	if (link_raw && !have_link) {
+		if (!strncmp(link_raw, "null", 4)) {
+			have_link = 1;
+			link_mbps = 0;
+		} else {
+			snprintf(err, err_cap, "link_mbps must be 0 or 10..100000");
+			return -1;
+		}
+	}
+	if (iface_raw && !have_iface) {
+		if (!strncmp(iface_raw, "null", 4)) {
+			have_iface = 1;
+			iface[0] = '\0';
+		} else {
+			snprintf(err, err_cap, "iface must be a valid interface name");
+			return -1;
+		}
+	}
 
 	if (snprintf(path, sizeof(path), "%s/override.conf", run_dir) >= (int)sizeof(path))
 		return -1;
-	if (!have_band && !have_rate && !have_lo && !have_piece && !have_pack && !have_dst) {
+	if (!have_band && !have_rate && !have_lo && !have_piece && !have_link &&
+	    !have_pack && !have_dst && !have_iface) {
 		/* Preserve any override.conf saved via /api/config/sdr or restored from /durable. */
 		return 0;
 	}
@@ -1661,6 +1719,16 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 	}
 	if (have_piece && piece != 0 && (piece < 256 || piece > 8192)) {
 		snprintf(err, err_cap, "piece must be 0 or 256..8192");
+		return -1;
+	}
+	if (have_link && link_mbps != 0 && (link_mbps < 10 || link_mbps > 100000)) {
+		snprintf(err, err_cap, "link_mbps must be 0 or 10..100000");
+		return -1;
+	}
+	if (have_iface && iface[0] != '\0' &&
+	    (strlen(iface) > 15 || !isalnum((unsigned char)iface[0]) ||
+	     strcmp(iface, "lo") == 0 || strstr(iface, "..") != NULL || !valid_iface_name(iface))) {
+		snprintf(err, err_cap, "iface must be a valid interface name (1..15 chars)");
 		return -1;
 	}
 	if (have_pack && strcmp(packing, "auto") && strcmp(packing, "raw") && strcmp(packing, "half") &&
@@ -1694,8 +1762,10 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 		}
 	}
 
-	/* Preserve any validated SDR_GAIN saved via /api/config/sdr when inline SDR options are posted. */
-	char prev_gain[32] = "";
+	/* Preserve validated overrides saved via /api/config/sdr when not supplied inline.
+	 * Note: SDR_LINK_MBPS is intentionally NOT carried forward when omitted so blanking the
+	 * Hub card's Link Cap field reverts to /etc/w1700k/sdr.conf without clobbering it. */
+	char prev_gain[32] = "", prev_iface[32] = "", prev_piece[32] = "";
 	const struct cfg_svc_spec *sdr_spec = cfg_find_service("sdr");
 
 	if (sdr_spec) {
@@ -1703,16 +1773,22 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 		int nprev = cfg_read_file(sdr_spec, path, prev, 16);
 
 		for (int i = 0; i < nprev; i++) {
-			if (strcmp(prev[i].key, "SDR_GAIN") == 0 && prev[i].val[0]) {
+			if (!prev[i].val[0])
+				continue;
+			if (strcmp(prev[i].key, "SDR_GAIN") == 0)
 				snprintf(prev_gain, sizeof(prev_gain), "%.*s",
 					 (int)(sizeof(prev_gain) - 1), prev[i].val);
-				break;
-			}
+			else if (strcmp(prev[i].key, "SDR_IFACE") == 0)
+				snprintf(prev_iface, sizeof(prev_iface), "%.*s",
+					 (int)(sizeof(prev_iface) - 1), prev[i].val);
+			else if (strcmp(prev[i].key, "SDR_PIECE") == 0)
+				snprintf(prev_piece, sizeof(prev_piece), "%.*s",
+					 (int)(sizeof(prev_piece) - 1), prev[i].val);
 		}
 	}
 
 	mkdir(run_dir, 0755);
-	char buf[512];
+	char buf[768];
 	struct sb sb;
 	sb_init(&sb, buf, sizeof(buf));
 	sb_puts(&sb, "# Generated by w1700k-hubd from validated API options\n");
@@ -1728,11 +1804,27 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 		sb_printf(&sb, "SDR_PACKING=%s\n", packing);
 	if (have_dst)
 		sb_printf(&sb, "SDR_DST_IP=%s\n", dst_ip);
+	if (have_iface) {
+		if (iface[0])
+			sb_printf(&sb, "SDR_IFACE=%s\n", iface);
+		else
+			sb_puts(&sb, "SDR_IFACE=\n");
+	} else if (prev_iface[0]) {
+		sb_printf(&sb, "SDR_IFACE=%s\n", prev_iface);
+	}
+	if (have_link) {
+		if (link_mbps == 0)
+			sb_puts(&sb, "SDR_LINK_MBPS=\n");
+		else
+			sb_printf(&sb, "SDR_LINK_MBPS=%lld\n", (long long)link_mbps);
+	}
 	if (have_piece) {
 		if (piece == 0)
 			sb_puts(&sb, "SDR_PIECE=\n");
 		else
 			sb_printf(&sb, "SDR_PIECE=%lld\n", (long long)piece);
+	} else if (prev_piece[0]) {
+		sb_printf(&sb, "SDR_PIECE=%s\n", prev_piece);
 	}
 	if (prev_gain[0])
 		sb_printf(&sb, "SDR_GAIN=%s\n", prev_gain);

@@ -284,6 +284,7 @@ static void test_mocked_sysfs_and_sample(void)
 	health_sample(&missing, &h, 30000);
 	assert(h.have_temp == 0 && h.have_fan == 0 && h.have_mem == 0 && h.have_work == 0);
 	assert(h.have_eth1_mbps == 0 && h.have_eth1_mtu == 0 && h.have_board == 0 && h.have_uptime == 0);
+	assert(h.iface_count == 0);
 
 	/* Cleanup temp files */
 	snprintf(p, sizeof(p), "%s/name", h0); unlink(p);
@@ -312,6 +313,104 @@ static void test_mocked_sysfs_and_sample(void)
 	rmdir(root);
 }
 
+static void mk_iface(const char *netdir, const char *name, const char *mtu,
+		     const char *state, const char *carrier, const char *speed,
+		     const char *duplex, const char *mac)
+{
+	char d[320], p[384];
+
+	snprintf(d, sizeof(d), "%s/%s", netdir, name);
+	assert(mkdir(d, 0755) == 0);
+	if (mtu) { snprintf(p, sizeof(p), "%s/mtu", d); write_text(p, mtu); }
+	if (state) { snprintf(p, sizeof(p), "%s/operstate", d); write_text(p, state); }
+	if (carrier) { snprintf(p, sizeof(p), "%s/carrier", d); write_text(p, carrier); }
+	if (speed) { snprintf(p, sizeof(p), "%s/speed", d); write_text(p, speed); }
+	if (duplex) { snprintf(p, sizeof(p), "%s/duplex", d); write_text(p, duplex); }
+	if (mac) { snprintf(p, sizeof(p), "%s/address", d); write_text(p, mac); }
+}
+
+static void rm_iface(const char *netdir, const char *name)
+{
+	static const char *const files[] = { "mtu", "operstate", "carrier", "speed", "duplex", "address" };
+	char d[320], p[384];
+
+	snprintf(d, sizeof(d), "%s/%s", netdir, name);
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+		snprintf(p, sizeof(p), "%s/%s", d, files[i]);
+		unlink(p);
+	}
+	rmdir(d);
+}
+
+static void test_all_net_enumeration_and_order(void)
+{
+	char tmpl[] = "/tmp/w1700k-net-test-XXXXXX";
+	char *root = mkdtemp(tmpl);
+
+	assert(root != NULL);
+
+	/* Populate in scrambled order to verify deterministic sorting & filtering */
+	mk_iface(root, "eth0", "1500\n", "up\n", "1\n", "10000\n", "full\n", "de:ad:be:ef:00:00\n");
+	mk_iface(root, "lo", "65536\n", "unknown\n", "1\n", NULL, NULL, NULL);
+	mk_iface(root, "lan4", "1500\n", "down\n", "0\n", "1000\n", "full\n", "de:ad:be:ef:00:04\n");
+	mk_iface(root, "usb0", "1500\n", "up\n", "1\n", "100\n", "half\n", NULL);
+	mk_iface(root, "eth2", "1500\n", "down\n", "0\n", "-1\n", "unknown\n", "de:ad:be:ef:00:02\n");
+	mk_iface(root, "lan3", "1500\n", "up\n", "1\n", "1000\n", "full\n", "de:ad:be:ef:00:03\n");
+	mk_iface(root, "eth1", "9216\n", "up\n", "1\n", "2500\n", "full\n", "de:ad:be:ef:00:01\n");
+	mk_iface(root, "nomtu", NULL, "up\n", "1\n", "1000\n", "full\n", NULL);
+
+	struct health_paths paths = {
+		.hwmon_dir = "/nonexistent",
+		.meminfo_file = "/nonexistent",
+		.work_dir = "/nonexistent",
+		.net_dir = root,
+		.net_iface = "eth1",
+		.board_file = "/nonexistent",
+		.uptime_file = "/nonexistent",
+	};
+	struct sys_health h;
+
+	memset(&h, 0, sizeof(h));
+	health_sample(&paths, &h, 42000);
+
+	/* Backward-compatible eth1_mbps / eth1_mtu */
+	assert(h.have_eth1_mbps == 1 && h.eth1_mbps == 2500);
+	assert(h.have_eth1_mtu == 1 && h.eth1_mtu == 9216);
+
+	/* Deterministic order: eth1, eth2, lan3, lan4, usb0, eth0 (lo and nomtu skipped) */
+	assert(h.iface_count == 6);
+	assert(strcmp(h.ifaces[0].name, "eth1") == 0);
+	assert(strcmp(h.ifaces[0].state, "up") == 0 && h.ifaces[0].carrier == 1);
+	assert(h.ifaces[0].speed_mbps == 2500 && strcmp(h.ifaces[0].duplex, "full") == 0);
+	assert(h.ifaces[0].mtu == 9216 && h.ifaces[0].internal == 0 && h.ifaces[0].ipv4[0] == '\0');
+
+	assert(strcmp(h.ifaces[1].name, "eth2") == 0);
+	assert(strcmp(h.ifaces[1].state, "down") == 0 && h.ifaces[1].carrier == 0);
+	assert(h.ifaces[1].speed_mbps == 0 && h.ifaces[1].duplex[0] == '\0' && h.ifaces[1].mtu == 1500);
+
+	assert(strcmp(h.ifaces[2].name, "lan3") == 0);
+	assert(h.ifaces[2].speed_mbps == 1000 && strcmp(h.ifaces[2].duplex, "full") == 0 && h.ifaces[2].carrier == 1);
+
+	assert(strcmp(h.ifaces[3].name, "lan4") == 0);
+	assert(h.ifaces[3].carrier == 0 && h.ifaces[3].speed_mbps == 0 && h.ifaces[3].duplex[0] == '\0');
+
+	assert(strcmp(h.ifaces[4].name, "usb0") == 0);
+	assert(h.ifaces[4].speed_mbps == 100 && strcmp(h.ifaces[4].duplex, "half") == 0 && h.ifaces[4].internal == 0);
+
+	assert(strcmp(h.ifaces[5].name, "eth0") == 0);
+	assert(h.ifaces[5].speed_mbps == 10000 && strcmp(h.ifaces[5].duplex, "full") == 0 && h.ifaces[5].internal == 1);
+
+	rm_iface(root, "eth0");
+	rm_iface(root, "lo");
+	rm_iface(root, "lan4");
+	rm_iface(root, "usb0");
+	rm_iface(root, "eth2");
+	rm_iface(root, "lan3");
+	rm_iface(root, "eth1");
+	rm_iface(root, "nomtu");
+	rmdir(root);
+}
+
 int main(void)
 {
 	test_board_parser();
@@ -320,6 +419,7 @@ int main(void)
 	test_ota_status_parser();
 	test_thresholds();
 	test_mocked_sysfs_and_sample();
+	test_all_net_enumeration_and_order();
 	puts("health_check: all tests passed");
 	return 0;
 }

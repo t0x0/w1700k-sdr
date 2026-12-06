@@ -116,7 +116,7 @@ carries about 1.24 GB/s of payload, so half of the chunks are packed on the
 MT7996 (8 KiB → 7 KiB), which puts the link at about 97 %. The 1 GiB ring
 absorbs short stalls (about 0.8 s at full rate).
 
-Slower links. The packing follows the speed the unit's port negotiates. Every
+Slower links. The packing follows the speed the unit's egress port negotiates (capped by `export.link_mbps` / `SDR_LINK_MBPS` when a downstream switch or host NIC is slower, with link-down and unknown-speed guards preventing silent 10 GbE fallback, plus automatic piece fragmentation on non-jumbo MTU 1500 links). Every
 chunk packed carries 160 Msps on 5 Gbit/s, lossless and still zero-copy. Below
 what the lossless packings fit, samples are requantised to fewer bits, and
 where that happens is set by what each part can do: the SoC's memory bus

@@ -295,7 +295,8 @@ class Controller:
         self.channels = 2 if record.get('channels') == 2 and self.packing else 1
         self.gain_was_agc = bool(record.get('gain_was_agc')) and self.channels == 2
         link = record.get('link_mbps')
-        self.link_mbps = link if isinstance(link, int) and not isinstance(link, bool) and link > 0 else None
+        restored = link if isinstance(link, int) and not isinstance(link, bool) and link > 0 else None
+        self.link_mbps = min((v for v in (restored, self.config.export.link_mbps) if v), default=None)
         manual = record.get('packing_manual')
         self.packing_manual = manual if manual in PACKINGS and self.packing else None
         self.filter_follows_rate = bool(record.get('filter_follows_rate', True))

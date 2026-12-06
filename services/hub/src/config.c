@@ -19,13 +19,13 @@
 static const struct cfg_field_spec SNIFFER_FIELDS[] = {
 	{ "SNIFFER_FRAMES", "Frames", CFG_ENUM, "mgmt|all", 0, 0, 0, "mgmt" },
 	{ "SNIFFER_RATE", "Rate (Msps)", CFG_ENUM, "40|80|160", 0, 0, 0, "160" },
-	{ "SNIFFER_CHANNELS", "2.4G Channels", CFG_CHANNELS, NULL, 0, 0, 0, "1-13" },
+	{ "SNIFFER_CHANNELS", "2.4G Channels (1-14)", CFG_WIFI_CHANNELS, NULL, 0, 0, 0, "1-13" },
 	{ "SNIFFER_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
 	{ "SNIFFER_TRIBAND", "Tri-Band 5G/6G", CFG_BOOL, NULL, 0, 1, 0, "1" },
 	{ "SNIFFER_HEADER", "PCAP Header", CFG_ENUM, "ppi|radiotap", 0, 0, 0, "ppi" },
 	{ "SNIFFER_FORMAT", "Capture Format", CFG_ENUM, "pcapng|pcap", 0, 0, 0, "pcapng" },
 	{ "SNIFFER_BAD_FCS", "Keep Bad FCS", CFG_BOOL, NULL, 0, 1, 0, "0" },
-	{ "SNIFFER_BEACON_DEDUP_MS", "Beacon Dedup (ms)", CFG_INT, NULL, 0, 60000, 0, "250" },
+	{ "SNIFFER_BEACON_DEDUP_MS", "Beacon Dedup (ms)", CFG_INT, NULL, 0, 10000, 0, "250" },
 	{ "SNIFFER_MAC_DWELL_MS", "5/6G Dwell (ms)", CFG_INT, NULL, 20, 2000, 0, "110" },
 };
 
@@ -36,15 +36,15 @@ static const struct cfg_field_spec SIGWATCH_FIELDS[] = {
 };
 
 static const struct cfg_field_spec GPSVIEW_FIELDS[] = {
-	{ "GPSVIEW_MODE", "GNSS Mode", CFG_ENUM, "waas|rtk|survey", 0, 0, 0, "waas" },
-	{ "GPSVIEW_RATE_MS", "Fix Interval (ms)", CFG_INT, NULL, 100, 10000, 0, "1000" },
+	{ "GPSVIEW_MODE", "GNSS Mode", CFG_ENUM, "waas|standard|rtk_msm4|rtk_msm7|rtk_base", 0, 0, 0, "waas" },
+	{ "GPSVIEW_RATE_MS", "Fix Interval (ms)", CFG_ENUM, "100|200|500|1000", 0, 0, 0, "1000" },
 };
 
 static const struct cfg_field_spec SPECTRUM_FIELDS[] = {
 	{ "SPECTRUM_BANDS", "Bands", CFG_ENUM, "2g4|5g|6g|2g4,5g|2g4,6g|5g,6g|all", 0, 0, 0, "2g4" },
 	{ "SPECTRUM_PERF", "Perf Level (1-7)", CFG_INT, NULL, 1, 7, 0, "1" },
-	{ "SPECTRUM_RATE", "Sweep Rate (Hz)", CFG_INT, NULL, 1, 30, 1, "" },
-	{ "SPECTRUM_AVG", "FFT Avg Blocks", CFG_INT, NULL, 1, 16, 1, "" },
+	{ "SPECTRUM_RATE", "Sweep Rate (0=max, 1-60 Hz)", CFG_INT, NULL, 0, 60, 1, "" },
+	{ "SPECTRUM_AVG", "FFT Avg Blocks", CFG_ENUM, "1|2|4", 0, 0, 1, "2" },
 	{ "SPECTRUM_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "agc" },
 };
 
@@ -54,14 +54,14 @@ static const struct cfg_field_spec RADAR_FIELDS[] = {
 	{ "RADAR_MODE", "Sensing Mode", CFG_ENUM, "detail|range", 0, 0, 0, "detail" },
 	{ "RADAR_DUAL_RX", "Dual-RX Coherent", CFG_BOOL, NULL, 0, 1, 0, "1" },
 	{ "RADAR_DOPPLER_SPAN", "Doppler Span (Hz)", CFG_INT, NULL, 5, 100, 0, "25" },
-	{ "RADAR_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
+	{ "RADAR_GAIN", "Gain (auto or LNA,LPF)", CFG_GAIN_NO_AGC, NULL, 0, 0, 0, "auto" },
 };
 
 static const struct cfg_field_spec ELRS_FIELDS[] = {
 	{ "ELRS_RATE", "Rate (Msps)", CFG_ENUM, "40|80|160", 0, 0, 0, "160" },
 	{ "ELRS_FILTER", "RF Filter (MHz)", CFG_ENUM, "20|40|80|160|320", 0, 0, 0, "320" },
 	{ "ELRS_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
-	{ "ELRS_MODE", "Decode Mode", CFG_ENUM, "tlm|all|rc", 0, 0, 0, "tlm" },
+	{ "ELRS_MODE", "Decode Mode", CFG_ENUM, "tlm|all", 0, 0, 0, "tlm" },
 	{ "ELRS_SHED_MS", "Shed Threshold (ms)", CFG_INT, NULL, 50, 5000, 0, "400" },
 };
 
@@ -69,7 +69,7 @@ static const struct cfg_field_spec ESB_FIELDS[] = {
 	{ "ESB_RATE", "Rate (Msps)", CFG_ENUM, "40|80|160", 0, 0, 0, "160" },
 	{ "ESB_FILTER", "RF Filter (MHz)", CFG_ENUM, "20|40|80|160|320", 0, 0, 0, "320" },
 	{ "ESB_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
-	{ "ESB_CHANNELS", "Channels", CFG_CHANNELS, NULL, 0, 0, 0, "all" },
+	{ "ESB_CHANNELS", "Channels (all or 0-125)", CFG_ESB_CHANNELS, NULL, 0, 0, 0, "all" },
 	{ "ESB_RATES", "Data Rates", CFG_ENUM, "all|2m|1m|250k|2m,1m", 0, 0, 0, "all" },
 	{ "ESB_DUAL_RX", "Dual-RX MRC", CFG_BOOL, NULL, 0, 1, 0, "1" },
 	{ "ESB_FOLLOW", "Follow Known Addrs", CFG_BOOL, NULL, 0, 1, 0, "1" },
@@ -85,7 +85,7 @@ static const struct cfg_field_spec ESB_VIDEO_FIELDS[] = {
 };
 
 static const struct cfg_field_spec DRONEID_FIELDS[] = {
-	{ "DRONEID_BAND", "Band", CFG_ENUM, "auto|2g4|5g", 0, 0, 0, "auto" },
+	{ "DRONEID_BAND", "Band (auto, 0=2.4G, 1=5.8G)", CFG_ENUM, "auto|0|1", 0, 0, 0, "auto" },
 	{ "DRONEID_RATE", "Rate (Msps)", CFG_ENUM, "40|80|160", 0, 0, 0, "160" },
 	{ "DRONEID_FILTER", "RF Filter (MHz)", CFG_ENUM, "20|40|80|160|320", 0, 0, 0, "320" },
 	{ "DRONEID_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
@@ -196,9 +196,9 @@ static int parse_i64_strict(const char *s, int64_t *out)
 	return 1;
 }
 
-static int valid_gain_spec(const char *val)
+static int valid_gain_spec(const char *val, int allow_agc)
 {
-	if (!strcmp(val, "auto") || !strcmp(val, "agc"))
+	if (!strcmp(val, "auto") || (allow_agc && !strcmp(val, "agc")))
 		return 1;
 	/* Manual LNA,LPF pair: LNA in 0..4, LPF in 0..9 */
 	const char *comma = strchr(val, ',');
@@ -220,26 +220,43 @@ static int valid_gain_spec(const char *val)
 	       lna >= 0 && lna <= 4 && lpf >= 0 && lpf <= 9;
 }
 
-static int valid_channels_spec(const char *val)
+/* Strict channel range list matching w1700k-sniffd (1..14) / w1700k-esbd (0..125). */
+static int valid_channel_ranges(const char *val, int allow_all, long lo, long hi)
 {
-	if (!strcmp(val, "all"))
+	if (allow_all && !strcmp(val, "all"))
 		return 1;
 	size_t len = strlen(val);
 
 	if (len == 0 || len > 32)
 		return 0;
-	int prev_sep = 1;
+	const char *p = val;
 
-	for (size_t i = 0; i < len; i++) {
-		unsigned char ch = (unsigned char)val[i];
+	while (*p) {
+		if (!isdigit((unsigned char)*p))
+			return 0;
+		char *end = NULL;
 
-		if (isdigit(ch)) {
-			prev_sep = 0;
-		} else if (ch == ',' || ch == '-') {
-			if (prev_sep || i + 1 == len)
+		errno = 0;
+		long a = strtol(p, &end, 10), b = a;
+
+		if (end == p || errno == ERANGE || a < lo || a > hi)
+			return 0;
+		p = end;
+		if (*p == '-') {
+			p++;
+			if (!isdigit((unsigned char)*p))
 				return 0;
-			prev_sep = 1;
-		} else {
+			errno = 0;
+			b = strtol(p, &end, 10);
+			if (end == p || errno == ERANGE || b < a || b > hi)
+				return 0;
+			p = end;
+		}
+		if (*p == ',') {
+			if (!p[1])
+				return 0;
+			p++;
+		} else if (*p != '\0') {
 			return 0;
 		}
 	}
@@ -291,16 +308,30 @@ int cfg_validate_field(const struct cfg_field_spec *f, const char *val, char *er
 		return 0;
 	}
 	case CFG_GAIN:
-		if (!valid_gain_spec(val)) {
+		if (!valid_gain_spec(val, 1)) {
 			if (err && err_cap)
 				snprintf(err, err_cap, "%s must be auto, agc, or LNA,LPF (0-4,0-9)", f->key);
 			return -1;
 		}
 		return 0;
-	case CFG_CHANNELS:
-		if (!valid_channels_spec(val)) {
+	case CFG_GAIN_NO_AGC:
+		if (!valid_gain_spec(val, 0)) {
 			if (err && err_cap)
-				snprintf(err, err_cap, "%s must be 'all' or channel list (e.g. 1-13)", f->key);
+				snprintf(err, err_cap, "%s must be auto or LNA,LPF (0-4,0-9)", f->key);
+			return -1;
+		}
+		return 0;
+	case CFG_WIFI_CHANNELS:
+		if (!valid_channel_ranges(val, 0, 1, 14)) {
+			if (err && err_cap)
+				snprintf(err, err_cap, "%s must be Wi-Fi channel list in 1..14 (e.g. 1-13)", f->key);
+			return -1;
+		}
+		return 0;
+	case CFG_ESB_CHANNELS:
+		if (!valid_channel_ranges(val, 1, 0, 125)) {
+			if (err && err_cap)
+				snprintf(err, err_cap, "%s must be 'all' or ESB channel list in 0..125", f->key);
 			return -1;
 		}
 		return 0;
@@ -797,7 +828,9 @@ static const char *type_name(enum cfg_val_type t)
 	case CFG_BOOL: return "bool";
 	case CFG_INT: return "int";
 	case CFG_GAIN: return "gain";
-	case CFG_CHANNELS: return "channels";
+	case CFG_GAIN_NO_AGC: return "gain";
+	case CFG_WIFI_CHANNELS: return "channels";
+	case CFG_ESB_CHANNELS: return "channels";
 	case CFG_IPV4: return "ipv4";
 	case CFG_LO_HZ: return "lo_hz";
 	}

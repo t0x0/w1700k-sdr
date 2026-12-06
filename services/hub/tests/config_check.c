@@ -20,17 +20,54 @@ static void test_whitelist_validation(void)
 	assert(cfg_validate_kv("sniffer", "SNIFFER_GAIN", "auto", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "1,6,11", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "1-13", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "1-11,14", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_BEACON_DEDUP_MS", "10000", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sniffer", "SNIFFER_MAC_DWELL_MS", "150", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_MODE", "rtk_msm7", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_MODE", "standard", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_RATE_MS", "200", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("spectrum", "SPECTRUM_BANDS", "all", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("spectrum", "SPECTRUM_PERF", "7", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("spectrum", "SPECTRUM_RATE", "", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_RATE", "0", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_RATE", "60", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_AVG", "4", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("radar", "RADAR_GAIN", "auto", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("radar", "RADAR_GAIN", "3,9", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("elrs", "ELRS_MODE", "tlm", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("elrs", "ELRS_MODE", "all", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "auto", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "0", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "1", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_DST_IP", "10.77.0.20", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_LO", "5250000000", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "1456", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "0", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_FILTER", "320", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "all", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "0-125", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("tx", "TX_MODE", "loopback", err, sizeof(err)) == 0);
+
+	/* Reject daemon-incompatible values (prevent crash loops) */
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_MODE", "rtk", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_MODE", "survey", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("gpsview", "GPSVIEW_RATE_MS", "250", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "2g4", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("droneid", "DRONEID_BAND", "5g", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("elrs", "ELRS_MODE", "rc", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_AVG", "3", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_AVG", "8", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("spectrum", "SPECTRUM_RATE", "61", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("radar", "RADAR_GAIN", "agc", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_BEACON_DEDUP_MS", "10001", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "all", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "0", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "15", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "13-1", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "1-2-3", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "126", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "10-5", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "1-2-3", err, sizeof(err)) != 0);
 
 	/* Reject disallowed keys (never allow *_EXTRA, *_PORT, *_LISTEN, or cross-service keys) */
 	assert(cfg_validate_kv("sniffer", "SNIFFER_EXTRA", "--bad", err, sizeof(err)) != 0);

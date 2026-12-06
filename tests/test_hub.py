@@ -396,9 +396,32 @@ class HubServerTest(unittest.TestCase):
                 self.assertEqual(code, 400)
         self.assertEqual(self.log.read_text(), '')
 
-        # Starting SDR with no override fields unlinks stale override.conf
+        # Starting SDR with no inline override fields preserves existing override.conf
+        # (e.g. saved via /api/config/sdr or restored from /durable); explicit reset is POST /api/config/sdr {"values":{}}.
+        code, _ = self.request('POST', '/api/config/sdr',
+                               body=json.dumps({'values': {'SDR_BAND': '0', 'SDR_GAIN': '3,9'}}),
+                               headers={'Content-Type': 'application/json'})
+        self.assertEqual(code, 200)
         code, _ = self.request('POST', '/api/action',
                                body=json.dumps({'service': 'sdr', 'action': 'start'}),
+                               headers={'Content-Type': 'application/json'})
+        self.assertEqual(code, 200)
+        ov_kept = (self.run_dirs['sdr'] / 'override.conf').read_text()
+        self.assertIn('SDR_BAND=0', ov_kept)
+        self.assertIn('SDR_GAIN=3,9', ov_kept)
+
+        # Inline SDR start options also preserve SDR_GAIN from override.conf
+        code, _ = self.request('POST', '/api/action',
+                               body=json.dumps({'service': 'sdr', 'action': 'start', 'band': 1, 'rate': 160}),
+                               headers={'Content-Type': 'application/json'})
+        self.assertEqual(code, 200)
+        ov_inline = (self.run_dirs['sdr'] / 'override.conf').read_text()
+        self.assertIn('SDR_BAND=1', ov_inline)
+        self.assertIn('SDR_GAIN=3,9', ov_inline)
+
+        # Explicit reset via POST /api/config/sdr {"values":{}} unlinks override.conf
+        code, _ = self.request('POST', '/api/config/sdr',
+                               body=json.dumps({'values': {}}),
                                headers={'Content-Type': 'application/json'})
         self.assertEqual(code, 200)
         self.assertFalse((self.run_dirs['sdr'] / 'override.conf').exists())
@@ -1037,20 +1060,37 @@ class HubServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body), {'ok': True, 'echo': {'perf': 5}})
 
-        # 3) Streaming SSE arrives incrementally while Hub stays non-blocking for other clients
-        sse_conn = http.client.HTTPConnection('127.0.0.1', hub_port, timeout=5)
-        sse_conn.request('GET', '/svc/spectrum/events?fmt=b64')
-        sse_resp = sse_conn.getresponse()
-        self.assertEqual(sse_resp.status, 200)
-        self.assertIn('text/event-stream', sse_resp.getheader('Content-Type', ''))
-        ev1 = sse_resp.readline()
-        self.assertIn(b'"seq":1', ev1)
-        # While SSE stream is open, GET /api/services responds immediately
-        t0 = time.monotonic()
-        c_hub, _, _ = req('GET', '/api/services')
-        self.assertEqual(c_hub, 200)
-        self.assertLess(time.monotonic() - t0, 0.25)
-        sse_conn.close()
+        # 3) Streaming SSE arrives incrementally while Hub stays non-blocking for other clients,
+        #    and extra bytes sent by a client on an open SSE stream are drained without CPU spin
+        stat_path = Path(f'/proc/{p.pid}/stat')
+
+        def cpu_ticks():
+            parts = stat_path.read_text().rsplit(')', 1)[1].split()
+            return int(parts[11]) + int(parts[12])
+
+        with socket.create_connection(('127.0.0.1', hub_port), timeout=5) as sse_sock:
+            sse_sock.sendall(b'GET /svc/spectrum/events?fmt=b64 HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            buf = b''
+            while b'"seq":1' not in buf:
+                chunk = sse_sock.recv(4096)
+                self.assertTrue(chunk, 'unexpected EOF before first SSE event')
+                buf += chunk
+            self.assertIn(b'text/event-stream', buf)
+            # Send unexpected extra bytes on the open proxied SSE socket (regression for MSG_PEEK POLLIN spin)
+            ticks0 = cpu_ticks() if stat_path.is_file() else 0
+            sse_sock.sendall(b'EXTRA_CLIENT_BYTES\r\n')
+            while b'"seq":2' not in buf:
+                chunk = sse_sock.recv(4096)
+                self.assertTrue(chunk, 'unexpected EOF after extra client bytes')
+                buf += chunk
+            time.sleep(0.25)
+            if stat_path.is_file():
+                self.assertLess(cpu_ticks() - ticks0, 10, 'hubd busy-spun on unread proxied client bytes')
+            # While SSE stream is open, GET /api/services responds immediately
+            t0 = time.monotonic()
+            c_hub, _, _ = req('GET', '/api/services')
+            self.assertEqual(c_hub, 200)
+            self.assertLess(time.monotonic() - t0, 0.25)
         self.assertTrue(sse_closed.wait(timeout=3.0), 'closing proxied SSE client must close upstream socket')
 
         # 4) Streaming MJPEG frames pass through cleanly

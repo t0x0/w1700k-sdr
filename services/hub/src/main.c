@@ -1575,7 +1575,7 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 	if (snprintf(path, sizeof(path), "%s/override.conf", run_dir) >= (int)sizeof(path))
 		return -1;
 	if (!have_band && !have_rate && !have_lo && !have_piece && !have_pack && !have_dst) {
-		unlink(path);
+		/* Preserve any override.conf saved via /api/config/sdr or restored from /durable. */
 		return 0;
 	}
 	if (have_band && (band < 0 || band > 2)) {
@@ -1636,6 +1636,23 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 		}
 	}
 
+	/* Preserve any validated SDR_GAIN saved via /api/config/sdr when inline SDR options are posted. */
+	char prev_gain[32] = "";
+	const struct cfg_svc_spec *sdr_spec = cfg_find_service("sdr");
+
+	if (sdr_spec) {
+		struct cfg_kv prev[16];
+		int nprev = cfg_read_file(sdr_spec, path, prev, 16);
+
+		for (int i = 0; i < nprev; i++) {
+			if (strcmp(prev[i].key, "SDR_GAIN") == 0 && prev[i].val[0]) {
+				snprintf(prev_gain, sizeof(prev_gain), "%.*s",
+					 (int)(sizeof(prev_gain) - 1), prev[i].val);
+				break;
+			}
+		}
+	}
+
 	mkdir(run_dir, 0755);
 	char buf[512];
 	struct sb sb;
@@ -1659,6 +1676,8 @@ static int write_sdr_override(const char *run_dir, const char *body, char *err, 
 		else
 			sb_printf(&sb, "SDR_PIECE=%lld\n", (long long)piece);
 	}
+	if (prev_gain[0])
+		sb_printf(&sb, "SDR_GAIN=%s\n", prev_gain);
 	if (write_file_atomic(path, sb.buf) != 0) {
 		snprintf(err, err_cap, "cannot write override.conf");
 		return -1;
@@ -2689,13 +2708,18 @@ static void step_proxy(struct hub_server *h, int cidx, uint64_t now,
 	if (c->mode != CLI_PROXY_STREAM)
 		return;
 
-	/* Detect immediate client disconnect (e.g. closed SSE/MJPEG browser tab). */
-	char peek = 0;
-	ssize_t pr = recv(c->fd, &peek, 1, MSG_PEEK);
+	/* Drain unexpected client bytes (prevent POLLIN busy-spin) & detect disconnect immediately. */
+	for (int d = 0; d < 8; d++) {
+		char drain[256];
+		ssize_t dn = recv(c->fd, drain, sizeof(drain), 0);
 
-	if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-		close_client(h, cidx);
-		return;
+		if (dn > 0)
+			continue;
+		if (dn == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			close_client(h, cidx);
+			return;
+		}
+		break;
 	}
 
 	/* 1. Forward reconstructed request to upstream */

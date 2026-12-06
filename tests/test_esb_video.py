@@ -129,6 +129,7 @@ class EsbVideoCUnitTest(unittest.TestCase):
                 str(SRC_DIR / 'esbv_classifier.c'),
                 str(SRC_DIR / 'esbv_jpeg.c'),
                 str(SRC_DIR / 'esbv_video.c'),
+                str(SRC_DIR / 'esbv_audio.c'),
                 str(SRC_DIR / 'esbv_source.c'),
                 str(SRC_DIR / 'esbv_http.c'),
                 '-lm', '-lpthread', '-o', str(out),

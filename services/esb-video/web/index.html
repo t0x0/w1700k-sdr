@@ -274,6 +274,38 @@ html, body {
 }
 .focus-banner.hidden { display: none; }
 .btn-focus-locked { background: var(--amber-bg); border-color: var(--amber); color: #fcd34d; font-weight: 600; }
+.btn-audio-on { background: var(--emerald-bg); border-color: var(--emerald); color: #34d399; font-weight: 600; }
+.audio-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; }
+.audio-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 9px;
+}
+.audio-card.playing { border-color: var(--emerald); box-shadow: 0 0 0 1px var(--emerald); }
+.audio-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.audio-meter-row { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+.audio-meter-track {
+  flex: 1; height: 7px; background: #0b1220; border: 1px solid var(--border);
+  border-radius: 99px; overflow: hidden;
+}
+.audio-meter-fill {
+  height: 100%; width: 0%; border-radius: 99px;
+  background: linear-gradient(90deg, #10b981 0%, #38bdf8 70%, #f59e0b 100%);
+  transition: width 0.12s ease;
+}
+.audio-ctrls { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.audio-meta-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--muted); }
+.vt-audio-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 7px 14px; background: #0b1220; border-top: 1px solid var(--border); font-size: 11px;
+}
+.vt-audio-meter {
+  width: 72px; height: 6px; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 99px; overflow: hidden;
+}
+.vt-audio-fill {
+  height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #38bdf8);
+  transition: width 0.12s ease;
+}
 </style>
 </head>
 <body>
@@ -345,6 +377,20 @@ html, body {
       <div class="empty-desc">Video tiles appear automatically as soon as any nRF24 / Si24R1 / BK2425 video transmitter is detected on the stream.</div>
     </div>
     <div id="videoWall" class="video-wall" style="display:none"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header">
+      <div>
+        <h2 id="audioPanelTitle">ESB TDM &amp; GFSK Audio Inspector (0)</h2>
+        <span class="panel-hint">Detects interleaved 254&rarr;1 / A5A5A5A5 TDM audio slots and standalone 2.4 GHz GFSK ESB audio streams with live WebAudio playback &amp; codec inspection</span>
+      </div>
+    </div>
+    <div id="audioEmpty" class="empty-state">
+      <div class="empty-title">Listening for ESB TDM or GFSK audio streams...</div>
+      <div class="empty-desc">Audio streams appear automatically when A5A5A5A5 / 254&rarr;1 TDM audio slots or steady non-JPEG 2.4 GHz GFSK ESB packets are detected.</div>
+    </div>
+    <div id="audioGrid" class="audio-grid" style="display:none"></div>
   </section>
 
   <section class="panel">
@@ -470,6 +516,17 @@ html, body {
     { id: '320x240', label: '320\u00d7240 (QVGA)', w: 320, h: 240, dri: 20 }
   ];
   const QUALITIES = [35, 45, 55, 65, 75, 85];
+  const AUDIO_CODECS = [
+    { id: 'auto', label: 'Auto' },
+    { id: 'ima_adpcm', label: 'IMA-ADPCM 4b' },
+    { id: 'ulaw', label: 'G.711 u-law' },
+    { id: 'alaw', label: 'G.711 A-law' },
+    { id: 'pcm_u8', label: 'PCM U8' },
+    { id: 'pcm_s8', label: 'PCM S8' },
+    { id: 'pcm_s16le', label: 'PCM S16LE' }
+  ];
+  const AUDIO_RATES = [8000, 11025, 16000, 22050, 32000, 44100];
+  const AUDIO_SKIPS = ['auto', '0', '1', '2', '4'];
 
   const state = {
     snapshot: null,
@@ -486,6 +543,16 @@ html, body {
     preset: {},
     quality: {},
     nonce: {},
+    audioCodec: {},
+    audioRate: {},
+    audioSkip: {},
+    audioPlayId: '',
+    audioSeq: 0,
+    audioCtx: null,
+    audioNextTime: 0,
+    audioTimer: null,
+    audioBusy: false,
+    audioCards: new Map(),
     es: null,
     reconTimer: null,
     tiles: new Map()
@@ -554,6 +621,109 @@ html, body {
     });
     return `./api/video/frame.jpg?${q.toString()}`;
   }
+  function getAudioCodec(id) { return state.audioCodec[id] || 'auto'; }
+  function getAudioRate(id, fallback) { return state.audioRate[id] || fallback || 8000; }
+  function getAudioSkip(id) { return state.audioSkip[id] || 'auto'; }
+  function audioPcmUrl(id, opts) {
+    const q = new URLSearchParams({
+      stream: id,
+      codec: getAudioCodec(id),
+      rate: String(getAudioRate(id, opts && opts.defaultRate)),
+      hdr_skip: getAudioSkip(id)
+    });
+    if (opts && opts.format) q.set('format', opts.format);
+    if (opts && opts.since !== undefined) q.set('since', String(opts.since));
+    return `./api/audio/pcm?${q.toString()}`;
+  }
+  function stopAudioPlayer() {
+    if (state.audioTimer !== null) {
+      clearInterval(state.audioTimer);
+      state.audioTimer = null;
+    }
+    state.audioPlayId = '';
+    state.audioSeq = 0;
+    state.audioBusy = false;
+    state.audioNextTime = 0;
+    if (state.audioCtx && state.audioCtx.state === 'running') {
+      state.audioCtx.suspend().catch(() => {});
+    }
+  }
+  async function pumpAudioChunk() {
+    const id = state.audioPlayId;
+    if (!id || state.audioBusy) return;
+    state.audioBusy = true;
+    try {
+      const amap = (state.snapshot && state.snapshot.audio) || {};
+      const st = amap[id];
+      const defRate = (st && st.sample_rate_hz) || 8000;
+      const rate = getAudioRate(id, defRate);
+      const url = audioPcmUrl(id, { since: state.audioSeq, defaultRate: defRate });
+      const r = await fetch(url);
+      if (!r.ok || state.audioPlayId !== id) return;
+      const seqHdr = r.headers.get('X-Audio-Seq');
+      if (seqHdr) {
+        const nxt = Number(seqHdr);
+        if (!Number.isNaN(nxt) && nxt > state.audioSeq) state.audioSeq = nxt;
+      }
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength < 2 || state.audioPlayId !== id) return;
+      const ctx = state.audioCtx;
+      if (!ctx) return;
+      if (ctx.state === 'suspended') await ctx.resume();
+      const samples = Math.floor(buf.byteLength / 2);
+      const view = new DataView(buf);
+      const ab = ctx.createBuffer(1, samples, rate);
+      const ch = ab.getChannelData(0);
+      for (let i = 0; i < samples; i++) ch[i] = view.getInt16(i * 2, true) / 32768.0;
+      const src = ctx.createBufferSource();
+      src.buffer = ab;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (state.audioNextTime < now + 0.02 || state.audioNextTime > now + 0.6) {
+        state.audioNextTime = now + 0.04;
+      }
+      src.start(state.audioNextTime);
+      state.audioNextTime += ab.duration;
+    } catch (_) {
+    } finally {
+      state.audioBusy = false;
+    }
+  }
+  function toggleAudioPlay(id) {
+    if (state.audioPlayId === id) {
+      stopAudioPlayer();
+      renderVideoWall();
+      renderAudioInspector();
+      return;
+    }
+    stopAudioPlayer();
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      if (!state.audioCtx) state.audioCtx = new Ctx();
+      if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
+    }
+    state.audioPlayId = id;
+    const amap = (state.snapshot && state.snapshot.audio) || {};
+    const curSeq = (amap[id] && Number(amap[id].raw_seq || 0)) || 0;
+    state.audioSeq = curSeq > 16 ? curSeq - 16 : 0;
+    state.audioNextTime = 0;
+    pumpAudioChunk();
+    state.audioTimer = setInterval(pumpAudioChunk, 120);
+    renderVideoWall();
+    renderAudioInspector();
+  }
+  function fmtLenHist(hist) {
+    if (!hist) return '\u2014';
+    const parts = Object.entries(hist)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 4)
+      .map(([k, v]) => `${k}B\u00d7${fmtInt(v)}`);
+    return parts.length ? parts.join(' \u00b7 ') : '\u2014';
+  }
+  function rmsPct(lvl) {
+    return Math.max(0, Math.min(100, Math.round(Number(lvl || 0) * 140)));
+  }
+
   function devFocusHex(devId) {
     return String(devId || '').split('/')[0].replace(/:/g, '').toLowerCase();
   }
@@ -709,7 +879,30 @@ html, body {
     linkSnap.style.display = 'none';
     acts.append(btnLock, btnRecon, linkSnap);
     foot.append(ctrls, acts);
-    el.append(hdr, stage, foot);
+
+    const audBar = mk('div', 'vt-audio-bar mono');
+    audBar.style.display = 'none';
+    const btnAud = mk('button', 'btn btn-sm vt-aud-btn', '\ud83d\udd0a Audio');
+    const selAudCodec = mk('select', 'input input-xs vt-aud-codec');
+    for (const ac of AUDIO_CODECS) {
+      const opt = mk('option', '', ac.label);
+      opt.value = ac.id;
+      selAudCodec.appendChild(opt);
+    }
+    selAudCodec.value = getAudioCodec(dev.id);
+    const audMeter = mk('div', 'vt-audio-meter');
+    const audFill = mk('div', 'vt-audio-fill');
+    audMeter.appendChild(audFill);
+    const audInfo = mk('span', 'dim vt-aud-info', '');
+    audBar.append(btnAud, selAudCodec, audMeter, audInfo);
+
+    el.append(hdr, stage, foot, audBar);
+
+    btnAud.addEventListener('click', () => toggleAudioPlay(dev.id));
+    selAudCodec.addEventListener('change', () => {
+      state.audioCodec[dev.id] = selAudCodec.value;
+      renderAudioInspector();
+    });
 
     selP.value = getPreset(dev.id).id;
     selQ.value = String(getQuality(dev.id));
@@ -841,6 +1034,160 @@ html, body {
           `${dev.display_addr} \u00b7 ${fmt0(dev.packets_per_sec)} pkt/s \u00b7 Ch ${dev.current_channel}`;
         snap.style.display = 'none';
       }
+
+      const amap = (state.snapshot && state.snapshot.audio) || {};
+      const as = amap[dev.id] || null;
+      const audBar = el.querySelector('.vt-audio-bar');
+      if (as && as.audio_packets > 0) {
+        audBar.style.display = '';
+        const playing = state.audioPlayId === dev.id;
+        const btnAud = el.querySelector('.vt-aud-btn');
+        btnAud.classList.toggle('btn-audio-on', playing);
+        btnAud.textContent = playing ? '\ud83d\udd07 Mute' : '\ud83d\udd0a Audio';
+        const selAc = el.querySelector('.vt-aud-codec');
+        if (document.activeElement !== selAc) selAc.value = getAudioCodec(dev.id);
+        el.querySelector('.vt-audio-fill').style.width = `${rmsPct(as.rms_level)}%`;
+        el.querySelector('.vt-aud-info').textContent =
+          `TDM ${fmt1(as.packets_per_sec)} pkt/s \u00b7 ${as.codec_guess} (${as.codec_confidence}%) \u00b7 ${fmt1(as.rms_db)} dB`;
+      } else {
+        audBar.style.display = 'none';
+      }
+    }
+  }
+
+  function createAudioCard(as) {
+    const id = as.id;
+    const card = mk('article', 'audio-card');
+
+    const top = mk('div', 'audio-top');
+    const left = mk('div', 'vt-title');
+    left.append(
+      mk('span', 'mono vt-addr ac-id', id),
+      mk('span', 'badge ac-kind', ''),
+      mk('span', 'badge badge-amber ac-guess', '')
+    );
+    const rate = mk('span', 'mono dim ac-rate', '');
+    top.append(left, rate);
+
+    const meterRow = mk('div', 'audio-meter-row mono');
+    const track = mk('div', 'audio-meter-track');
+    const fill = mk('div', 'audio-meter-fill ac-fill');
+    track.appendChild(fill);
+    const dbEl = mk('span', 'dim ac-db', '-96.0 dB');
+    meterRow.append(mk('span', 'dim', 'RMS'), track, dbEl);
+
+    const ctrls = mk('div', 'audio-ctrls');
+    const btnPlay = mk('button', 'btn btn-sm ac-play', '\ud83d\udd0a Listen');
+    const selCodec = mk('select', 'input input-xs ac-codec');
+    for (const ac of AUDIO_CODECS) {
+      const opt = mk('option', '', ac.label);
+      opt.value = ac.id;
+      selCodec.appendChild(opt);
+    }
+    const selRate = mk('select', 'input input-xs mono ac-sr');
+    for (const sr of AUDIO_RATES) {
+      const opt = mk('option', '', `${sr} Hz`);
+      opt.value = String(sr);
+      selRate.appendChild(opt);
+    }
+    const selSkip = mk('select', 'input input-xs mono ac-skip');
+    for (const sk of AUDIO_SKIPS) {
+      const opt = mk('option', '', sk === 'auto' ? 'Skip: auto' : `Skip: ${sk}B`);
+      opt.value = sk;
+      selSkip.appendChild(opt);
+    }
+    const wavLink = mk('a', 'btn btn-sm ac-wav', '\u2b07 WAV');
+    wavLink.target = '_blank';
+    ctrls.append(btnPlay, selCodec, selRate, selSkip, wavLink);
+
+    const meta = mk('div', 'audio-meta-row mono');
+    meta.append(mk('span', 'ac-hist', ''), mk('span', 'ac-hex', ''));
+
+    card.append(top, meterRow, ctrls, meta);
+
+    selCodec.value = getAudioCodec(id);
+    selRate.value = String(getAudioRate(id, as.sample_rate_hz));
+    selSkip.value = getAudioSkip(id);
+
+    btnPlay.addEventListener('click', () => toggleAudioPlay(id));
+    selCodec.addEventListener('change', () => {
+      state.audioCodec[id] = selCodec.value;
+      renderVideoWall();
+      renderAudioInspector();
+    });
+    selRate.addEventListener('change', () => {
+      state.audioRate[id] = Number(selRate.value);
+      renderAudioInspector();
+    });
+    selSkip.addEventListener('change', () => {
+      state.audioSkip[id] = selSkip.value;
+      renderAudioInspector();
+    });
+
+    return { el: card };
+  }
+
+  function renderAudioInspector() {
+    const amap = (state.snapshot && state.snapshot.audio) || {};
+    const list = Object.values(amap).sort((a, b) => Number(b.audio_packets || 0) - Number(a.audio_packets || 0));
+    $('audioPanelTitle').textContent = `ESB TDM & GFSK Audio Inspector (${list.length})`;
+    const grid = $('audioGrid');
+    const empty = $('audioEmpty');
+    if (list.length === 0) {
+      empty.style.display = '';
+      grid.style.display = 'none';
+      for (const c of state.audioCards.values()) c.el.remove();
+      state.audioCards.clear();
+      return;
+    }
+    empty.style.display = 'none';
+    grid.style.display = '';
+    const keep = new Set(list.map((s) => s.id));
+    for (const [id, c] of state.audioCards.entries()) {
+      if (!keep.has(id)) {
+        c.el.remove();
+        state.audioCards.delete(id);
+      }
+    }
+    for (const as of list) {
+      let item = state.audioCards.get(as.id);
+      if (!item) {
+        item = createAudioCard(as);
+        state.audioCards.set(as.id, item);
+        grid.appendChild(item.el);
+      }
+      const el = item.el;
+      const playing = state.audioPlayId === as.id;
+      el.classList.toggle('playing', playing);
+      const isTdm = as.source_kind === 'tdm_audio';
+      const kindEl = el.querySelector('.ac-kind');
+      kindEl.className = 'badge ac-kind ' + (isTdm ? 'badge-cyan' : 'badge-emerald');
+      kindEl.textContent = isTdm ? 'TDM 254\u21921' : '2.4G GFSK Audio';
+      el.querySelector('.ac-guess').textContent = `${as.codec_guess} (${as.codec_confidence}%)`;
+      el.querySelector('.ac-rate').textContent =
+        `${fmt1(as.packets_per_sec)} pkt/s \u00b7 ${fmt0(as.bytes_per_sec)} B/s \u00b7 Ch ${as.last_channel} (${as.last_rssi} dBm)`;
+      el.querySelector('.ac-fill').style.width = `${rmsPct(as.rms_level)}%`;
+      el.querySelector('.ac-db').textContent = `${fmt1(as.rms_db)} dB`;
+
+      const btn = el.querySelector('.ac-play');
+      btn.classList.toggle('btn-audio-on', playing);
+      btn.textContent = playing ? '\ud83d\udd07 Mute' : '\ud83d\udd0a Listen';
+
+      const selCodec = el.querySelector('.ac-codec');
+      if (document.activeElement !== selCodec) selCodec.value = getAudioCodec(as.id);
+      const selRate = el.querySelector('.ac-sr');
+      if (document.activeElement !== selRate) selRate.value = String(getAudioRate(as.id, as.sample_rate_hz));
+      const selSkip = el.querySelector('.ac-skip');
+      if (document.activeElement !== selSkip) selSkip.value = getAudioSkip(as.id);
+
+      const wav = el.querySelector('.ac-wav');
+      wav.href = audioPcmUrl(as.id, { format: 'wav', defaultRate: as.sample_rate_hz });
+      wav.download = `esb-audio-${as.id.replace(/[:/]/g, '_')}.wav`;
+
+      el.querySelector('.ac-hist').textContent =
+        `Pkts: ${fmtInt(as.audio_packets)} \u00b7 Lens: ${fmtLenHist(as.len_histogram)}` +
+        (as.seq_header_detected ? ' \u00b7 1B seq hdr' : '');
+      el.querySelector('.ac-hex').textContent = `Last: ${fmtHexGrouped(as.last_payload_hex)}`;
     }
   }
 
@@ -1132,6 +1479,7 @@ html, body {
     renderFocusBanner();
     renderKPIs();
     renderVideoWall();
+    renderAudioInspector();
     renderDevices();
     renderCharts();
     renderPackets();
@@ -1206,6 +1554,7 @@ html, body {
     renderPackets();
   });
   $('btnReset').addEventListener('click', async () => {
+    stopAudioPlayer();
     try {
       await fetch('./api/reset', { method: 'POST' });
       state.packets = [];

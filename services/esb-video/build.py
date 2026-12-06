@@ -27,6 +27,7 @@ SOURCES = (
     'esbv_classifier.c',
     'esbv_jpeg.c',
     'esbv_video.c',
+    'esbv_audio.c',
     'esbv_source.c',
     'esbv_http.c',
     'main.c',

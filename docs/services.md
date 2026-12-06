@@ -273,6 +273,10 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
   - Tracks dynamic per-frame DQT quantization changes and performs pure-C11 DCT-domain DQT transcoding on persisted clean rows (zero `libjpeg` dependency) so frames stay seamless across bitrate transitions and custom geometry/quality presets.
   - Uses adaptive `effMinRowBytes`, Annex K Huffman MCU validation, clean-row protection, and lossless bit-level MCU prefix splicing (`esbv_splice_mcus_420`) to prevent torn RF packets from overwriting already-decoded rows.
   - **Idle-Viewer Fast Path:** Skips JPEG stitching when 0 MJPEG viewers are connected, keeping a 3-frame `idlePending` ring that materializes lazily on demand when a viewer subscribes or fetches a snapshot.
+- **ESB TDM Audio (`254 -> 1` / `A5A5A5A5`) & 2.4 GHz GFSK Audio Inspector/Decoder (`src/esbv_audio.c`):**
+  - Captures non-video TDM audio bursts interleaved alongside 4:2:0 JPEG video streams (`A5A5A5A5` audio slot markers + continuation packets wrapping across `254 -> 1`, out-of-band `seq == 0`/`255` non-JPEG TDM slots, and non-JPEG FHSS media subframes) as well as standalone 2.4 GHz GFSK ESB audio streams (nRF24/nRF52/BK2425 with automatic 1-byte monotonic sequence header detection, while filtering out HID, ACK, empty, and FHSS padding packets and keeping JPEG video decoding completely untouched).
+  - Pure native C11 decoders for `ima_adpcm` (4-bit DVI/IMA), `pcm_u8`, `pcm_s8`, `pcm_s16le`, `ulaw` (G.711 μ-law), and `alaw` (G.711 A-law) with waveform-smoothness + DC-centeredness + anti-clipping `auto` codec detection (`codec_guess` + confidence %), bounded 512-packet per-stream ring buffers (up to 16 streams with LRU eviction), payload length histograms (`0..32+ B`), rolling 2 s packet/byte rate, and live RMS/dBFS/peak level meters.
+  - Exposes `GET /api/audio` (plus embedded `"audio"` object in `/api/snapshot`) and `GET /api/audio/pcm?stream=<id>&codec=auto|ima_adpcm|pcm_u8|pcm_s8|pcm_s16le|ulaw|alaw&rate=8000&hdr_skip=auto|0..8&format=pcm|wav[&since=<seq>][&live=1]` (supporting one-shot/delta `audio/L16`, playable RIFF `audio/wav` downloads, and non-blocking `live=1` streaming), paired with per-tile Audio/Mute controls, live level meters, and a dedicated Audio Inspector panel in `web/index.html` using pure WebAudio (`AudioContext` + scheduled `AudioBufferSourceNode` over plain HTTP via relative `./api/audio/pcm`, compatible with both `:57017` and Hub `/svc/esb-video/`).
 
 ### CLI Flags, API & Footprint
 
@@ -286,9 +290,9 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 | `-esb-control` | `127.0.0.1:57015` | Loopback/local `w1700k-esbd` HTTP control target for `GET/POST /api/focus` relay (non-local hosts rejected with exit code `2`) |
 | `-min-payload`, `-min-packets`, `-min-confidence` | `24`, `5`, `50` | Heuristic classification thresholds |
 
-**HTTP Endpoints:** `GET /api/health`, `GET /api/snapshot[?all=true]`, `GET /api/devices[?all=true]`, `GET /api/packets[?device_id=...&limit=100&all=true]`, `GET /api/stream[?all=true]` (SSE), `GET /api/video/mjpg?device_id=...` (MJPEG), `GET /api/video/frame.jpg?device_id=...` (JPEG snapshot), `GET/POST /api/focus` (local Focus Lock relay to `w1700k-esbd`), `POST /api/reset`.
+**HTTP Endpoints:** `GET /api/health`, `GET /api/snapshot[?all=true]`, `GET /api/devices[?all=true]`, `GET /api/packets[?device_id=...&limit=100&all=true]`, `GET /api/audio`, `GET /api/audio/pcm?stream=...[&codec=...&rate=...&hdr_skip=...&format=pcm|wav&since=...&live=1]`, `GET /api/stream[?all=true]` (SSE), `GET /api/video/mjpg?device_id=...` (MJPEG), `GET /api/video/frame.jpg?device_id=...` (JPEG snapshot), `GET/POST /api/focus` (local Focus Lock relay to `w1700k-esbd`), `POST /api/reset`.
 
-> **Rootfs Footprint:** As a static stripped ARM64 musl C11 binary (~236 KiB uncompressed / ~85 KiB in zstd SquashFS, down from ~6.5 MiB Go + Angular), `w1700k-esb-videod` requires no Go, Node.js, or UPX build tools and leaves ample SquashFS headroom for automatic transactional OTA rollback on both W25N04KV and W25N04LV units.
+> **Rootfs Footprint:** As a static stripped ARM64 musl C11 binary (~264 KiB uncompressed / ~107 KiB xz SquashFS, down from ~6.5 MiB Go + Angular), `w1700k-esb-videod` requires no Go, Node.js, or UPX build tools and leaves ample SquashFS headroom for automatic transactional OTA rollback on both W25N04KV and W25N04LV units.
 
 ---
 

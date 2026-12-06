@@ -37,6 +37,7 @@ extern const size_t esbv_web_index_html_len;
 #define HTTP_MAX_CLIENTS        32
 #define HTTP_REQ_MAX            4096
 #define HTTP_SSE_BUF_CAP        (256 * 1024)
+#define HTTP_AUDIO_PCM_MAX_SAMP 32768u
 #define HTTP_PING_MS            15000
 #define HTTP_IDLE_TIMEOUT_MS    10000
 #define HTTP_STALL_TIMEOUT_MS   15000
@@ -49,6 +50,7 @@ enum client_kind {
 	CLI_HTTP = 0,
 	CLI_SSE = 1,
 	CLI_MJPEG = 2,
+	CLI_AUDIO_PCM = 3,
 };
 
 struct pkt_ring {
@@ -95,12 +97,22 @@ struct http_client {
 	int mjpg_has_custom;
 	struct esbv_video_params mjpg_params;
 	uint64_t mjpg_last_seq;
+
+	/* Continuous audio PCM stream state */
+	char audio_stream_id[24];
+	enum esbv_audio_codec audio_codec;
+	int audio_hdr_skip;
+	int audio_rate;
+	uint64_t audio_seq;
+	struct esbv_ima_state audio_ima;
 };
 
 struct esbv_server {
 	struct esbv_tracker *tracker;
 	struct esbv_source *source;
 	struct esbv_video_mgr *video_mgr;
+	struct esbv_audio_mgr *audio_mgr;
+	int16_t *scratch_pcm;
 	char web_dir[256];
 	int64_t started_at_ms;
 
@@ -142,6 +154,15 @@ static void set_nonblock(int fd)
 static void on_video_frame_notify(void *ctx, const char *device_id, uint64_t seq)
 {
 	(void)device_id;
+	(void)seq;
+	struct esbv_server *s = ctx;
+
+	esbv_server_wake(s);
+}
+
+static void on_audio_notify(void *ctx, const char *stream_id, uint64_t seq)
+{
+	(void)stream_id;
 	(void)seq;
 	struct esbv_server *s = ctx;
 
@@ -238,6 +259,12 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 					  on_video_frame_notify, s);
 	if (!s->video_mgr)
 		goto fail;
+	s->audio_mgr = esbv_audio_mgr_new(on_audio_notify, s);
+	if (!s->audio_mgr)
+		goto fail;
+	s->scratch_pcm = malloc(HTTP_AUDIO_PCM_MAX_SAMP * sizeof(int16_t));
+	if (!s->scratch_pcm)
+		goto fail;
 
 	if (pipe(s->wake_pipe) == 0) {
 		set_nonblock(s->wake_pipe[0]);
@@ -308,6 +335,8 @@ void esbv_server_free(struct esbv_server *s)
 	if (s->wake_pipe[1] >= 0)
 		close(s->wake_pipe[1]);
 	esbv_video_mgr_free(s->video_mgr);
+	esbv_audio_mgr_free(s->audio_mgr);
+	free(s->scratch_pcm);
 	pthread_mutex_destroy(&s->mu);
 	free(s);
 }
@@ -524,6 +553,8 @@ void esbv_server_handle_packet(struct esbv_server *s, struct esbv_packet *pkt)
 
 	if (is_video)
 		esbv_video_mgr_ingest(s->video_mgr, pkt);
+	if (s->audio_mgr)
+		esbv_audio_mgr_ingest(s->audio_mgr, pkt, is_video);
 
 	pthread_mutex_lock(&s->mu);
 	int has_sse = (s->sse_client_count > 0);
@@ -615,6 +646,8 @@ static void build_snapshot_json(struct esbv_server *s, int include_all, struct e
 								 &stats, &dev_cnt);
 	int vcnt = 0;
 	struct esbv_video_stats *vstats = esbv_video_mgr_stats(s->video_mgr, &vcnt);
+	int acnt = 0;
+	struct esbv_audio_stats *astats = esbv_audio_mgr_stats(s->audio_mgr, &acnt);
 
 	int64_t now_ms = esbv_now_utc_ms();
 	int64_t uptime_s = (now_ms - s->started_at_ms) / 1000;
@@ -644,10 +677,19 @@ static void build_snapshot_json(struct esbv_server *s, int include_all, struct e
 		esbv_sbuf_putc(b, ':');
 		esbv_video_stats_to_json(b, &vstats[i]);
 	}
+	esbv_sbuf_puts(b, "},\"audio\":{");
+	for (int i = 0; i < acnt; i++) {
+		if (i)
+			esbv_sbuf_putc(b, ',');
+		esbv_sbuf_json_str(b, astats[i].id);
+		esbv_sbuf_putc(b, ':');
+		esbv_audio_stats_to_json(b, &astats[i]);
+	}
 	esbv_sbuf_puts(b, "}}");
 
 	free(devs);
 	free(vstats);
+	free(astats);
 }
 
 static void packets_array_to_json(const struct esbv_packet *pkts, int count, struct esbv_sbuf *b)
@@ -803,6 +845,90 @@ static int queue_resp(struct http_client *c, int code, const char *status,
 	free(c->out_buf);
 	c->out_buf = buf;
 	c->out_len = (size_t)hlen + body_len;
+	c->out_sent = 0;
+	return 1;
+}
+
+static void pcm_to_le16(const int16_t *pcm, size_t samples, uint8_t *dst)
+{
+	for (size_t i = 0; i < samples; i++) {
+		uint16_t u = (uint16_t)pcm[i];
+
+		dst[i * 2] = (uint8_t)(u & 0xffu);
+		dst[i * 2 + 1] = (uint8_t)((u >> 8) & 0xffu);
+	}
+}
+
+static int queue_resp_audio(struct http_client *c, const char *ctype,
+			    uint64_t next_seq, const char *codec_name,
+			    int sample_rate, double rms,
+			    const uint8_t *wav_hdr, size_t wav_hdr_len,
+			    const int16_t *pcm, size_t samples)
+{
+	size_t pcm_bytes = samples * 2;
+	size_t body_len = wav_hdr_len + pcm_bytes;
+	char hdr[640];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 200 OK\r\n"
+			    "Content-Type: %s\r\n"
+			    "Content-Length: %zu\r\n"
+			    "Cache-Control: no-store\r\n"
+			    "Access-Control-Allow-Origin: *\r\n"
+			    "Access-Control-Expose-Headers: X-Audio-Seq, X-Audio-Codec, X-Audio-Rate, X-Audio-Rms\r\n"
+			    "X-Audio-Seq: %llu\r\n"
+			    "X-Audio-Codec: %s\r\n"
+			    "X-Audio-Rate: %d\r\n"
+			    "X-Audio-Rms: %.4f\r\n"
+			    "Connection: close\r\n\r\n",
+			    ctype, body_len,
+			    (unsigned long long)next_seq, codec_name, sample_rate, rms);
+	if (hlen < 0 || (size_t)hlen >= sizeof(hdr))
+		return 0;
+	if (body_len > SIZE_MAX - (size_t)hlen)
+		return 0;
+	uint8_t *buf = malloc((size_t)hlen + body_len);
+
+	if (!buf)
+		return 0;
+	size_t pos = 0;
+
+	memcpy(buf + pos, hdr, (size_t)hlen);
+	pos += (size_t)hlen;
+	if (wav_hdr && wav_hdr_len > 0) {
+		memcpy(buf + pos, wav_hdr, wav_hdr_len);
+		pos += wav_hdr_len;
+	}
+	if (samples > 0 && pcm) {
+		pcm_to_le16(pcm, samples, buf + pos);
+		pos += pcm_bytes;
+	}
+	free(c->out_buf);
+	c->out_buf = buf;
+	c->out_len = pos;
+	c->out_sent = 0;
+	return 1;
+}
+
+static int queue_audio_live_chunk(struct http_client *c, const char *extra_prefix,
+				  const int16_t *pcm, size_t samples)
+{
+	size_t pfx_len = extra_prefix ? strlen(extra_prefix) : 0;
+	size_t pcm_bytes = samples * 2;
+	size_t total = pfx_len + pcm_bytes;
+
+	if (total == 0)
+		return 1;
+	uint8_t *buf = malloc(total);
+
+	if (!buf)
+		return 0;
+	if (pfx_len > 0)
+		memcpy(buf, extra_prefix, pfx_len);
+	if (samples > 0 && pcm)
+		pcm_to_le16(pcm, samples, buf + pfx_len);
+	free(c->out_buf);
+	c->out_buf = buf;
+	c->out_len = total;
 	c->out_sent = 0;
 	return 1;
 }
@@ -1232,6 +1358,216 @@ static void handle_request(struct esbv_server *s, int idx)
 		return;
 	}
 
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio") == 0) {
+		char sid[64] = "";
+		int has_sid = (query_get(query, "stream", sid, sizeof(sid)) && sid[0]) ||
+			      (query_get(query, "device_id", sid, sizeof(sid)) && sid[0]);
+		struct esbv_sbuf b;
+
+		esbv_sbuf_init(&b, 2048);
+		if (has_sid) {
+			struct esbv_audio_stats st;
+
+			if (!esbv_audio_mgr_stream_stats(s->audio_mgr, sid, &st)) {
+				esbv_sbuf_free(&b);
+				reply_or_close(s, idx, 404, "Not Found",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"audio stream not found\"}\n", 35);
+				return;
+			}
+			esbv_sbuf_puts(&b, "{\"stream\":");
+			esbv_audio_stats_to_json(&b, &st);
+			esbv_sbuf_puts(&b,
+				       ",\"codecs\":[\"auto\",\"ima_adpcm\",\"pcm_u8\","
+				       "\"pcm_s8\",\"pcm_s16le\",\"ulaw\",\"alaw\"]}\n");
+		} else {
+			int acnt = 0;
+			struct esbv_audio_stats *astats = esbv_audio_mgr_stats(s->audio_mgr, &acnt);
+
+			esbv_sbuf_puts(&b, "{\"streams\":[");
+			for (int i = 0; i < acnt; i++) {
+				if (i)
+					esbv_sbuf_putc(&b, ',');
+				esbv_audio_stats_to_json(&b, &astats[i]);
+			}
+			free(astats);
+			esbv_sbuf_puts(&b,
+				       "],\"codecs\":[\"auto\",\"ima_adpcm\",\"pcm_u8\","
+				       "\"pcm_s8\",\"pcm_s16le\",\"ulaw\",\"alaw\"]}\n");
+		}
+		reply_sbuf_or_close(s, idx, &b);
+		esbv_sbuf_free(&b);
+		return;
+	}
+
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio/pcm") == 0) {
+		char sid[64] = "";
+
+		if (!((query_get(query, "stream", sid, sizeof(sid)) && sid[0]) ||
+		      (query_get(query, "device_id", sid, sizeof(sid)) && sid[0]))) {
+			reply_or_close(s, idx, 400, "Bad Request",
+				       "application/json; charset=utf-8",
+				       "{\"error\":\"missing stream parameter\"}\n", 37);
+			return;
+		}
+
+		enum esbv_audio_codec codec = ESBV_CODEC_AUTO;
+		char codec_s[32] = "";
+
+		if (query_get(query, "codec", codec_s, sizeof(codec_s)) && codec_s[0]) {
+			if (esbv_audio_codec_parse(codec_s, &codec) != 0) {
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"invalid codec\"}\n", 26);
+				return;
+			}
+		}
+
+		int want_wav = 0;
+		char fmt_s[16] = "";
+
+		if (query_get(query, "format", fmt_s, sizeof(fmt_s)) && fmt_s[0]) {
+			if (!strcasecmp(fmt_s, "wav")) {
+				want_wav = 1;
+			} else if (!strcasecmp(fmt_s, "pcm") || !strcasecmp(fmt_s, "raw")) {
+				want_wav = 0;
+			} else {
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"invalid format (expected pcm or wav)\"}\n", 50);
+				return;
+			}
+		}
+
+		int rate_override = 0;
+		char rate_s[16] = "";
+
+		if (query_get(query, "rate", rate_s, sizeof(rate_s)) && rate_s[0]) {
+			char *end = NULL;
+			long r = strtol(rate_s, &end, 10);
+
+			if (!end || *end != '\0' || r < ESBV_AUDIO_MIN_RATE || r > ESBV_AUDIO_MAX_RATE) {
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"invalid rate (expected 4000..48000)\"}\n", 49);
+				return;
+			}
+			rate_override = (int)r;
+		}
+
+		int hdr_skip = -1;
+		char skip_s[16] = "";
+
+		if (query_get(query, "hdr_skip", skip_s, sizeof(skip_s)) && skip_s[0] &&
+		    strcasecmp(skip_s, "auto") != 0) {
+			char *end = NULL;
+			long sk = strtol(skip_s, &end, 10);
+
+			if (!end || *end != '\0' || sk < 0 || sk > ESBV_AUDIO_MAX_HDR_SKIP) {
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"invalid hdr_skip (expected 0..8 or auto)\"}\n", 54);
+				return;
+			}
+			hdr_skip = (int)sk;
+		}
+
+		uint64_t since_seq = 0;
+		char since_s[32] = "";
+
+		if (query_get(query, "since", since_s, sizeof(since_s)) && since_s[0]) {
+			char *end = NULL;
+			unsigned long long v = strtoull(since_s, &end, 10);
+
+			if (!end || *end != '\0') {
+				reply_or_close(s, idx, 400, "Bad Request",
+					       "application/json; charset=utf-8",
+					       "{\"error\":\"invalid since sequence\"}\n", 35);
+				return;
+			}
+			since_seq = (uint64_t)v;
+		}
+
+		int live = query_bool(query, "live");
+
+		if (live && want_wav) {
+			reply_or_close(s, idx, 400, "Bad Request",
+				       "application/json; charset=utf-8",
+				       "{\"error\":\"live streaming supports format=pcm only\"}\n", 53);
+			return;
+		}
+
+		struct esbv_ima_state ima;
+
+		esbv_ima_state_init(&ima);
+		size_t ns = 0;
+		uint64_t next_seq = since_seq;
+		enum esbv_audio_codec resolved = ESBV_CODEC_IMA_ADPCM;
+		int sr = ESBV_AUDIO_DEFAULT_RATE;
+		double rms = 0.0;
+
+		if (!esbv_audio_mgr_read_pcm(s->audio_mgr, sid, codec, hdr_skip, since_seq,
+					     &ima, s->scratch_pcm, HTTP_AUDIO_PCM_MAX_SAMP,
+					     &ns, &next_seq, &resolved, &sr, &rms)) {
+			reply_or_close(s, idx, 404, "Not Found",
+				       "application/json; charset=utf-8",
+				       "{\"error\":\"audio stream not found\"}\n", 35);
+			return;
+		}
+		if (rate_override > 0)
+			sr = rate_override;
+
+		if (live) {
+			char live_hdr[512];
+			int lh = snprintf(live_hdr, sizeof(live_hdr),
+					  "HTTP/1.1 200 OK\r\n"
+					  "Content-Type: audio/L16; rate=%d; channels=1\r\n"
+					  "Cache-Control: no-store\r\n"
+					  "Access-Control-Allow-Origin: *\r\n"
+					  "Access-Control-Expose-Headers: X-Audio-Seq, X-Audio-Codec, X-Audio-Rate\r\n"
+					  "X-Audio-Seq: %llu\r\n"
+					  "X-Audio-Codec: %s\r\n"
+					  "X-Audio-Rate: %d\r\n"
+					  "Connection: close\r\n"
+					  "X-Accel-Buffering: no\r\n\r\n",
+					  sr, (unsigned long long)next_seq,
+					  esbv_audio_codec_name(resolved), sr);
+			if (lh <= 0 || (size_t)lh >= sizeof(live_hdr)) {
+				close_client(s, idx);
+				return;
+			}
+			snprintf(c->audio_stream_id, sizeof(c->audio_stream_id), "%.23s", sid);
+			c->audio_codec = codec;
+			c->audio_hdr_skip = hdr_skip;
+			c->audio_rate = sr;
+			c->audio_seq = next_seq;
+			c->audio_ima = ima;
+			c->kind = CLI_AUDIO_PCM;
+			c->last_activity_ms = esbv_mono_ms();
+			if (!queue_audio_live_chunk(c, live_hdr, s->scratch_pcm, ns))
+				close_client(s, idx);
+			return;
+		}
+
+		char ctype[64];
+		uint8_t wav_hdr[44];
+		size_t wav_len = 0;
+
+		if (want_wav) {
+			snprintf(ctype, sizeof(ctype), "audio/wav");
+			esbv_audio_write_wav_hdr(wav_hdr, (uint32_t)sr, (uint32_t)(ns * 2));
+			wav_len = sizeof(wav_hdr);
+		} else {
+			snprintf(ctype, sizeof(ctype), "audio/L16; rate=%d; channels=1", sr);
+		}
+
+		if (!queue_resp_audio(c, ctype, next_seq, esbv_audio_codec_name(resolved),
+				      sr, rms, want_wav ? wav_hdr : NULL, wav_len,
+				      s->scratch_pcm, ns))
+			close_client(s, idx);
+		return;
+	}
+
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/video/frame.jpg") == 0) {
 		char dev_id[64] = "";
 
@@ -1382,6 +1718,7 @@ static void handle_request(struct esbv_server *s, int idx)
 	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reset") == 0) {
 		esbv_tracker_reset(s->tracker);
 		esbv_video_mgr_reset(s->video_mgr);
+		esbv_audio_mgr_reset(s->audio_mgr);
 		pthread_mutex_lock(&s->mu);
 		pkt_ring_reset(&s->recent_vid);
 		pkt_ring_reset(&s->recent_all);
@@ -1392,6 +1729,9 @@ static void handle_request(struct esbv_server *s, int idx)
 			if (s->cli[i].fd >= 0 && s->cli[i].kind == CLI_MJPEG) {
 				s->cli[i].mjpg_last_seq = 0;
 				esbv_video_mgr_sub_add(s->video_mgr, s->cli[i].mjpg_dev_id);
+			} else if (s->cli[i].fd >= 0 && s->cli[i].kind == CLI_AUDIO_PCM) {
+				s->cli[i].audio_seq = 0;
+				esbv_ima_state_init(&s->cli[i].audio_ima);
 			}
 		}
 		broadcast_snapshots(s, esbv_mono_ms());
@@ -1457,6 +1797,33 @@ static void pump_mjpeg_clients(struct esbv_server *s, uint64_t now)
 	}
 }
 
+static void pump_audio_clients(struct esbv_server *s, uint64_t now)
+{
+	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+		struct http_client *c = &s->cli[i];
+
+		if (c->fd < 0 || c->kind != CLI_AUDIO_PCM)
+			continue;
+		if (c->out_sent < c->out_len)
+			continue;
+		size_t ns = 0;
+		uint64_t next_seq = c->audio_seq;
+
+		if (esbv_audio_mgr_read_pcm(s->audio_mgr, c->audio_stream_id,
+					    c->audio_codec, c->audio_hdr_skip,
+					    c->audio_seq, &c->audio_ima,
+					    s->scratch_pcm, HTTP_AUDIO_PCM_MAX_SAMP,
+					    &ns, &next_seq, NULL, NULL, NULL) &&
+		    next_seq > c->audio_seq) {
+			c->audio_seq = next_seq;
+			if (ns > 0) {
+				if (queue_audio_live_chunk(c, NULL, s->scratch_pcm, ns))
+					c->last_activity_ms = now;
+			}
+		}
+	}
+}
+
 int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 {
 	if (!s || s->listen_fd < 0)
@@ -1473,6 +1840,7 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 		s->last_snap_push_ms = now;
 	}
 	pump_mjpeg_clients(s, now);
+	pump_audio_clients(s, now);
 
 	struct pollfd pfds[HTTP_MAX_CLIENTS + 2];
 	int map_idx[HTTP_MAX_CLIENTS + 2];
@@ -1497,7 +1865,8 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 			close_client(s, i);
 			continue;
 		}
-		if (c->kind == CLI_MJPEG && c->out_sent < c->out_len &&
+		if ((c->kind == CLI_MJPEG || c->kind == CLI_AUDIO_PCM) &&
+		    c->out_sent < c->out_len &&
 		    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
 			close_client(s, i);
 			continue;

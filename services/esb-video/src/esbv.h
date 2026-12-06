@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "esbv_audio.h"
+
 /* ---- PCAP & ESB protocol constants ---- */
 
 #define ESBV_PCAP_MAGIC_MICRO_LE 0xa1b2c3d4u

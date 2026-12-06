@@ -1043,16 +1043,18 @@ static int focus_heavy_post_pass(struct worker *w, const struct job *j,
 		return 0;
 	}
 
-	/* 2. Selective Baseband GFSK SIC when a strong non-target ESB packet decoded on target's burst. */
+	/* 2. Selective Baseband GFSK SIC when a strong non-target ESB packet decoded on target's burst.
+	 * Write residual into w->iq2 (NOT w->iq_filt) because demod_and_scan() uses w->iq_filt as the
+	 * non-aliasing destination of esb_demod_prefilter() for 1 Mbps and 250 kbps rates. */
 	if (out1->target_hits == 0 && out1->have_sic_cand) {
 		struct esb_sic_info sinfo;
 
 		atomic_fetch_add_explicit(&p->sic_attempts, 1, memory_order_relaxed);
 		if (esb_demod_gfsk_sic(pass1_iq, pass1_nsamp, &out1->sic_pkt, out1->sic_sps,
-				       out1->sic_start, out1->sic_cfo_rad, w->iq_filt, &sinfo)) {
+				       out1->sic_start, out1->sic_cfo_rad, w->iq2, &sinfo)) {
 			struct demod_outcome sic_out;
 
-			demod_and_scan(w, j, w->iq_filt, pass1_nsamp, pass1_out_start, &sic_out);
+			demod_and_scan(w, j, w->iq2, pass1_nsamp, pass1_out_start, &sic_out);
 			if (sic_out.target_hits > 0) {
 				atomic_fetch_add_explicit(&p->sic_recovered, (uint64_t)sic_out.target_hits,
 							  memory_order_relaxed);

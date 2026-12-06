@@ -569,12 +569,19 @@ int main(void)
                 cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                 f'-I{ESB_SRC}', f'-I{esbv_src}', f'-I{ROOT / "services/common/src"}',
+                f'-I{ROOT / "services/common/third_party/minmea"}',
+                f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "firmware"}',
                 str(ROOT / 'tests/esb_focus_check.c'),
                 str(ESB_SRC / 'esb_band.c'),
+                str(ESB_SRC / 'esb_detect.c'),
+                str(ESB_SRC / 'esb_pipe.c'),
                 str(ESB_SRC / 'esb_ddc.c'),
                 str(ESB_SRC / 'esb_demod.c'),
                 str(ESB_SRC / 'esb_proto.c'),
+                str(ESB_SRC / 'esb_track.c'),
                 str(ESB_SRC / 'esb_capture.c'),
+                str(ROOT / 'services/common/src/gps.c'),
+                str(ROOT / 'services/common/third_party/minmea/minmea.c'),
                 str(esbv_src / 'esbv_pcap.c'),
                 str(esbv_src / 'esbv_jpeg.c'),
                 str(esbv_src / 'esbv_video.c'),
@@ -1563,7 +1570,40 @@ class LiveServerTest(unittest.TestCase):
                 self.assertEqual(r.status, 400, bad_ctrl)
                 c.close()
 
-            # Focus lock + clean restore via focus_addr:"" and via focus_mode:"off"
+            # Focus lock + direct /38 -> new addr prefix_bits reset + mode-only /38 preserve + clean restore
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/control',
+                      body='{"focus_addr":"5695a9a9cc","focus_prefix_bits":38,"focus_mode":"auto"}',
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            ctrl = json.loads(r.read())
+            self.assertEqual(r.status, 200)
+            self.assertTrue(ctrl['focus']['active'])
+            self.assertEqual(ctrl['focus']['prefix_bits'], 38)
+            c.close()
+
+            # Changing focus_mode alone preserves /38
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/control', body='{"focus_mode":"wide"}',
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            ctrl = json.loads(r.read())
+            self.assertEqual(r.status, 200)
+            self.assertEqual(ctrl['focus']['prefix_bits'], 38)
+            self.assertEqual(ctrl['focus']['mode'], 'wide')
+            c.close()
+
+            # Direct switch to a new focus_addr without focus_prefix_bits must reset prefix_bits to 40
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/control', body='{"focus_addr":"babe001122","focus_mode":"auto"}',
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            ctrl = json.loads(r.read())
+            self.assertEqual(r.status, 200)
+            self.assertEqual(ctrl['focus']['addr'], 'babe001122')
+            self.assertEqual(ctrl['focus']['prefix_bits'], 40)
+            c.close()
+
             for unlock_body in ('{"focus_addr":""}', '{"focus_mode":"off"}'):
                 c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
                 c.request('POST', '/api/control',

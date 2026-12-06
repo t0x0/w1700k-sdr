@@ -389,8 +389,8 @@ struct esb_sic_info {
 };
 
 /* Reconstruct a decoded strong non-target ESB packet's BT=0.5 GFSK baseband waveform (amplitude,
- * phase, CFO, modulation index, sub-sample timing) and subtract it from `iq[0..nsamp-1]` into `out`
- * (may alias `iq`). Returns 1 if cancellation succeeded (>= 6 dB reduction), 0 otherwise. */
+ * phase, CFO, modulation index, sub-sample timing) and subtract it from `iq[0..nsamp-1]` into
+ * non-aliasing `out` (`out != iq`). Returns 1 if cancellation succeeded (>= 6 dB reduction), 0 otherwise. */
 int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, int sps,
 		       int approx_start_sample, double init_cfo_rad,
 		       cf *out, struct esb_sic_info *info);

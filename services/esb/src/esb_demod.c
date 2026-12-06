@@ -1751,7 +1751,7 @@ int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, in
 {
 	if (info)
 		memset(info, 0, sizeof(*info));
-	if (!iq || !out || !pkt || nsamp < 64)
+	if (!iq || !out || out == iq || !pkt || nsamp < 64)
 		return 0;
 	if (sps != 4 && sps != 8 && sps != 32)
 		return 0;
@@ -1886,8 +1886,7 @@ int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, in
 	if (best_sc < 0.866 || en_before <= 1e-18)
 		return 0;
 
-	if (out != iq)
-		memcpy(out, iq, (size_t)nsamp * sizeof(cf));
+	memcpy(out, iq, (size_t)nsamp * sizeof(cf));
 
 	float g[3 * 32];
 	int i_tau = (int)floor(best_tau);
@@ -1933,8 +1932,7 @@ int esb_demod_gfsk_sic(const cf *iq, int nsamp, const struct esb_packet *pkt, in
 
 	if (en_after >= en_before * 0.25) {
 		/* Safety rollback if subtraction failed to achieve >= 6 dB cancellation. */
-		if (out != iq)
-			memcpy(out, iq, (size_t)nsamp * sizeof(cf));
+		memcpy(out, iq, (size_t)nsamp * sizeof(cf));
 		return 0;
 	}
 	if (info) {

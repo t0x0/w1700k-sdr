@@ -460,7 +460,9 @@ static void test_baseband_gfsk_sic(void)
 	assert(hb2.n == 1 && memcmp(hb2.pkts[0].addr, tgt_addr, 5) == 0);
 	assert(hb2.pkts[0].payload_len == 16 && memcmp(hb2.pkts[0].payload, tgt_pay, 16) == 0);
 
-	/* Pure AWGN must NOT trigger SIC (0 FPs). */
+	/* Pure AWGN must NOT trigger SIC (0 FPs), and aliasing out == iq must be rejected. */
+	assert(esb_demod_gfsk_sic(mix, N, &hb1.pkts[0], 4, approx_start, mw, mix, &sinfo) == 0);
+	assert(sinfo.applied == 0);
 	for (int i = 0; i < N; i++)
 		mix[i] = rng_cgauss(0.1);
 	assert(esb_demod_gfsk_sic(mix, N, &ipkt, 4, 160, 0.0, res, &sinfo) == 0);
@@ -474,6 +476,213 @@ static void test_baseband_gfsk_sic(void)
 	free(pwr);
 	free(bits);
 	puts("PASS: test_baseband_gfsk_sic");
+}
+
+/* ---- Test 3b: End-to-End 1 Mbps esb_pipe GFSK SIC Non-Aliasing Regression -------------------- */
+
+static uint32_t pack14_focus(float vi, float vq)
+{
+	int ii = (int)lrintf(vi);
+	int iq = (int)lrintf(vq);
+
+	if (ii > 8191) ii = 8191;
+	else if (ii < -8192) ii = -8192;
+	if (iq > 8191) iq = 8191;
+	else if (iq < -8192) iq = -8192;
+	return (((uint32_t)ii & 0x3fffu) << 16) | ((uint32_t)iq & 0x3fffu);
+}
+
+struct pipe_sic_cap {
+	uint8_t want_addr[5];
+	uint8_t want_pay[16];
+	int target_hits;
+	int other_hits;
+};
+
+static void on_pipe_sic_pkt(void *ctx, const uint8_t *rec, size_t len)
+{
+	struct pipe_sic_cap *c = ctx;
+
+	/* PCAP record: 16B rec hdr + 18B ESB pseudo-header + payload */
+	if (len < 16 + 18)
+		return;
+	const uint8_t *hdr = rec + 16;
+	const uint8_t *pay = rec + 16 + 18;
+	uint8_t alen = hdr[2];
+	uint16_t plen = (uint16_t)(hdr[10] | ((uint16_t)hdr[11] << 8));
+
+	if (alen == 5 && plen == 16 && len >= 16u + 18u + 16u &&
+	    memcmp(hdr + 12, c->want_addr, 5) == 0 &&
+	    memcmp(pay, c->want_pay, 16) == 0)
+		c->target_hits++;
+	else
+		c->other_hits++;
+}
+
+static void mix_gfsk_1m_40msps(uint32_t *words, size_t n_words, double fs, double lo_hz,
+			       int ch, size_t start_samp, const struct esb_packet *pkt,
+			       double h_mod, double cfo_hz, double amp, double phi0)
+{
+	uint8_t bits[420];
+	int nb = esb_packet_to_air_bits(pkt, bits, (int)sizeof(bits));
+
+	assert(nb >= 48);
+	const int sps = (int)lrint(fs / 1000000.0); /* 40 samples/symbol @ 40 Msps */
+	const double f_ch = esb_channel_hz(ch) - lo_hz + cfo_hz;
+	const double dev = M_PI * h_mod / (double)sps;
+	const double w_ch = 2.0 * M_PI * f_ch / fs;
+	double ph = phi0;
+
+	/* BT=0.5 Gaussian pulse over 3 symbols at sps=40. */
+	float g[3 * 40];
+	const double alpha = 2.0 * M_PI * 0.5 / sqrt(2.0 * log(2.0));
+	double sum = 0.0;
+
+	for (int s = 0; s < 3; s++) {
+		for (int j = 0; j < sps; j++) {
+			double t = ((double)s - 1.0) + ((double)j + 0.5) / (double)sps - 0.5;
+			double v = 0.5 * (erf(alpha * (t + 0.5)) - erf(alpha * (t - 0.5)));
+
+			g[s * sps + j] = (float)v;
+			sum += v;
+		}
+	}
+	for (int i = 0; i < 3 * sps; i++)
+		g[i] = (float)((double)g[i] * (double)sps / sum);
+
+	for (int k = -2; k < nb + 2; k++) {
+		double bp = (k - 1 >= 0 && k - 1 < nb) ? (bits[k - 1] ? 1.0 : -1.0) : 0.0;
+		double bc = (k >= 0 && k < nb) ? (bits[k] ? 1.0 : -1.0) : 0.0;
+		double bn = (k + 1 >= 0 && k + 1 < nb) ? (bits[k + 1] ? 1.0 : -1.0) : 0.0;
+
+		for (int j = 0; j < sps; j++) {
+			size_t idx = start_samp + (size_t)((k + 2) * sps + j);
+
+			if (idx >= n_words)
+				return;
+			double env = 1.0;
+
+			if (k < 0)
+				env = (double)((k + 2) * sps + j) / (double)(2 * sps);
+			else if (k >= nb)
+				env = 1.0 - (double)((k - nb) * sps + j) / (double)(2 * sps);
+			uint32_t old = words[idx];
+			float oi = (float)((int32_t)(old << 2) >> 18);
+			float oq = (float)((int32_t)(old << 18) >> 18);
+
+			words[idx] = pack14_focus(oi + (float)(amp * env * cos(ph)),
+						  oq + (float)(amp * env * sin(ph)));
+			ph += dev * (bp * (double)g[2 * sps + j] +
+				     bc * (double)g[1 * sps + j] +
+				     bn * (double)g[0 * sps + j]) + w_ch;
+		}
+	}
+}
+
+static void test_pipe_1m_sic_non_aliasing(void)
+{
+	/* Exercises real esb_pipe -> focus_heavy_post_pass() -> esb_demod_gfsk_sic(..., w->iq2) ->
+	 * demod_and_scan(..., w->iq2) -> esb_demod_prefilter(..., w->iq_filt) at 1 Mbps (sps=8). */
+	const double fs = 40000000.0;
+	const double lo = 2442500000.0;
+	const int ch = 40; /* -2.5 MHz off LO */
+	const uint32_t active_slices = 460; /* ~23.5 ms */
+	const uint32_t n_slices = active_slices + 128;
+	const size_t n_words = (size_t)n_slices * ESB_SLICE_SAMPLES;
+
+	uint32_t *words = calloc(n_words, sizeof(*words));
+	uint32_t *ctrl = calloc(n_slices, sizeof(*ctrl));
+
+	assert(words && ctrl);
+	for (uint32_t s = 0; s < n_slices; s++)
+		ctrl[s] = ((uint32_t)ESB_SLICE_BYTES << 16);
+	for (size_t i = 0; i < n_words; i++) {
+		cf n = rng_cgauss(12.0);
+
+		words[i] = pack14_focus(crealf(n), cimagf(n));
+	}
+
+	const uint8_t itf_addr[5] = { 0xE7, 0x11, 0x22, 0x33, 0x44 };
+	const uint8_t tgt_addr[5] = { 0xC2, 0x55, 0x66, 0x77, 0x88 };
+	uint8_t itf_pay[24], tgt_pay[16];
+
+	for (int i = 0; i < 24; i++)
+		itf_pay[i] = (uint8_t)(0x41 + i);
+	for (int i = 0; i < 16; i++)
+		tgt_pay[i] = (uint8_t)(0xC0 + i);
+
+	struct esb_packet ipkt = make_esb_pkt(itf_addr, itf_pay, 24, 1);
+	struct esb_packet tpkt = make_esb_pkt(tgt_addr, tgt_pay, 16, 2);
+
+	/* Put overlapping burst around t = 16.0 ms (well after noise floor settles). */
+	size_t st_itf = (size_t)llround(0.0160 * fs);
+	size_t st_tgt = (size_t)llround(0.01604 * fs);
+
+	mix_gfsk_1m_40msps(words, n_words, fs, lo, ch, st_itf, &ipkt, 0.32, 12000.0, 1600.0, 0.4);
+	mix_gfsk_1m_40msps(words, n_words, fs, lo, ch, st_tgt, &tpkt, 0.32, -8000.0, 285.0, -0.9);
+
+	uint64_t comp = active_slices;
+	struct esb_ring_view view = {
+		.completed = &comp,
+		.ctrl = ctrl,
+		.slices = (const uint8_t *)words,
+		.n_slices = n_slices,
+		.slots = 0,
+		.final = 1,
+		.dual_rx = 0,
+	};
+	struct esb_pipe_cfg pcfg;
+
+	memset(&pcfg, 0, sizeof(pcfg));
+	pcfg.fs = fs;
+	pcfg.lo_hz = lo;
+	pcfg.band_ch_min = ch;
+	pcfg.band_ch_max = ch;
+	pcfg.band_ch_strict = 1;
+	pcfg.workers = 1;
+	pcfg.pump_cpu = -1;
+	pcfg.follow = 0;
+	pcfg.rate_mask = ESB_RATE_MASK_1M;
+	esb_scan_cfg_default(&pcfg.scan);
+	esb_track_cfg_default(&pcfg.track);
+	pcfg.include_payload = 1;
+	pcfg.open_db = 6.0f;
+	pcfg.strong_db = 14.0f;
+	pcfg.drop_s = 1e9;
+
+	struct pipe_sic_cap cap;
+
+	memset(&cap, 0, sizeof(cap));
+	memcpy(cap.want_addr, tgt_addr, 5);
+	memcpy(cap.want_pay, tgt_pay, 16);
+
+	struct esb_pipe *pipe = esb_pipe_new(&pcfg, &view, on_pipe_sic_pkt, NULL, &cap);
+
+	assert(pipe != NULL);
+	struct esb_focus_target ft;
+
+	memset(&ft, 0, sizeof(ft));
+	ft.active = 1;
+	memcpy(ft.addr, tgt_addr, 5);
+	ft.addr_len = 5;
+	ft.prefix_bits = 40;
+	ft.mode = ESB_FOCUS_AUTO;
+	esb_pipe_set_focus(pipe, &ft);
+
+	assert(esb_pipe_start(pipe, 0, 1000000000ull) == 0);
+	esb_pipe_drain(pipe, active_slices);
+
+	struct esb_pipe_stats st;
+
+	esb_pipe_stats(pipe, &st);
+	assert(st.sic_attempts >= 1);
+	assert(st.sic_recovered >= 1);
+	assert(cap.target_hits >= 1);
+
+	esb_pipe_free(pipe);
+	free(ctrl);
+	free(words);
+	puts("PASS: test_pipe_1m_sic_non_aliasing");
 }
 
 /* ---- Test 4: Chase-3 (M=16) Strictly Gated on Locked Target + 0x40 Flag ---------------------- */
@@ -690,6 +899,7 @@ int main(void)
 	test_focus_plan_and_watchdog();
 	test_mmse_irc_sinr_and_decode();
 	test_baseband_gfsk_sic();
+	test_pipe_1m_sic_non_aliasing();
 	test_chase3_locked_target_gating();
 	test_esb_video_repaired_mcu_validation();
 	puts("ALL esb_focus_check TESTS PASSED");

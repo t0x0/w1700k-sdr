@@ -888,9 +888,11 @@ static void focus_apply_plan_locked(struct app_ctx *app, const struct esb_focus_
 	app->pending_lo = 1;
 	app->req_open_db = plan->open_db;
 	app->pending_open_db = 1;
-	if (plan->rate_msps != (int)lrint(app->o->pipe.fs / 1e6)) {
+	{
+		int cur_fs = (int)lrint(app->o->pipe.fs / 1e6);
+
 		app->req_rate_msps = plan->rate_msps;
-		app->pending_rate = 1;
+		app->pending_rate = (plan->rate_msps != cur_fs) ? 1 : 0;
 	}
 	if (app->pipe) {
 		esb_pipe_set_focus(app->pipe, &app->focus);
@@ -932,10 +934,14 @@ static void focus_unlock_locked(struct app_ctx *app)
 		app->pending_lo = 1;
 		app->req_open_db = sv.open_db;
 		app->pending_open_db = 1;
-		if (sv.rate_msps != (int)lrint(app->o->pipe.fs / 1e6)) {
+		{
+			int cur_fs = (int)lrint(app->o->pipe.fs / 1e6);
+
 			app->req_rate_msps = sv.rate_msps;
-			app->pending_rate = 1;
+			app->pending_rate = (sv.rate_msps != cur_fs) ? 1 : 0;
 		}
+	} else {
+		app->pending_rate = 0;
 	}
 	if (app->pipe) {
 		esb_pipe_set_focus(app->pipe, &app->focus);
@@ -1456,7 +1462,7 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 		}
 		if (have_focus_prefix)
 			app->focus.prefix_bits = req_fprefix;
-		else if (!app->focus.active)
+		else if (!app->focus.active || have_focus_addr)
 			app->focus.prefix_bits = 40;
 		if (have_focus_mode)
 			app->focus.mode = req_fmode;
@@ -2091,6 +2097,11 @@ static int session(struct app_ctx *app)
 	int per_chain_gain = o->pipe.dual_rx ? 1 : 0;
 
 	pthread_mutex_lock(&app->lock);
+	if (app->focus.active) {
+		if (app->focus_saved.valid && app->focus_saved.rate_msps > 0)
+			o->pipe.fs = (double)app->focus_saved.rate_msps * 1e6;
+		focus_unlock_locked(app);
+	}
 	esb_band_ctrl_init(&app->band, o->band_mode, o->pipe.lo_hz, o->filter_mhz,
 			   o->adaptive_filter, o->sweep_dwell_ms);
 	esb_gain_ctrl_init(&app->gain, per_chain_gain ? ESB_GAIN_CHAINS : 1);
@@ -2117,6 +2128,9 @@ static int session(struct app_ctx *app)
 	app->rung = rung;
 	app->pending_filter = 0;
 	app->pending_lo = 0;
+	app->pending_rate = 0;
+	app->pending_trim31 = 0;
+	app->pending_open_db = 0;
 	pthread_mutex_unlock(&app->lock);
 	write_status(app);
 
@@ -2180,6 +2194,10 @@ static int session(struct app_ctx *app)
 		esb_pipe_gain(p, 0, esb_gain_fixed_less_db(init_lna, init_lpf));
 	pthread_mutex_lock(&app->lock);
 	app->pipe = p;
+	if (app->focus.active) {
+		esb_pipe_set_focus(p, &app->focus);
+		esb_pipe_set_open_db(p, app->focus_plan.open_db);
+	}
 	pthread_mutex_unlock(&app->lock);
 
 	int cur_rate_msps = (int)lrint(cfg.fs / 1e6);
@@ -2550,6 +2568,15 @@ static int session(struct app_ctx *app)
 				if (radio_rf(&io, MT7996_PROBE_CTL_RF_TRIM, 0, 31u, 0, NULL, &err) < 0)
 					say("RF_TRIM=31 unsupported (%s); keeping calibrated 20 MHz filter", err.text);
 			}
+			pthread_mutex_lock(&app->lock);
+			cfg.include_payload = o->pipe.include_payload;
+			cfg.scan = o->pipe.scan;
+			int re_gm = o->gain_mode;
+			int re_lna = o->lna;
+			int re_lpf = o->lpf;
+			float re_auto_less_db = esb_gain_ladder_rung(esb_gain_ctrl_max_rung(&app->gain)).less_db;
+			pthread_mutex_unlock(&app->lock);
+
 			cfg.fs = (double)next_rate_msps * 1e6;
 			cfg.lo_hz = next_lo_hz;
 			cfg.band_ch_min = next_cmin;
@@ -2569,6 +2596,12 @@ static int session(struct app_ctx *app)
 				set_error(app, "no memory for reconfigured pipeline");
 				break;
 			}
+			if (re_gm == GAIN_AGC)
+				esb_pipe_gain(new_p, 0, ESB_GAIN_UNKNOWN);
+			else if (re_gm == GAIN_FIXED)
+				esb_pipe_gain(new_p, 0, esb_gain_fixed_less_db(re_lna, re_lpf));
+			else
+				esb_pipe_gain(new_p, 0, re_auto_less_db);
 			esb_pipe_copy_devices_from(new_p, p);
 			pthread_mutex_lock(&app->lock);
 			o->pipe.fs = cfg.fs;
@@ -2577,6 +2610,7 @@ static int session(struct app_ctx *app)
 			pthread_mutex_unlock(&app->lock);
 			esb_pipe_free(p);
 			p = new_p;
+			last_focus_hits = 0;
 			cur_rate_msps = next_rate_msps;
 			cur_lo_hz = next_lo_hz;
 			cur_filter_mhz = next_filter_mhz;

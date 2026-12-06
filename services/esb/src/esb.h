@@ -128,6 +128,22 @@ struct esb_packet {
 	enum esb_kind kind;
 	int bit_offset;			/* bit offset in demodulated burst where address began */
 	int ambig_leg32;		/* 1 if single-packet ESB_EXT9 also passed 256b Legacy CRC-16 */
+	int repaired;			/* 0 = clean CRC, 1 = Chase-1 repaired, 2 = Chase-2 repaired */
+	int preamble_rescued;		/* 1 = decoded via known-address sync despite damaged preamble */
+};
+
+#define ESB_KNOWN_MAX 64
+
+struct esb_known_addr {
+	uint8_t addr[ESB_ADDR_MAX];
+	int addr_len;
+	enum esb_kind kind;
+	int payload_len;		/* dominant payload length (0..32), or -1 if unknown */
+};
+
+struct esb_bit_span {
+	int start;
+	int end;
 };
 
 struct esb_scan_cfg {
@@ -146,6 +162,15 @@ void esb_scan_cfg_default(struct esb_scan_cfg *cfg);
 typedef void (*esb_found_fn)(void *ctx, const struct esb_packet *p);
 
 int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx);
+/* Known-address soft-sync rescue (preamble-damaged packet 0 + Chase-1/2 CRC-16 repair).
+ * Strictly restricted to confirmed addresses in `known[0..n_known-1]` (zero false devices). */
+int esb_scan_known_chase(const uint8_t *bits, const float *llr, int nbits,
+			 const struct esb_scan_cfg *cfg,
+			 const struct esb_known_addr *known, int n_known,
+			 const struct esb_bit_span *skip_spans, int n_skip,
+			 int max_chase, esb_found_fn cb, void *ctx);
+/* Exposed for unit tests: CRC-16/CCITT syndrome for a 1-bit flip `dist` bits from end of frame. */
+uint16_t esb_crc16_syndrome(int dist_from_end);
 
 /* ---- wideband 126-channel burst detector (esb_detect.c) --------------------------------------- */
 
@@ -243,11 +268,15 @@ struct esb_demod_seg {
 	float p_thr;
 };
 
+int esb_demod_prefilter(const cf *iq, int nsamp, double cfo_rad, int sps, cf *out);
 int esb_demod_prep(const cf *iq, int nsamp, float *freq_scratch, float *pwr_scratch,
 		   double *mean_freq, float *mean_pwr, float *p_thr_out,
 		   int *act_first_out, int *act_last_out);
 int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_floor,
 		       struct esb_demod_seg *segs, int max_segs);
+int esb_demod_slice_soft(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+			 int sps, double mean_freq, float p_thr, uint8_t *bits, float *llr,
+			 int max_bits, int *start_sample_out);
 int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
 		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out);
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq_scratch, float *pwr_scratch,
@@ -288,6 +317,8 @@ void esb_track_clear(struct esb_tracker *t);
 /* Fold in one validated packet. Returns 1 if device just became confirmed, 2 if already confirmed, 0 if unconfirmed. */
 int esb_track_add(struct esb_tracker *t, const struct esb_packet *p, const struct esb_rx_meta *m);
 int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int addr_len, int rate_bps);
+int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps,
+			     struct esb_known_addr *out, int max_out);
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns);
 void esb_track_counts(struct esb_tracker *t, int *total_devs, int *confirmed_devs);
 int esb_track_json(struct esb_tracker *t, char *buf, size_t cap, uint64_t now_ns);
@@ -338,6 +369,7 @@ struct esb_pipe_stats {
 	uint64_t slices, slices_lost;
 	uint64_t bursts, bursts_dropped, bursts_lapped, images;
 	uint64_t packets, packets_confirmed, duplicates;
+	uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
 	uint64_t converted, located, clock_sets;
 	int devices_total, devices_confirmed, queued;
 	int tracking, tracked_channels;

@@ -458,6 +458,33 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('ALL PASS', run.stdout)
 
+    def test_c_demod_prefilter_and_chase_asan(self):
+        """Compile and run tests/esb_demod_chase_check.c with ASAN + UBSAN + -Wstack-usage=16384."""
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('no C compiler available')
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / 'esb_demod_chase_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                str(ROOT / 'tests/esb_demod_chase_check.c'),
+                str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'),
+                str(ESB_SRC / 'esb_track.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and ('libasan' in comp.stderr or 'Wstack-usage' in comp.stderr):
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=') and x != '-fno-sanitize-recover=all'
+                       and not x.startswith('-Wstack-usage=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL PASS', run.stdout)
+
 
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
@@ -1079,6 +1106,79 @@ class WidebandReplayTest(unittest.TestCase):
         self.assertIn(weak_addr.hex(), devs)
         self.assertEqual(devs[weak_addr.hex()]['last_payload'], b'weak-cam-frame!!'.hex())
 
+    def test_weak_1m_and_250k_prefilter_with_cfo_replay(self):
+        """Weak 1 Mbps (+220 kHz CFO) and 250 kbps (-220 kHz CFO) bursts decode cleanly end-to-end
+        through the rate-matched pre-discriminator Kaiser LPF + Gaussian matched filter."""
+        fs, lo = 160e6, 2462.5e6
+        scene = self.make_scene(dur_s=0.04, fs=fs, noise_amp=0.015, seed=108)
+        addr_1m = bytes.fromhex('c1d2e3f401')
+        addr_250k = bytes.fromhex('c1d2e3f402')
+        # noise_amp=0.015 over 160 MHz -> ~0.0025 in 4.5 MHz DDC channel;
+        # amp=0.012 gives ~+13.5 dB WB SNR for 1M and amp=0.006 gives ~+7.5 dB WB SNR for 250k.
+        for i in range(4):
+            b1 = esb_frame_bits(addr_1m, f'1m-weak-{i}'.encode(), pid=i & 3)
+            mix_into_scene(scene, gfsk_modulate(b1, fs, 1_000_000),
+                           0.003 + i * 0.004, fs, 35, lo, amp=0.012, cfo_hz=220e3)
+            b2 = esb_frame_bits(addr_250k, f'250k-wk-{i}'.encode(), pid=i & 3)
+            mix_into_scene(scene, gfsk_modulate(b2, fs, 250_000),
+                           0.020 + i * 0.004, fs, 75, lo, amp=0.006, cfo_hz=-220e3)
+
+        iq_path = self.tmp / 'weak_slow.iq'
+        j_path = self.tmp / 'weak_slow.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '160', '--lo', str(int(lo)),
+                      '--open-db', '6', '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        devs = {d['addr']: d for d in json.loads(j_path.read_text())['devices']}
+        self.assertIn(addr_1m.hex(), devs, f'weak 1M device missed: {devs}')
+        self.assertIn(addr_250k.hex(), devs, f'weak 250k device missed: {devs}')
+        self.assertEqual(devs[addr_1m.hex()]['rate_bps'], 1_000_000)
+        self.assertEqual(devs[addr_250k.hex()]['rate_bps'], 250_000)
+
+    def test_preamble_damaged_packet0_rescue_and_chase_replay(self):
+        """End-to-end replay verifies known-address Packet 0 rescue when PA ramp-up corrupts
+        >=4 bits of the 8-bit preamble, while an unknown address with damaged preamble is rejected."""
+        fs, lo = 160e6, 2462.5e6
+        scene = self.make_scene(dur_s=0.025, fs=fs, noise_amp=0.002, seed=109)
+        known_addr = bytes.fromhex('7a4c91e328')
+        unk_addr = bytes.fromhex('9182736455')
+
+        # 2 clean packets establish confirmed device on ch 50
+        for i in range(2):
+            bits = esb_frame_bits(known_addr, f'clean-pkt-{i}'.encode(), pid=i)
+            mix_into_scene(scene, gfsk_modulate(bits, fs, 2_000_000),
+                           0.003 + i * 0.003, fs, 50, lo, amp=0.16)
+
+        # Follow-on burst: Packet 0 has completely inverted preamble (0x55 -> 0xAA, 8/8 bits wrong!)
+        bad_pre_known = esb_frame_bits(known_addr, b'rescued-p0!', pid=2)
+        for k in range(8):
+            bad_pre_known[k] ^= 1
+        mix_into_scene(scene, gfsk_modulate(bad_pre_known, fs, 2_000_000),
+                       0.012, fs, 50, lo, amp=0.16)
+
+        # Unknown address with inverted preamble MUST NOT be rescued or create a device!
+        bad_pre_unk = esb_frame_bits(unk_addr, b'never-seen!', pid=0)
+        for k in range(8):
+            bad_pre_unk[k] ^= 1
+        mix_into_scene(scene, gfsk_modulate(bad_pre_unk, fs, 2_000_000),
+                       0.018, fs, 50, lo, amp=0.16)
+
+        iq_path = self.tmp / 'pkt0_rescue.iq'
+        pcap_path = self.tmp / 'pkt0_rescue.pcap'
+        j_path = self.tmp / 'pkt0_rescue.json'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--workers', '1',
+                      '--write', str(pcap_path), '--write-json', str(j_path))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        s = json.loads(res.stdout)
+        self.assertEqual(s['packets'], 3, s)
+        self.assertGreaterEqual(s['preamble_rescued'], 1, s)
+        self.assertEqual(s['devices_total'], 1, s)
+        self.assertEqual(s['devices_confirmed'], 1, s)
+        recs = parse_pcap(pcap_path.read_bytes())
+        self.assertIn(b'rescued-p0!'.hex(), [r['payload'] for r in recs])
+        self.assertNotIn(unk_addr.hex(), [r['addr'] for r in recs])
+
 
 # ---- 3. Live Dual-Endpoint Server Tests (PCAP-over-IP 57014 + HTTP/SSE 57015) ---------------
 
@@ -1149,6 +1249,9 @@ class LiveServerTest(unittest.TestCase):
             self.assertEqual(st['filter_reason'], 'static')
             self.assertTrue(st['adaptive_filter'])
             self.assertAlmostEqual(st['lo_hz'], 2462.5e6, delta=1.0)
+            for k in ('chase1_repaired', 'chase2_repaired', 'preamble_rescued'):
+                self.assertIn(k, st)
+                self.assertEqual(st[k], 0)
             c.close()
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)

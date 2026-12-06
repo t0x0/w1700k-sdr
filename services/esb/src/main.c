@@ -911,6 +911,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
 		      "\"bursts_lapped\":%llu,\"images\":%llu,\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
+		      "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
 		      "\"devices_total\":%d,\"devices_confirmed\":%d,\"converted\":%llu,\"queued\":%d,"
 		      "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_batched\":%llu,"
 		      "\"top_burst_ch\":[",
@@ -932,6 +933,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)st.bursts, (unsigned long long)st.bursts_dropped,
 		      (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.packets,
 		      (unsigned long long)st.packets_confirmed, (unsigned long long)st.duplicates,
+		      (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
+		      (unsigned long long)st.preamble_rescued,
 		      st.devices_total, st.devices_confirmed, (unsigned long long)st.converted,
 		      st.queued,
 		      (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc, (unsigned long long)st.ddc_batched);
@@ -1459,13 +1462,17 @@ static int replay(struct app_ctx *app)
 
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,\"images\":%llu,"
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
+	       "\"chase1_repaired\":%llu,\"chase2_repaired\":%llu,\"preamble_rescued\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
 	       (unsigned long long)st.bursts_dropped, (unsigned long long)st.images,
 	       (unsigned long long)st.packets, (unsigned long long)st.packets_confirmed,
-	       (unsigned long long)st.duplicates, st.devices_total, st.devices_confirmed,
+	       (unsigned long long)st.duplicates,
+	       (unsigned long long)st.chase1_repaired, (unsigned long long)st.chase2_repaired,
+	       (unsigned long long)st.preamble_rescued,
+	       st.devices_total, st.devices_confirmed,
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,

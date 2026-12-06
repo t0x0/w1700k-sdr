@@ -76,6 +76,8 @@ size_t esb_cap_record(uint8_t *out, const struct esb_packet *p, const struct esb
 		flags |= 0x10u;
 	if (p->kind == ESB_EXT9)
 		flags |= 0x20u;
+	if (p->repaired > 0)
+		flags |= 0x40u;
 
 	/* Classic pcap per-packet record header (16 bytes). */
 	put_le32(out + 0, ts_sec);

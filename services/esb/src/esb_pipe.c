@@ -80,9 +80,13 @@ struct worker {
 	struct esb_ddc *ddc;
 	cf *iq;
 	cf *iq2;
+	cf *iq_filt;
 	float *freq;
 	float *pwr;
+	float *freq_filt;
+	float *pwr_filt;
 	uint8_t *bits;
+	float *llr;
 };
 
 struct esb_pipe {
@@ -153,6 +157,7 @@ struct esb_pipe {
 	_Atomic uint64_t bursts, bursts_dropped, bursts_lapped;
 	_Atomic uint64_t ddc_fast, ddc_mrc, ddc_batched;
 	_Atomic uint64_t packets, packets_confirmed, duplicates;
+	_Atomic uint64_t chase1_repaired, chase2_repaired, preamble_rescued;
 	_Atomic uint64_t located, clock_sets;
 	_Atomic int64_t newest_sample;
 	_Atomic uint64_t ch_bursts[ESB_NCHAN];
@@ -391,6 +396,8 @@ static void enqueue_reorder(struct esb_pipe *p, const struct reorder_item *it)
 	pthread_mutex_unlock(&p->out_lock);
 }
 
+#define SCAN_SPANS_MAX 64
+
 struct scan_ctx {
 	struct esb_pipe *p;
 	const struct esb_burst *b;
@@ -406,7 +413,20 @@ struct scan_ctx {
 	float noise_dbfs;
 	int hits;
 	int strong_hits;
+	struct esb_bit_span spans[SCAN_SPANS_MAX];
+	int n_spans;
 };
+
+static int packet_span_bits(const struct esb_packet *p)
+{
+	int extra = 0;
+
+	if (p->kind == ESB_ENHANCED || p->kind == ESB_XN297_ENHANCED)
+		extra = 9;
+	else if (p->kind == ESB_EXT9)
+		extra = 1;
+	return (p->addr_len + p->payload_len + p->crc_len) * 8 + extra;
+}
 
 static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 {
@@ -415,6 +435,12 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	struct esb_packet resolved;
 	const struct esb_packet *pkt = pkt_in;
 	struct esb_rx_meta meta;
+
+	if (sc->n_spans < SCAN_SPANS_MAX && pkt_in->bit_offset >= 0) {
+		sc->spans[sc->n_spans].start = pkt_in->bit_offset;
+		sc->spans[sc->n_spans].end = pkt_in->bit_offset + packet_span_bits(pkt_in);
+		sc->n_spans++;
+	}
 
 	if (pkt_in->kind == ESB_EXT9 && pkt_in->ambig_leg32 && pkt_in->payload_len == ESB_PAYLOAD_MAX &&
 	    esb_track_prefers_legacy(p->trk, pkt_in->addr, pkt_in->addr_len, sc->rate_bps)) {
@@ -500,6 +526,12 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 	if (pkt->crc_len == 2 && (pkt->kind != ESB_LEGACY || pkt->addr_len == ESB_ADDR_MAX))
 		sc->strong_hits++;
 	atomic_fetch_add(&p->packets, 1);
+	if (pkt->repaired == 1)
+		atomic_fetch_add_explicit(&p->chase1_repaired, 1, memory_order_relaxed);
+	else if (pkt->repaired >= 2)
+		atomic_fetch_add_explicit(&p->chase2_repaired, 1, memory_order_relaxed);
+	if (pkt->preamble_rescued)
+		atomic_fetch_add_explicit(&p->preamble_rescued, 1, memory_order_relaxed);
 	if (sc->b->channel >= 0 && sc->b->channel < ESB_NCHAN)
 		atomic_fetch_add_explicit(&p->ch_packets[sc->b->channel], 1, memory_order_relaxed);
 	if (meta.has_fix)
@@ -654,43 +686,82 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 			/* Shortest 250 kbps packet is 49 bits = 196 us (1568 samples @ 8 Msps). */
 			if (rates[r].rate_bps == 250000 && (act_last - act_first) < 1200)
 				continue;
-			/* Before spending cycles on 1M/250k after a 2M miss, reject clearly wideband OFDM/noise
-			 * bursts whose mean |freq - mean_w| exceeds 0.65 rad (~830 kHz vs +-160 kHz 1M/250k FSK). */
+			/* Before spending cycles on 1M/250k after a 2M miss, reject high-SNR (> +14 dB
+			 * wideband) OFDM/Wi-Fi bursts whose mean |freq - mean_w| exceeds 0.65 rad.
+			 * Weak bursts (<= +14 dB wideband) skip this check so FM clicks in the 4.5 MHz
+			 * wideband channel never suppress rate-matched pre-LPF demodulation. */
 			if (r > 0 && !narrow_fsk_checked) {
-				float fsum = 0.0f;
-				int fn = 0;
-				const float mf = (float)mean_w;
+				if (j->b.floor > 0.0f && mean_pwr > 25.0f * j->b.floor) {
+					float fsum = 0.0f;
+					int fn = 0;
+					const float mf = (float)mean_w;
 
-				for (int i = act_first; i < act_last; i += 8) {
-					if (w->pwr[i] >= p_thr) {
-						fsum += fabsf(w->freq[i] - mf);
-						fn++;
+					for (int i = act_first; i < act_last; i += 8) {
+						if (w->pwr[i] >= p_thr) {
+							fsum += fabsf(w->freq[i] - mf);
+							fn++;
+						}
 					}
+					narrow_fsk_ok = (fn < 8) || (fsum <= 0.65f * (float)fn);
 				}
-				narrow_fsk_ok = (fn < 8) || (fsum <= 0.65f * (float)fn);
 				narrow_fsk_checked = 1;
 			}
 			if (r > 0 && !narrow_fsk_ok)
 				break;
+
 			int slice_off = 0;
-			int nbits = esb_demod_slice(w->freq, w->pwr, nf, act_first, act_last,
-						    rates[r].sps, mean_w, p_thr,
-						    w->bits, WORKER_MAX_BITS, &slice_off);
+			int abs_slice_off = 0;
+			int nbits = 0;
+			double eff_cfo_hz = cfo_hz;
+
+			if (r == 0) {
+				nbits = esb_demod_slice_soft(w->freq, w->pwr, nf, act_first, act_last,
+							     rates[r].sps, mean_w, p_thr,
+							     w->bits, w->llr, WORKER_MAX_BITS, &slice_off);
+				abs_slice_off = slice_off;
+			} else {
+				/* Rate-matched 1M (fc=650 kHz) / 250k (fc=360 kHz) pre-discriminator LPF
+				 * after derotating the segment by wideband -mean_w. */
+				int pad_f = 4 * rates[r].sps + 32;
+				int seg_lo = act_first > pad_f ? act_first - pad_f : 0;
+				int seg_hi = act_last + pad_f + 1 < nsamp ? act_last + pad_f + 1 : nsamp;
+				int seg_n = seg_hi - seg_lo;
+
+				if (seg_n < 40 * rates[r].sps)
+					continue;
+				if (esb_demod_prefilter(iq + seg_lo, seg_n, mean_w, rates[r].sps, w->iq_filt) <= 0)
+					continue;
+				double filt_mw = 0.0;
+				float filt_mp = 0.0f, filt_pthr = 0.0f;
+				int filt_af = 0, filt_al = 0;
+				int nf_filt = esb_demod_prep(w->iq_filt, seg_n, w->freq_filt, w->pwr_filt,
+							     &filt_mw, &filt_mp, &filt_pthr, &filt_af, &filt_al);
+
+				if (nf_filt < 40 * rates[r].sps)
+					continue;
+				eff_cfo_hz = (mean_w + filt_mw) * (ESB_CHAN_FS_HZ / (2.0 * M_PI));
+				if (fabs(eff_cfo_hz) > rates[r].max_cfo_hz)
+					continue;
+				nbits = esb_demod_slice_soft(w->freq_filt, w->pwr_filt, nf_filt, filt_af, filt_al,
+							     rates[r].sps, filt_mw, filt_pthr,
+							     w->bits, w->llr, WORKER_MAX_BITS, &slice_off);
+				abs_slice_off = seg_lo + slice_off;
+			}
 
 			if (nbits < 40)
 				continue;
 
-			int64_t rate_start = out_start + (int64_t)llround((double)slice_off * (p->cfg.fs / ESB_CHAN_FS_HZ));
+			int64_t rate_start = out_start + (int64_t)llround((double)abs_slice_off * (p->cfg.fs / ESB_CHAN_FS_HZ));
 			struct scan_ctx sc = {
 				.p = p,
 				.b = &j->b,
 				.pwr = w->pwr,
 				.nf = nf,
-				.slice_off = slice_off,
+				.slice_off = abs_slice_off,
 				.out_start = rate_start,
 				.rate_bps = rates[r].rate_bps,
 				.sps = rates[r].sps,
-				.cfo_hz = cfo_hz,
+				.cfo_hz = eff_cfo_hz,
 				.sig_pwr = sig_pwr,
 				.rssi_dbfs = rssi_dbfs,
 				.noise_dbfs = noise_dbfs,
@@ -698,6 +769,15 @@ static void demod_and_scan(struct worker *w, const struct job *j, const cf *iq, 
 			};
 
 			esb_scan(w->bits, nbits, &scfg, on_packet_found, &sc);
+
+			/* Known-address rescue (preamble-damaged packet 0 + Chase-1/2 CRC-16) on
+			 * undecoded bit spans — strictly restricted to already-confirmed addresses. */
+			struct esb_known_addr known[ESB_KNOWN_MAX];
+			int n_known = esb_track_snapshot_known(p->trk, rates[r].rate_bps, known, ESB_KNOWN_MAX);
+
+			if (n_known > 0)
+				esb_scan_known_chase(w->bits, w->llr, nbits, &scfg, known, n_known,
+						     sc.spans, sc.n_spans, 2, on_packet_found, &sc);
 			if (sc.strong_hits > 0)
 				break;
 		}
@@ -1428,10 +1508,15 @@ struct esb_pipe *esb_pipe_new(const struct esb_pipe_cfg *cfg, const struct esb_r
 		w->ddc = esb_ddc_new(&p->view, p->cfg.fs, p->cfg.lo_hz);
 		w->iq = malloc(WORKER_MAX_OUT * sizeof(*w->iq));
 		w->iq2 = malloc(WORKER_MAX_OUT * sizeof(*w->iq2));
+		w->iq_filt = malloc(WORKER_MAX_OUT * sizeof(*w->iq_filt));
 		w->freq = malloc(WORKER_MAX_OUT * sizeof(*w->freq));
 		w->pwr = malloc(WORKER_MAX_OUT * sizeof(*w->pwr));
+		w->freq_filt = malloc(WORKER_MAX_OUT * sizeof(*w->freq_filt));
+		w->pwr_filt = malloc(WORKER_MAX_OUT * sizeof(*w->pwr_filt));
 		w->bits = malloc(WORKER_MAX_BITS);
-		if (!w->ddc || !w->iq || !w->iq2 || !w->freq || !w->pwr || !w->bits)
+		w->llr = malloc(WORKER_MAX_BITS * sizeof(*w->llr));
+		if (!w->ddc || !w->iq || !w->iq2 || !w->iq_filt || !w->freq || !w->pwr ||
+		    !w->freq_filt || !w->pwr_filt || !w->bits || !w->llr)
 			goto fail;
 	}
 	return p;
@@ -1451,9 +1536,13 @@ void esb_pipe_free(struct esb_pipe *p)
 		esb_ddc_free(p->workers[i].ddc);
 		free(p->workers[i].iq);
 		free(p->workers[i].iq2);
+		free(p->workers[i].iq_filt);
 		free(p->workers[i].freq);
 		free(p->workers[i].pwr);
+		free(p->workers[i].freq_filt);
+		free(p->workers[i].pwr_filt);
 		free(p->workers[i].bits);
+		free(p->workers[i].llr);
 	}
 	esb_detect_free(p->det);
 	esb_track_free(p->trk);
@@ -1600,6 +1689,9 @@ void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out)
 	out->packets = atomic_load(&p->packets);
 	out->packets_confirmed = atomic_load(&p->packets_confirmed);
 	out->duplicates = atomic_load(&p->duplicates);
+	out->chase1_repaired = atomic_load_explicit(&p->chase1_repaired, memory_order_relaxed);
+	out->chase2_repaired = atomic_load_explicit(&p->chase2_repaired, memory_order_relaxed);
+	out->preamble_rescued = atomic_load_explicit(&p->preamble_rescued, memory_order_relaxed);
 	out->located = atomic_load(&p->located);
 	out->clock_sets = atomic_load(&p->clock_sets);
 

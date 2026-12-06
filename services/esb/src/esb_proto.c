@@ -97,9 +97,12 @@ void esb_sb_put_json_str(struct esb_sb *sb, const char *s)
 
 /* ---- CRC engine (byte-table accelerated CCITT-16 & CRC-8/0x07, plus general bitwise) ---------- */
 
+#define ESB_SYN16_MAX 352
+
 static uint16_t crc16_tab[256];
 static uint8_t crc8_tab[256];
 static uint8_t pre_ok_tab[2][256];	/* [addr_msb][pre_byte]: 1 if <=1 bit error vs 0x55/0xAA */
+static uint16_t syn16_tab[ESB_SYN16_MAX]; /* L1-resident CRC-16/CCITT 1-bit error syndromes */
 static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
 
 static void crc_build_tabs(void)
@@ -120,11 +123,27 @@ static void crc_build_tabs(void)
 		pre_ok_tab[0][i] = (uint8_t)((d55 & (d55 - 1u)) == 0);
 		pre_ok_tab[1][i] = (uint8_t)((daa & (daa - 1u)) == 0);
 	}
+	for (int d = 0; d < 16; d++)
+		syn16_tab[d] = (uint16_t)(1u << d);
+	uint16_t s = 0x1021u;
+
+	for (int d = 16; d < ESB_SYN16_MAX; d++) {
+		syn16_tab[d] = s;
+		s = (s & 0x8000u) ? (uint16_t)((s << 1) ^ 0x1021u) : (uint16_t)(s << 1);
+	}
 }
 
 static inline void crc_init_tabs(void)
 {
 	pthread_once(&crc_once, crc_build_tabs);
+}
+
+uint16_t esb_crc16_syndrome(int dist_from_end)
+{
+	if (dist_from_end < 0 || dist_from_end >= ESB_SYN16_MAX)
+		return 0;
+	crc_init_tabs();
+	return syn16_tab[dist_from_end];
 }
 
 static inline uint8_t pack_byte(const uint8_t *b)
@@ -1006,5 +1025,386 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 		found++;
 	}
 	free(sc);
+	return found;
+}
+
+/* ---- Known-address soft-sync rescue (preamble-damaged packet 0 + Chase-1/2 CRC-16) ------------ */
+
+static inline float chase_absf(float x)
+{
+	return x < 0.0f ? -x : x;
+}
+
+static int span_overlaps(const struct esb_bit_span *spans, int n_spans, int start, int end)
+{
+	for (int i = 0; i < n_spans; i++) {
+		if (start < spans[i].end && end > spans[i].start)
+			return 1;
+	}
+	return 0;
+}
+
+static int span_contains_off(const struct esb_bit_span *spans, int n_spans, int off)
+{
+	for (int i = 0; i < n_spans; i++) {
+		if (off >= spans[i].start && off < spans[i].end)
+			return 1;
+	}
+	return 0;
+}
+
+/* Search the M=12 lowest-confidence bits in [excl_end, total) using the L1-resident syn16_tab[]
+ * for a 1-bit (Chase-1: 12 checks) or 2-bit (Chase-2: 66 checks) syndrome match. */
+static int chase_find_flips(uint16_t rem_syn, int total, const float *llr, int off,
+			    int excl_end, int budget, int *flip_out)
+{
+	enum { CHASE_M = 12 };
+
+	if (budget <= 0 || !llr || excl_end >= total || total > ESB_SYN16_MAX)
+		return 0;
+
+	int widx[CHASE_M];
+	float wmag[CHASE_M];
+	int nw = 0;
+
+	for (int i = excl_end; i < total; i++) {
+		float mag = chase_absf(llr[off + i]);
+
+		if (nw < CHASE_M || mag < wmag[nw - 1]) {
+			int pos = nw < CHASE_M ? nw++ : CHASE_M - 1;
+
+			while (pos > 0 && mag < wmag[pos - 1]) {
+				wmag[pos] = wmag[pos - 1];
+				widx[pos] = widx[pos - 1];
+				pos--;
+			}
+			wmag[pos] = mag;
+			widx[pos] = i;
+		}
+	}
+
+	uint16_t wsyn[CHASE_M];
+
+	for (int j = 0; j < nw; j++)
+		wsyn[j] = syn16_tab[total - 1 - widx[j]];
+
+	/* Chase-1: single lowest-confidence bit flip. */
+	for (int a = 0; a < nw; a++) {
+		if (wsyn[a] == rem_syn) {
+			flip_out[0] = widx[a];
+			return 1;
+		}
+	}
+
+	/* Chase-2: lowest-sum-confidence pair of flips. */
+	if (budget >= 2) {
+		int best_a = -1, best_b = -1;
+		float best_cost = 1e30f;
+
+		for (int a = 0; a < nw; a++) {
+			uint16_t need = (uint16_t)(rem_syn ^ wsyn[a]);
+
+			for (int b = a + 1; b < nw; b++) {
+				if (wsyn[b] == need) {
+					float cost = wmag[a] + wmag[b];
+
+					if (cost < best_cost) {
+						best_cost = cost;
+						best_a = a;
+						best_b = b;
+					}
+				}
+			}
+		}
+		if (best_a >= 0) {
+			flip_out[0] = widx[best_a];
+			flip_out[1] = widx[best_b];
+			return 2;
+		}
+	}
+	return 0;
+}
+
+static int try_known_frame(const uint8_t *bits, const float *llr, int nbits, int off,
+			   const struct esb_known_addr *ka, int cand_pl,
+			   int forced_a, int forced_b, int max_chase, int require_preamble,
+			   const struct esb_bit_span *skip_spans, int n_skip,
+			   struct esb_packet *p)
+{
+	int addr_bits = ka->addr_len * 8;
+	int body, total, excl_end;
+
+	if (ka->kind == ESB_ENHANCED) {
+		if (cand_pl < 0 || cand_pl > ESB_PAYLOAD_MAX)
+			return 0;
+		body = addr_bits + 9 + cand_pl * 8;
+		total = body + 16;
+		excl_end = addr_bits + 6;
+	} else if (ka->kind == ESB_EXT9) {
+		if (ka->addr_len != ESB_ADDR_MAX)
+			return 0;
+		body = addr_bits + 257;
+		total = body + 16;
+		excl_end = addr_bits + 1;
+	} else if (ka->kind == ESB_LEGACY) {
+		if (cand_pl < 1 || cand_pl > ESB_PAYLOAD_MAX)
+			return 0;
+		body = addr_bits + cand_pl * 8;
+		total = body + 16;
+		excl_end = addr_bits;
+	} else {
+		return 0;
+	}
+
+	if (off + total > nbits || total > ESB_SYN16_MAX)
+		return 0;
+	if (span_overlaps(skip_spans, n_skip, off, off + total))
+		return 0;
+
+	int forced[2];
+	int n_forced = 0;
+
+	if (forced_a >= 0 && forced_a < total)
+		forced[n_forced++] = forced_a;
+	if (forced_b >= 0 && forced_b < total && (n_forced == 0 || forced_b != forced[0]))
+		forced[n_forced++] = forced_b;
+	if (n_forced > max_chase || (n_forced > 0 && !llr))
+		return 0;
+
+	uint16_t crc_calc = esb_crc16(bits + off, body);
+	uint16_t crc_got = (uint16_t)bits_get(bits, off + body, 16);
+	uint16_t syn = (uint16_t)(crc_calc ^ crc_got);
+
+	for (int i = 0; i < n_forced; i++)
+		syn ^= syn16_tab[total - 1 - forced[i]];
+
+	int extra[2];
+	int n_extra = 0;
+
+	if (syn != 0) {
+		int budget = max_chase - n_forced;
+
+		n_extra = chase_find_flips(syn, total, llr, off, excl_end, budget, extra);
+		if (n_extra == 0)
+			return 0;
+	}
+
+	/* Apply flips into a local working copy and strictly re-verify CRC-16 & framing. */
+	uint8_t wbits[ESB_SYN16_MAX];
+
+	for (int i = 0; i < total; i++)
+		wbits[i] = bits[off + i] & 1u;
+	for (int i = 0; i < n_forced; i++)
+		wbits[forced[i]] ^= 1u;
+	for (int i = 0; i < n_extra; i++)
+		wbits[extra[i]] ^= 1u;
+
+	uint8_t addr_chk[ESB_ADDR_MAX];
+
+	bits_to_bytes(wbits, 0, ka->addr_len, addr_chk);
+	if (memcmp(addr_chk, ka->addr, (size_t)ka->addr_len) != 0)
+		return 0;
+	if (addr_degenerate(addr_chk, ka->addr_len))
+		return 0;
+
+	uint16_t v_calc = esb_crc16(wbits, body);
+	uint16_t v_got = (uint16_t)bits_get(wbits, body, 16);
+
+	if (v_calc != v_got)
+		return 0;
+
+	memset(p, 0, sizeof(*p));
+	memcpy(p->addr, addr_chk, (size_t)ka->addr_len);
+	p->addr_len = ka->addr_len;
+	p->crc_len = 2;
+	p->crc = v_got;
+	p->kind = ka->kind;
+	p->bit_offset = off;
+	p->repaired = n_forced + n_extra;
+	p->preamble_rescued = (require_preamble && !esb_preamble_ok(bits, off)) ? 1 : 0;
+
+	if (ka->kind == ESB_ENHANCED) {
+		int v_pl = (int)bits_get(wbits, addr_bits, 6);
+
+		if (v_pl != cand_pl || v_pl > ESB_PAYLOAD_MAX)
+			return 0;
+		p->payload_len = v_pl;
+		p->pid = (int)bits_get(wbits, addr_bits + 6, 2);
+		p->no_ack = (int)(wbits[addr_bits + 8] & 1u);
+		if (v_pl > 0)
+			bits_to_bytes(wbits, addr_bits + 9, v_pl, p->payload);
+	} else if (ka->kind == ESB_EXT9) {
+		if ((wbits[addr_bits] & 1u) == 0u)
+			return 0;
+		p->payload_len = ESB_PAYLOAD_MAX;
+		bits_to_bytes(wbits, addr_bits + 1, ESB_PAYLOAD_MAX, p->payload);
+	} else {
+		p->payload_len = cand_pl;
+		bits_to_bytes(wbits, addr_bits, cand_pl, p->payload);
+	}
+	return total;
+}
+
+static uint64_t load_sr40(const uint8_t *bits, int nbits, int off)
+{
+	uint64_t sr = 0;
+
+	for (int i = 0; i < 40; i++) {
+		uint64_t b = (off + i < nbits) ? (uint64_t)(bits[off + i] & 1u) : 0ull;
+
+		sr = (sr << 1) | b;
+	}
+	return sr;
+}
+
+int esb_scan_known_chase(const uint8_t *bits, const float *llr, int nbits,
+			 const struct esb_scan_cfg *cfg,
+			 const struct esb_known_addr *known, int n_known,
+			 const struct esb_bit_span *skip_spans, int n_skip,
+			 int max_chase, esb_found_fn cb, void *ctx)
+{
+	if (!bits || !cfg || !known || n_known <= 0 || nbits < 48)
+		return 0;
+	crc_init_tabs();
+
+	if (n_known > ESB_KNOWN_MAX)
+		n_known = ESB_KNOWN_MAX;
+	if (max_chase < 0)
+		max_chase = 0;
+	else if (max_chase > 2)
+		max_chase = 2;
+
+	uint64_t ka_bits[ESB_KNOWN_MAX];
+	uint64_t ka_mask[ESB_KNOWN_MAX];
+	uint8_t ka_ok[ESB_KNOWN_MAX];
+	int any_ok = 0;
+
+	for (int ki = 0; ki < n_known; ki++) {
+		const struct esb_known_addr *ka = &known[ki];
+
+		ka_ok[ki] = 0;
+		ka_bits[ki] = 0;
+		ka_mask[ki] = 0;
+		if (ka->addr_len < 4 || ka->addr_len > ESB_ADDR_MAX)
+			continue;
+		if (ka->kind == ESB_ENHANCED && !cfg->try_enhanced)
+			continue;
+		if (ka->kind == ESB_EXT9 && !(cfg->try_enhanced || cfg->try_legacy))
+			continue;
+		if (ka->kind == ESB_LEGACY && (!cfg->try_legacy || ka->payload_len < 1 || ka->payload_len > ESB_PAYLOAD_MAX))
+			continue;
+		if (ka->kind != ESB_ENHANCED && ka->kind != ESB_EXT9 && ka->kind != ESB_LEGACY)
+			continue;
+		uint64_t v = 0;
+
+		for (int b = 0; b < ka->addr_len; b++)
+			v = (v << 8) | (uint64_t)ka->addr[b];
+		if (ka->addr_len == 4) {
+			ka_bits[ki] = v << 8;
+			ka_mask[ki] = 0xFFFFFFFF00ull;
+		} else {
+			ka_bits[ki] = v;
+			ka_mask[ki] = 0xFFFFFFFFFFull;
+		}
+		ka_ok[ki] = 1;
+		any_ok = 1;
+	}
+	if (!any_ok)
+		return 0;
+
+	int found = 0;
+	uint64_t sr = load_sr40(bits, nbits, 0);
+
+	for (int off = 0; off + 48 <= nbits; off++) {
+		int consumed = 0;
+		struct esb_packet p;
+
+		if (!span_contains_off(skip_spans, n_skip, off)) {
+			/* Pass 0: exact address match (Hamming 0). Pass 1: 1-bit flip on 5-byte address. */
+			int max_pass = (max_chase >= 1 && llr != NULL) ? 2 : 1;
+
+			for (int pass = 0; pass < max_pass && !consumed; pass++) {
+				for (int ki = 0; ki < n_known && !consumed; ki++) {
+					if (!ka_ok[ki])
+						continue;
+					const struct esb_known_addr *ka = &known[ki];
+					uint64_t diff = (sr ^ ka_bits[ki]) & ka_mask[ki];
+					int forced_a = -1;
+
+					if (pass == 0) {
+						if (diff != 0)
+							continue;
+					} else {
+						if (ka->addr_len != ESB_ADDR_MAX || diff == 0 ||
+						    (diff & (diff - 1ull)) != 0)
+							continue;
+						forced_a = __builtin_clzll(diff) - 24;
+					}
+
+					int addr_bits = ka->addr_len * 8;
+
+					if (ka->kind == ESB_ENHANCED) {
+						if (off + addr_bits + 9 + 16 > nbits)
+							continue;
+						int pl = (int)bits_get(bits, off + addr_bits, 6);
+
+						if (pl <= ESB_PAYLOAD_MAX)
+							consumed = try_known_frame(bits, llr, nbits, off, ka, pl,
+										   forced_a, -1, max_chase,
+										   cfg->require_preamble,
+										   skip_spans, n_skip, &p);
+						if (!consumed && ka->payload_len >= 0 &&
+						    ka->payload_len <= ESB_PAYLOAD_MAX &&
+						    ka->payload_len != pl && max_chase >= 1 && llr != NULL) {
+							uint32_t dpl = (uint32_t)(pl ^ ka->payload_len);
+
+							if (popcount32(dpl) == 1) {
+								int forced_b = -1;
+
+								for (int b = 0; b < 6; b++) {
+									if (dpl == (1u << (5 - b))) {
+										forced_b = addr_bits + b;
+										break;
+									}
+								}
+								if (forced_b >= 0)
+									consumed = try_known_frame(
+										bits, llr, nbits, off, ka,
+										ka->payload_len, forced_a, forced_b,
+										max_chase, cfg->require_preamble,
+										skip_spans, n_skip, &p);
+							}
+						}
+					} else if (ka->kind == ESB_EXT9) {
+						if (off + addr_bits + 257 + 16 > nbits)
+							continue;
+						int forced_b = ((bits[off + addr_bits] & 1u) == 0u) ? addr_bits : -1;
+
+						consumed = try_known_frame(bits, llr, nbits, off, ka, ESB_PAYLOAD_MAX,
+									   forced_a, forced_b, max_chase,
+									   cfg->require_preamble,
+									   skip_spans, n_skip, &p);
+					} else if (ka->kind == ESB_LEGACY) {
+						consumed = try_known_frame(bits, llr, nbits, off, ka, ka->payload_len,
+									   forced_a, -1, max_chase,
+									   cfg->require_preamble,
+									   skip_spans, n_skip, &p);
+					}
+				}
+			}
+		}
+
+		if (consumed > 0) {
+			if (cb)
+				cb(ctx, &p);
+			found++;
+			off += consumed - 1;
+			sr = load_sr40(bits, nbits, off + 1);
+		} else {
+			uint64_t nxt = (off + 40 < nbits) ? (uint64_t)(bits[off + 40] & 1u) : 0ull;
+
+			sr = ((sr << 1) | nxt) & 0xFFFFFFFFFFull;
+		}
+	}
 	return found;
 }

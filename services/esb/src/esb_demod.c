@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
-/* GFSK non-coherent quadrature discriminator and symbol slicer for ESB / XN297 (esb.h).
+/* GFSK non-coherent quadrature discriminator, rate-matched 1M/250k pre-LPF, and
+ * full-symbol Gaussian matched-filter slicer with click-aware soft LLRs (esb.h).
  *
  * Computes instantaneous frequency via fast arg(x[n] * conj(x[n-1])) ONCE per burst (4-lane
  * ARM64 NEON vectorized), estimates CFO via 2-means FSK rail midpoint clustering over active-
- * envelope samples [act_first, act_last], and slices each candidate symbol rate using a single
- * O(N) sliding-window pass over the active window.
+ * envelope samples [act_first, act_last], applies rate-matched complex Kaiser pre-LPF for
+ * 1 Mbps (15-tap, fc=650 kHz) and 250 kbps (31-tap, fc=360 kHz) after CFO derotation, and
+ * slices each candidate symbol rate using full-symbol Gaussian matched filtering + Gardner
+ * timing recovery, optionally emitting click-aware soft LLRs for known-address Chase-1/2.
  */
 #include <math.h>
+#include <string.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -14,6 +18,151 @@
 #include "esb.h"
 
 #define MAX_SPS 32
+
+/* Rate-matched real-symmetric Kaiser low-pass FIR half-taps at fs = 8.0 Msps:
+ * - 1 Mbps (sps=8): 15-tap, fc=650 kHz, beta=4.0, ENBW=1007 kHz (+6.5 dB vs 4.5 MHz wideband)
+ * - 250 kbps (sps=32): 31-tap, fc=360 kHz, beta=4.0, ENBW=545 kHz (+9.2 dB vs 4.5 MHz wideband,
+ *   preserving full +-160 kHz nRF24L01+ deviation plus residual CFO margin). */
+static const float lpf_1m_half[8] = {
+	0.17071185f, 0.15771063f, 0.12351066f, 0.08005726f,
+	0.04055381f, 0.01366115f, 0.00092016f, -0.00176958f,
+};
+
+static const float lpf_250k_half[16] = {
+	0.09046737f,  0.08858360f,  0.08312100f,  0.07461931f,
+	0.06389475f,  0.05192957f,  0.03974386f,  0.02827000f,
+	0.01824878f,  0.01016161f,  0.00420621f,  0.00031535f,
+	-0.00178903f, -0.00251922f, -0.00233784f, -0.00168165f,
+};
+
+/* Normalized full-symbol Gaussian matched-filter weights for 1M (sps=8) and 250k (sps=32). */
+static const float gmf_1m[8] = {
+	0.04f, 0.10f, 0.16f, 0.20f, 0.20f, 0.16f, 0.10f, 0.04f,
+};
+
+static const float gmf_250k[32] = {
+	0.00799521f, 0.01010689f, 0.01257823f, 0.01541117f,
+	0.01858942f, 0.02207549f, 0.02580886f, 0.02970581f,
+	0.03366110f, 0.03755167f, 0.04124244f, 0.04459371f,
+	0.04746975f, 0.04974788f, 0.05132704f, 0.05213533f,
+	0.05213533f, 0.05132704f, 0.04974788f, 0.04746975f,
+	0.04459371f, 0.04124244f, 0.03755167f, 0.03366110f,
+	0.02970581f, 0.02580886f, 0.02207549f, 0.01858942f,
+	0.01541117f, 0.01257823f, 0.01010689f, 0.00799521f,
+};
+
+/* Derotate `iq[0..nsamp-1]` by `-cfo_rad` and apply a zero-phase-delay real-symmetric Kaiser
+ * pre-discriminator LPF matched to 1 Mbps (sps=8) or 250 kbps (sps=32). `out` must not alias `iq`. */
+int esb_demod_prefilter(const cf *iq, int nsamp, double cfo_rad, int sps, cf *out)
+{
+	enum { BLK = 512, MAX_HALF = 15 };
+	const float *h;
+	int half;
+
+	if (!iq || !out || iq == out || nsamp <= 0)
+		return 0;
+	if (sps == 8) {
+		h = lpf_1m_half;
+		half = 7;
+	} else if (sps == 32) {
+		h = lpf_250k_half;
+		half = 15;
+	} else {
+		return 0;
+	}
+
+	float dr[BLK + 2 * MAX_HALF];
+	float di[BLK + 2 * MAX_HALF];
+	const int do_rot = fabs(cfo_rad) > 1e-9;
+	const double sr = do_rot ? cos(-cfo_rad) : 1.0;
+	const double si = do_rot ? sin(-cfo_rad) : 0.0;
+
+	for (int base = 0; base < nsamp; base += BLK) {
+		int len = nsamp - base;
+
+		if (len > BLK)
+			len = BLK;
+		int k0 = base - half;
+		int k_lo = k0 < 0 ? 0 : k0;
+		int k_hi = base + len + half;
+
+		if (k_hi > nsamp)
+			k_hi = nsamp;
+		int lead = k_lo - k0;
+		int total_in = len + 2 * half;
+		int tail_start = k_hi - k0;
+
+		if (lead > 0) {
+			memset(dr, 0, (size_t)lead * sizeof(float));
+			memset(di, 0, (size_t)lead * sizeof(float));
+		}
+		if (tail_start < total_in) {
+			size_t rem = (size_t)(total_in - tail_start);
+
+			memset(dr + tail_start, 0, rem * sizeof(float));
+			memset(di + tail_start, 0, rem * sizeof(float));
+		}
+		if (!do_rot) {
+			for (int k = k_lo; k < k_hi; k++) {
+				int j = k - k0;
+
+				dr[j] = crealf(iq[k]);
+				di[j] = cimagf(iq[k]);
+			}
+		} else {
+			double ph = -cfo_rad * (double)k_lo;
+			double cr = cos(ph);
+			double ci = sin(ph);
+
+			for (int k = k_lo; k < k_hi; k++) {
+				int j = k - k0;
+				double xr = (double)crealf(iq[k]);
+				double xi = (double)cimagf(iq[k]);
+
+				dr[j] = (float)(xr * cr - xi * ci);
+				di[j] = (float)(xr * ci + xi * cr);
+				double ncr = cr * sr - ci * si;
+
+				ci = cr * si + ci * sr;
+				cr = ncr;
+			}
+		}
+
+		int i = 0;
+#if defined(__ARM_NEON)
+		float *outf = (float *)(void *)(out + base);
+
+		for (; i + 4 <= len; i += 4) {
+			int c = i + half;
+			float32x4_t ar = vmulq_n_f32(vld1q_f32(dr + c), h[0]);
+			float32x4_t ai = vmulq_n_f32(vld1q_f32(di + c), h[0]);
+
+			for (int k = 1; k <= half; k++) {
+				float32x4_t vr = vaddq_f32(vld1q_f32(dr + c - k), vld1q_f32(dr + c + k));
+				float32x4_t vi = vaddq_f32(vld1q_f32(di + c - k), vld1q_f32(di + c + k));
+
+				ar = vmlaq_n_f32(ar, vr, h[k]);
+				ai = vmlaq_n_f32(ai, vi, h[k]);
+			}
+			float32x4x2_t res = { .val = { ar, ai } };
+
+			vst2q_f32(outf + 2 * i, res);
+		}
+#endif
+		for (; i < len; i++) {
+			int c = i + half;
+			float ar = h[0] * dr[c];
+			float ai = h[0] * di[c];
+
+			for (int k = 1; k <= half; k++) {
+				ar += h[k] * (dr[c - k] + dr[c + k]);
+				ai += h[k] * (di[c - k] + di[c + k]);
+			}
+			out[base + i] = ar + ai * I;
+		}
+	}
+	return nsamp;
+}
 
 /* Fast rational atan2f approximation (max error < 0.005 rad = 0.28 deg, ~8x faster than libm). */
 static inline float fast_atan2f(float y, float x)
@@ -282,8 +431,14 @@ static void seg_push_or_merge(const float *freq, const float *pwr, int rs, int r
 		segs[(*n_segs)++] = cur;
 	} else if (max_segs > 0) {
 		struct esb_demod_seg *prev = &segs[max_segs - 1];
+		double w0 = (double)(prev->last - prev->first) * (double)prev->mean_pwr;
+		double w1 = (double)(cur.last - cur.first) * (double)cur.mean_pwr;
 
 		prev->last = cur.last;
+		if (w0 + w1 > 0.0)
+			prev->mean_freq = (prev->mean_freq * w0 + cur.mean_freq * w1) / (w0 + w1);
+		if (cur.mean_pwr > prev->mean_pwr)
+			prev->mean_pwr = cur.mean_pwr;
 		if (cur.p_thr < prev->p_thr)
 			prev->p_thr = cur.p_thr;
 	}
@@ -328,12 +483,15 @@ int esb_demod_segments(const float *freq, const float *pwr, int nf, float noise_
 	}
 	if (p_min > p_max)
 		p_min = p_max;
-	if (noise_floor > 0.0f && noise_floor < p_min)
-		p_min = noise_floor;
+	/* Keep quiet-block detection anchored to the measured DDC p_min (in wideband DDC power
+	 * units) so a narrower FFT-bin noise_floor cannot pull q_thr below true DDC thermal noise
+	 * and turn inter-packet silence gaps into spurious segments. */
 	float eff_floor = (noise_floor > 0.0f && p_min < noise_floor) ? p_min : noise_floor;
+	if (eff_floor <= 0.0f)
+		eff_floor = p_min;
 
 	int use_quiet = (p_max > 4.0f * p_min && p_max > 0.0f);
-	float q_thr = (p_min > 0.0f) ? (2.0f * p_min) : (1e-6f * p_max);
+	float q_thr = (p_min > 0.0f) ? (2.5f * p_min) : (1e-6f * p_max);
 	int n_segs = 0;
 	int in_run = 0, run_start = 0, last_act = 0, quiet_run = 0, run_from_step = 0;
 	double run_p_sum = 0.0;
@@ -420,8 +578,18 @@ static inline float interp_f(const float *arr, int n, float pos)
 	return arr[i] + f * (arr[i + 1] - arr[i]);
 }
 
-int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
-		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out)
+static inline float soft_llr_click_aware(float sym, float p_sym, float max_dev)
+{
+	if (sym > max_dev)
+		sym = max_dev;
+	else if (sym < -max_dev)
+		sym = -max_dev;
+	return sym * sqrtf(p_sym > 0.0f ? p_sym : 0.0f);
+}
+
+int esb_demod_slice_soft(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+			 int sps, double mean_freq, float p_thr, uint8_t *bits, float *llr,
+			 int max_bits, int *start_sample_out)
 {
 	if (!freq || !pwr || !bits || nf < sps || sps < 2 || sps > MAX_SPS || max_bits <= 0)
 		return 0;
@@ -494,15 +662,23 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 
 	if (start_sample_out)
 		*start_sample_out = s0;
-	/* Slice [s0, hi) with Gardner zero-crossing timing recovery so continuous multi-packet
-	 * bursts stay locked across crystal ppm drift and non-integer inter-packet turnarounds. */
+	/* Slice [s0, hi) with full-symbol Gaussian matched filter + Gardner zero-crossing timing
+	 * recovery so continuous multi-packet bursts stay locked across crystal ppm drift and
+	 * non-integer inter-packet turnarounds. */
 	if (sps == 4) {
 		while (pos + 4.0f <= fhi && nbits < max_bits) {
 			int i = (int)pos;
 			float f = pos - (float)i;
-			float f1 = freq[i + 1], f2 = freq[i + 2], f3 = freq[i + 3];
-			float sym = 0.5f * ((f1 + f2) + f * (f3 - f1)) - mf;
+			float f0 = freq[i], f1 = freq[i + 1], f2 = freq[i + 2], f3 = freq[i + 3];
+			float f4 = (i + 4 < nf) ? freq[i + 4] : f3;
+			float sym = 0.15f * (1.0f - f) * f0 + (0.35f - 0.20f * f) * f1 +
+				    0.35f * f2 + (0.15f + 0.20f * f) * f3 + 0.15f * f * f4 - mf;
 
+			if (llr) {
+				float p_sym = 0.25f * (pwr[i] + pwr[i + 1] + pwr[i + 2] + pwr[i + 3]);
+
+				llr[nbits] = soft_llr_click_aware(sym, p_sym, 0.45f);
+			}
 			bits[nbits++] = sym > 0.0f ? 1u : 0u;
 			if (have_prev && i > 0) {
 				int mi = f >= 0.5f ? i : i - 1;
@@ -540,29 +716,39 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 	}
 	while (pos + fsps <= fhi && nbits < max_bits) {
 		float sym;
+		int i0 = (int)(pos + 0.5f);
 
+		if (i0 < 0)
+			i0 = 0;
+		if (i0 + sps > nf)
+			break;
 		if (sps == 8) {
-			int i0 = (int)(pos + 0.5f);
-
-			if (i0 < 0)
-				i0 = 0;
-			if (i0 + 8 > nf)
-				break;
-			sym = 0.25f * (freq[i0 + 2] + freq[i0 + 3] + freq[i0 + 4] + freq[i0 + 5]) - mf;
-		} else {
-			int i0 = (int)(pos + 0.5f);
 			float d = 0.0f;
 
-			if (i0 < 0)
-				i0 = 0;
-			if (i0 + sps > nf)
-				break;
+			for (int j = 0; j < 8; j++)
+				d += gmf_1m[j] * freq[i0 + j];
+			sym = d - mf;
+		} else if (sps == 32) {
+			float d = 0.0f;
+
+			for (int j = 0; j < 32; j++)
+				d += gmf_250k[j] * freq[i0 + j];
+			sym = d - mf;
+		} else {
+			float d = 0.0f;
 			int j0 = sps >> 2;
 			int j1 = sps - j0;
 
 			for (int j = j0; j < j1; j++)
 				d += freq[i0 + j];
 			sym = d / (float)(j1 - j0) - mf;
+		}
+		if (llr) {
+			float ps = 0.0f;
+
+			for (int j = 0; j < sps; j++)
+				ps += pwr[i0 + j];
+			llr[nbits] = soft_llr_click_aware(sym, ps / fsps, 0.25f);
 		}
 		bits[nbits++] = sym > 0.0f ? 1u : 0u;
 
@@ -595,6 +781,13 @@ int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, 
 		pos += fsps;
 	}
 	return nbits;
+}
+
+int esb_demod_slice(const float *freq, const float *pwr, int nf, int act_first, int act_last,
+		    int sps, double mean_freq, float p_thr, uint8_t *bits, int max_bits, int *start_sample_out)
+{
+	return esb_demod_slice_soft(freq, pwr, nf, act_first, act_last, sps, mean_freq, p_thr,
+				    bits, NULL, max_bits, start_sample_out);
 }
 
 int esb_demod_into(const cf *iq, int nsamp, int sps, float *freq, float *pwr,

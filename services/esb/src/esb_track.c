@@ -404,6 +404,49 @@ int esb_track_prefers_legacy(struct esb_tracker *t, const uint8_t *addr, int add
 	return has_leg && !has_ext9;
 }
 
+int esb_track_snapshot_known(struct esb_tracker *t, int rate_bps,
+			     struct esb_known_addr *out, int max_out)
+{
+	int n = 0;
+
+	if (!t || !out || max_out <= 0)
+		return 0;
+	pthread_mutex_lock(&t->lock);
+	for (int ci = 0; ci < t->n_conf && n < max_out; ci++) {
+		const struct esb_device *e = &t->devs[t->conf_list[ci]];
+
+		if (!e->used || !e->confirmed || e->rate_bps != rate_bps)
+			continue;
+		if (e->crc_len != 2 || e->addr_len < 4 || e->addr_len > ESB_ADDR_MAX)
+			continue;
+		if (e->kind != ESB_ENHANCED && e->kind != ESB_EXT9 && e->kind != ESB_LEGACY)
+			continue;
+
+		struct esb_known_addr *ka = &out[n++];
+
+		memset(ka, 0, sizeof(*ka));
+		memcpy(ka->addr, e->addr, (size_t)e->addr_len);
+		ka->addr_len = e->addr_len;
+		ka->kind = e->kind;
+		if (e->kind == ESB_EXT9) {
+			ka->payload_len = ESB_PAYLOAD_MAX;
+		} else {
+			int best_pl = -1;
+			uint16_t best_hits = 0;
+
+			for (int pl = 0; pl <= ESB_PAYLOAD_MAX; pl++) {
+				if (e->plen_hits[pl] > best_hits) {
+					best_hits = e->plen_hits[pl];
+					best_pl = pl;
+				}
+			}
+			ka->payload_len = best_pl;
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+	return n;
+}
+
 void esb_track_expire(struct esb_tracker *t, uint64_t now_ns)
 {
 	if (!t)
@@ -541,6 +584,10 @@ int esb_packet_json(const struct esb_packet *p, const struct esb_rx_meta *m, int
 	if (m->has_fix)
 		esb_sb_printf(&sb, ",\"rx_gps\":{\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.1f}",
 			      m->fix.lat, m->fix.lon, m->fix.alt_m);
+	if (p->repaired > 0)
+		esb_sb_printf(&sb, ",\"repaired\":%d", p->repaired);
+	if (p->preamble_rescued)
+		esb_sb_puts(&sb, ",\"preamble_rescued\":true");
 	if (include_payload && p->payload_len > 0) {
 		esb_sb_puts(&sb, ",\"payload\":");
 		sb_put_hex(&sb, p->payload, p->payload_len);

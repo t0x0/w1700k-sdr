@@ -106,6 +106,9 @@ void thermal_eco_tick(struct thermal_state *st, int radio_active, int job_active
 		      const char *state_file, const char *reset_bin, const char *radio_dev,
 		      uint64_t now_ms);
 
+/* Abort & reap any in-flight eco-idle `mt7996-download --reset` child (call before starting a radio service). */
+void thermal_abort_reset(struct thermal_state *st);
+
 /* Fail-safe shutdown: aborts any in-flight reset child, writes PWM 255 (100%) first,
  * and restores hardware auto mode (pwm1_enable) if originally active. */
 void thermal_shutdown(struct thermal_state *st, const char *hwmon_dir);

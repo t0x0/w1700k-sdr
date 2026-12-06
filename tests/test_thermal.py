@@ -121,10 +121,10 @@ class ThermalTest(unittest.TestCase):
             sc.chmod(0o755)
             scripts[name] = sc
 
-        # Mock mt7996-download --reset binary
+        # Mock binary literally named `mt7996-download` with brief sleep to test self-detection exclusion
         reset_log = tmp / 'reset.log'
-        reset_bin = tmp / 'mock-mt7996-download'
-        reset_bin.write_text(f'#!/bin/sh\necho "$*" >> "{reset_log}"\nexit 0\n')
+        reset_bin = tmp / 'mt7996-download'
+        reset_bin.write_text(f'#!/bin/sh\nsleep 0.25\necho "$*" >> "{reset_log}"\nexit 0\n')
         reset_bin.chmod(0o755)
 
         state_file = tmp / 'state.json'
@@ -219,12 +219,17 @@ class ThermalTest(unittest.TestCase):
             c, r = self._http(port, 'POST', '/api/thermal', {'profile': 'max'})
             self.assertEqual(c, 200)
             self.assertEqual(r['pwm_pct'], 100)
-            self.assertEqual(int((h0 / 'pwm1').read_text().strip()), 255)
+            self.assertEqual((h0 / 'pwm1').read_text().strip(), '255')
+
+            # Overwriting 255 -> 76 must cleanly truncate (zero trailing digits)
+            c, r = self._http(port, 'POST', '/api/thermal', {'profile': 'quiet'})
+            self.assertEqual(c, 200)
+            self.assertEqual((h0 / 'pwm1').read_text().strip(), '76')
 
             c, r = self._http(port, 'POST', '/api/thermal', {'profile': 'auto'})
             self.assertEqual(c, 200)
             self.assertEqual(r['pwm_pct'], 40)
-            self.assertEqual(int((h0 / 'pwm1').read_text().strip()), 102)
+            self.assertEqual((h0 / 'pwm1').read_text().strip(), '102')
 
             # 4. Emergency >= 75 C fail-safe override -> 100% PWM
             (h0 / 'temp1_input').write_text('76000\n')
@@ -267,7 +272,9 @@ class ThermalTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(int((h0 / 'pwm1').read_text().strip()), 102)
 
-            # 6. Opt-in eco-idle auto-sleep triggers mock mt7996-download --reset and clears on service start
+            # 6. Opt-in eco-idle auto-sleep triggers mock mt7996-download --reset (literally named
+            #    mt7996-download with 0.25s sleep), clears BOTH state.json & .warm, and clears on start
+            state_file.write_text('{"loaded":true}\n')
             warm_file.write_text('{"loaded":true}\n')
             c, r = self._http(port, 'POST', '/api/thermal', {'idle_sleep_s': 1})
             self.assertEqual(c, 200)
@@ -283,6 +290,8 @@ class ThermalTest(unittest.TestCase):
             self.assertTrue(reset_log.is_file())
             self.assertIn('/dev/fake-w1700k-sdr --reset', reset_log.read_text())
             self.assertFalse(warm_file.exists(), '.warm marker must be cleared after eco-idle reset')
+            self.assertFalse(state_file.exists(), 'stale state.json must be cleared after eco-idle reset')
+            self.assertIsNone(d6['radio'])
 
             # Starting any radio service immediately clears radio_eco_sleep
             c, _ = self._http(port, 'POST', '/api/action', {'service': 'sniffer', 'action': 'start'})

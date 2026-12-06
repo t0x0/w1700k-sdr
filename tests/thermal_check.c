@@ -249,6 +249,7 @@ static void test_eco_idle_state_machine(void)
 	write_str(reset_p, script);
 	assert(chmod(reset_p, 0755) == 0);
 	write_str(warm_p, "{\"loaded\":true}\n");
+	write_str(state_p, "{\"loaded\":true}\n");
 
 	struct thermal_state st;
 
@@ -282,12 +283,27 @@ static void test_eco_idle_state_machine(void)
 	assert(st.reset_active == 0);
 	assert(st.radio_eco_sleep == 1);
 	assert(access(warm_p, F_OK) != 0);
+	assert(access(state_p, F_OK) != 0);
 	assert(access(log_p, F_OK) == 0);
 
 	/* Active radio immediately clears radio_eco_sleep */
 	thermal_eco_tick(&st, 1, 0, state_p, reset_p, "/dev/fake-sdr", 35000u);
 	assert(st.radio_eco_sleep == 0);
 	assert(st.radio_loaded == 1);
+
+	/* Verify thermal_abort_reset() cleanly kills & reaps an in-flight reset child */
+	char slow_p[256];
+
+	snprintf(slow_p, sizeof(slow_p), "%s/slow-reset.sh", dir);
+	write_str(slow_p, "#!/bin/sh\nsleep 10\nexit 0\n");
+	assert(chmod(slow_p, 0755) == 0);
+	thermal_eco_tick(&st, 0, 0, state_p, slow_p, "/dev/fake-sdr", 40000u);
+	thermal_eco_tick(&st, 0, 0, state_p, slow_p, "/dev/fake-sdr", 46000u);
+	assert(st.reset_active == 1);
+	thermal_abort_reset(&st);
+	assert(st.reset_active == 0);
+	assert(st.reset_pid == -1);
+	unlink(slow_p);
 
 	unlink(log_p);
 	unlink(reset_p);

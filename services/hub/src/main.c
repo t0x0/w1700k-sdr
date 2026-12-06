@@ -598,7 +598,7 @@ static int pid_is_zombie(long pid)
 }
 
 /* Scan /proc once and populate `out_running[0..count-1]` for each daemon basename in `names`. */
-static void scan_running_procs(const char *const *names, int count, int *out_running)
+static void scan_running_procs_skip(const char *const *names, int count, int *out_running, pid_t skip_pid)
 {
 	for (int i = 0; i < count; i++)
 		out_running[i] = 0;
@@ -616,7 +616,8 @@ static void scan_running_procs(const char *const *names, int count, int *out_run
 		char *end = NULL;
 		long pid = strtol(de->d_name, &end, 10);
 
-		if (!end || *end != '\0' || pid <= 0 || (pid_t)pid == self)
+		if (!end || *end != '\0' || pid <= 0 || (pid_t)pid == self ||
+		    (skip_pid > 0 && (pid_t)pid == skip_pid))
 			continue;
 		char path[64], comm[64] = "", cmd[256] = "";
 		const char *cmd_base = NULL;
@@ -677,6 +678,11 @@ static void scan_running_procs(const char *const *names, int count, int *out_run
 		}
 	}
 	closedir(dir);
+}
+
+static void scan_running_procs(const char *const *names, int count, int *out_running)
+{
+	scan_running_procs_skip(names, count, out_running, (pid_t)-1);
 }
 
 /* Minimal structural JSON balance/string verifier so untrusted or truncated files can never
@@ -1299,7 +1305,9 @@ static int any_radio_service_active(const struct hub_server *h)
 	}
 	pnames[n++] = "mt7996-stream";
 	pnames[n++] = "mt7996-download";
-	scan_running_procs(pnames, n, prun);
+	pid_t skip = h->thermal.reset_active ? h->thermal.reset_pid : (pid_t)-1;
+
+	scan_running_procs_skip(pnames, n, prun, skip);
 	for (int i = 0; i < n; i++) {
 		if (prun[i])
 			return 1;
@@ -2427,6 +2435,7 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 
 	if (is_start && is_radio_service_idx(idx)) {
+		thermal_abort_reset(&h->thermal);
 		h->thermal.radio_eco_sleep = 0;
 		h->thermal.idle_since_ms = 0u;
 		h->thermal.radio_loaded = 1;
@@ -2718,6 +2727,7 @@ static void handle_handoff(struct hub_server *h, int cidx, const char *body)
 	}
 
 	if (is_radio_service_idx(idx)) {
+		thermal_abort_reset(&h->thermal);
 		h->thermal.radio_eco_sleep = 0;
 		h->thermal.idle_since_ms = 0u;
 		h->thermal.radio_loaded = 1;

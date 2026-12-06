@@ -124,7 +124,7 @@ static int read_int_file(const char *path, int *out)
 
 static int write_int_file(const char *path, int val)
 {
-	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
 
 	if (fd < 0)
 		return -1;
@@ -608,7 +608,7 @@ static int warm_file_exists(const char *state_file)
 	return access(warm, F_OK) == 0;
 }
 
-static void clear_warm_marker(const char *state_file)
+static void clear_radio_state_files(const char *state_file)
 {
 	char warm[PATH_MAX];
 
@@ -616,11 +616,12 @@ static void clear_warm_marker(const char *state_file)
 		return;
 	if (snprintf(warm, sizeof(warm), "%s.warm", state_file) < (int)sizeof(warm))
 		unlink(warm);
+	unlink(state_file);
 }
 
-static void abort_reset_child(struct thermal_state *st)
+void thermal_abort_reset(struct thermal_state *st)
 {
-	if (!st->reset_active)
+	if (!st || !st->reset_active)
 		return;
 	if (st->reset_pid > 0) {
 		kill(-st->reset_pid, SIGKILL);
@@ -649,14 +650,14 @@ void thermal_eco_tick(struct thermal_state *st, int radio_active, int job_active
 			st->reset_pid = -1;
 			st->reset_active = 0;
 			if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && !radio_active) {
-				clear_warm_marker(state_file);
+				clear_radio_state_files(state_file);
 				st->radio_eco_sleep = 1;
 				st->radio_loaded = 0;
 			} else {
 				st->next_reset_ms = now_ms + THERMAL_RESET_RETRY_MS;
 			}
 		} else if (now_ms >= st->reset_deadline_ms) {
-			abort_reset_child(st);
+			thermal_abort_reset(st);
 			st->next_reset_ms = now_ms + THERMAL_RESET_RETRY_MS;
 		}
 		if (radio_active) {
@@ -740,7 +741,7 @@ void thermal_shutdown(struct thermal_state *st, const char *hwmon_dir)
 {
 	if (!st)
 		return;
-	abort_reset_child(st);
+	thermal_abort_reset(st);
 
 	if (!st->pwm_touched)
 		return;

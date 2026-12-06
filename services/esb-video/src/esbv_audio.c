@@ -531,6 +531,18 @@ static struct audio_stream *get_or_create_stream_locked(struct esbv_audio_mgr *m
 	if (st)
 		return st;
 
+	/* Allocate before mutating m->count or evicting an existing LRU slot */
+	st = calloc(1, sizeof(*st));
+	if (!st)
+		return NULL;
+	snprintf(st->id, sizeof(st->id), "%s", id);
+	snprintf(st->source_kind, sizeof(st->source_kind), "%s", kind);
+	st->codec_guess = ESBV_CODEC_IMA_ADPCM;
+	st->sample_rate_hz = ESBV_AUDIO_DEFAULT_RATE;
+	st->rms_db = -96.0;
+	st->first_seen_ms = now_ms;
+	st->last_seen_ms = now_ms;
+
 	int slot = -1;
 
 	if (m->count < ESBV_AUDIO_MAX_STREAMS) {
@@ -544,20 +556,9 @@ static struct audio_stream *get_or_create_stream_locked(struct esbv_audio_mgr *m
 				oldest = i;
 		}
 		free(m->streams[oldest]);
-		m->streams[oldest] = NULL;
 		slot = oldest;
 	}
 
-	st = calloc(1, sizeof(*st));
-	if (!st)
-		return NULL;
-	snprintf(st->id, sizeof(st->id), "%s", id);
-	snprintf(st->source_kind, sizeof(st->source_kind), "%s", kind);
-	st->codec_guess = ESBV_CODEC_IMA_ADPCM;
-	st->sample_rate_hz = ESBV_AUDIO_DEFAULT_RATE;
-	st->rms_db = -96.0;
-	st->first_seen_ms = now_ms;
-	st->last_seen_ms = now_ms;
 	m->streams[slot] = st;
 	return st;
 }

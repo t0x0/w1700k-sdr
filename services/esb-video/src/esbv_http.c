@@ -1477,9 +1477,13 @@ static void handle_request(struct esbv_server *s, int idx)
 
 		if (query_get(query, "since", since_s, sizeof(since_s)) && since_s[0]) {
 			char *end = NULL;
-			unsigned long long v = strtoull(since_s, &end, 10);
 
-			if (!end || *end != '\0') {
+			errno = 0;
+			unsigned long long v = isdigit((unsigned char)since_s[0])
+					       ? strtoull(since_s, &end, 10) : 0;
+
+			if (!isdigit((unsigned char)since_s[0]) || errno == ERANGE ||
+			    !end || *end != '\0') {
 				reply_or_close(s, idx, 400, "Bad Request",
 					       "application/json; charset=utf-8",
 					       "{\"error\":\"invalid since sequence\"}\n", 35);

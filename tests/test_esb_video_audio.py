@@ -430,6 +430,8 @@ class EsbVideoAudioE2ETest(unittest.TestCase):
                     (f'{base}/api/audio/pcm?stream={q_u}&rate=999999', 400),
                     (f'{base}/api/audio/pcm?stream={q_u}&hdr_skip=99', 400),
                     (f'{base}/api/audio/pcm?stream={q_u}&since=abc', 400),
+                    (f'{base}/api/audio/pcm?stream={q_u}&since=-1', 400),
+                    (f'{base}/api/audio/pcm?stream={q_u}&since=999999999999999999999999999', 400),
                     (f'{base}/api/audio/pcm?stream={q_u}&format=wav&live=1', 400),
                 ):
                     code, _, _ = http_req(bad_url)

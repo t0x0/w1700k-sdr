@@ -338,7 +338,7 @@ static int radio_bring_up_multiband(const struct radio_io *io, const struct rada
 	return 0;
 }
 
-static void stream_stop(struct device *d, const struct radio_io *io, uint32_t req)
+static int stream_stop(struct device *d, const struct radio_io *io, uint32_t req)
 {
 	struct radio_err err;
 	uint32_t res;
@@ -348,8 +348,16 @@ static void stream_stop(struct device *d, const struct radio_io *io, uint32_t re
 		usleep(10000);
 	}
 	pthread_join(d->pump, NULL);
-	for (int waited = 0; waited < 4000 && radio_acked(io, req, &res, &err) == 0; waited += 100)
+	for (int waited = 0; waited < 4000; waited += 100) {
+		int arc = radio_acked(io, req, &res, &err);
+
+		if (arc == 1)
+			return 1;
+		if (arc < 0)
+			return 0;
 		usleep(100000);
+	}
+	return 0;
 }
 
 static int stream_start(struct device *d, const struct radio_io *io, int dual_rx,
@@ -1272,8 +1280,8 @@ static int run_live_session(struct app_ctx *app)
 		pthread_join(app->dsp_thr, NULL);
 		app->dsp_started = 0;
 	}
-	if (streaming)
-		stream_stop(d, &io, stream_req);
+	if (streaming && !stream_stop(d, &io, stream_req))
+		radio_healthy = 0;
 	radar_csi_free(app->csi);
 	app->csi = NULL;
 	{

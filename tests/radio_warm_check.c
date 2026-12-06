@@ -285,6 +285,8 @@ int main(void)
 
 	/* (a1) Healthy matching SHA + WM magic via state.json (busy: null) -> warm path taken. */
 	wm_reset_warm(m);
+	*wm_at(m, MT7996_PROBE_OCC_PERIOD) = 123u;
+	*wm_at(m, MT7996_PROBE_MACMON_ENABLE) = 3u;
 	snprintf(state_json, sizeof(state_json),
 		 "{\"boot_id\":\"00000000-1111-2222-3333-444444444444\",\"loaded\":true,"
 		 "\"firmware_sha256\":\"%s\",\"tx\":false,\"session\":\"sniffer\",\"busy\":null}",
@@ -293,6 +295,8 @@ int main(void)
 	assert(bring_up_with_fallback(m, &plan, &opts, eeprom, &winfo) == 0);
 	assert(winfo.used_warm == 1);
 	assert(winfo.reason == RADIO_WARM_OK);
+	assert(*wm_at(m, MT7996_PROBE_OCC_PERIOD) == 0u);
+	assert(*wm_at(m, MT7996_PROBE_MACMON_ENABLE) == 0u);
 	assert(m->cold_loads == 0);
 	assert(m->bringup_calls == 0);
 	assert(m->rate_calls == 3);
@@ -303,7 +307,7 @@ int main(void)
 	assert(m->gain_calls == 1);
 	assert(m->locks_calls == 1);
 
-	/* (a2) Healthy clean-stop companion warm file (after prior service unlinked state.json). */
+	/* (a2) Healthy clean-stop companion warm file (after prior service unlinked state.json) is single-use. */
 	wm_reset_warm(m);
 	unlink(state_path);
 	{
@@ -317,9 +321,22 @@ int main(void)
 	assert(winfo.used_warm == 1);
 	assert(m->cold_loads == 0);
 	assert(m->bringup_calls == 0);
+	assert(access(warm_path, F_OK) != 0);
+	/* Second attempt without a fresh clean stop must fall back cold (single-use consumption). */
+	wm_reset_warm(m);
+	assert(bring_up_with_fallback(m, &plan, &opts, eeprom, &winfo) == 0);
+	assert(winfo.used_warm == 0);
+	assert(winfo.reason == RADIO_WARM_NO_STATE);
+	assert(m->cold_loads == 1);
 
 	/* (a3) Multi-band warm handoff selecting band 1 (droneid / radar / sdr). */
 	wm_reset_warm(m);
+	{
+		struct radio_warm_opts prev = opts;
+		prev.session = "sniffer";
+		assert(radio_warm_mark(&prev, 1) == 0);
+	}
+	assert(access(warm_path, F_OK) == 0);
 	{
 		const struct radio_io io = { .ctl = mock_ctl, .nap = mock_nap, .ctx = m };
 		struct radio_err err = { "" };
@@ -337,6 +354,7 @@ int main(void)
 
 		assert(radio_try_warm_multi(&io, &mp, &opts, &winfo, &err) == 0);
 		assert(winfo.used_warm == 1);
+		assert(access(warm_path, F_OK) != 0);
 		assert((*wm_at(m, WM_STATUS + WM_RADIO_STATE) & RADIO_STATE_SELECTED(1)) != 0);
 		assert(m->bringup_calls == 0);
 	}

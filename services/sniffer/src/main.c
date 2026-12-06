@@ -1063,7 +1063,7 @@ static void *pump_main(void *arg)
 	return NULL;
 }
 
-static void stream_stop(struct device *d, const struct radio_io *io, uint32_t req);
+static int stream_stop(struct device *d, const struct radio_io *io, uint32_t req);
 
 static int stream_start(struct device *d, const struct radio_io *io, uint32_t *req, struct radio_err *err)
 {
@@ -1116,7 +1116,7 @@ static int stream_start(struct device *d, const struct radio_io *io, uint32_t *r
 }
 
 /* Stop the pump (it tells the producer), then wait for our WM to acknowledge the stream. */
-static void stream_stop(struct device *d, const struct radio_io *io, uint32_t req)
+static int stream_stop(struct device *d, const struct radio_io *io, uint32_t req)
 {
 	struct radio_err err;
 	uint32_t res;
@@ -1128,8 +1128,16 @@ static void stream_stop(struct device *d, const struct radio_io *io, uint32_t re
 		usleep(10000);
 	}
 	pthread_join(d->pump, NULL);
-	for (int waited = 0; waited < 6000 && radio_acked(io, req, &res, &err) == 0; waited += 100)
+	for (int waited = 0; waited < 6000; waited += 100) {
+		int arc = radio_acked(io, req, &res, &err);
+
+		if (arc == 1)
+			return 1;
+		if (arc < 0)
+			return 0;
 		usleep(100000);
+	}
+	return 0;
 }
 
 /* A file written anew beside `path`, to take its place once it is whole (file_done): whoever
@@ -1462,7 +1470,8 @@ static int session(const struct options *o, struct device *d, struct sink *sink,
 		mm = NULL;
 		locator_stream(NULL);
 		sniff_stop(s);
-		stream_stop(d, &io, req);
+		if (!stream_stop(d, &io, req))
+			radio_healthy = 0;
 		streaming = 0;
 		if (stopping) {
 			again = 0;
@@ -1483,7 +1492,8 @@ static int session(const struct options *o, struct device *d, struct sink *sink,
 		mm = NULL;
 		locator_stream(NULL);
 		sniff_stop(s);
-		stream_stop(d, &io, req);
+		if (!stream_stop(d, &io, req))
+			radio_healthy = 0;
 	}
 	pthread_mutex_destroy(&rf_lock);
 	sniff_free(s);

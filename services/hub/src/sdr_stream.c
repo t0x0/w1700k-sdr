@@ -917,6 +917,9 @@ static int run_session(const struct sdr_opts *o)
 				locked[2] = (winfo.locks[2] & 3u) == 0;
 				warm_ok = 1;
 			}
+		} else {
+			winfo.reason = RADIO_WARM_ACQUIRE_FAIL;
+			snprintf(winfo.detail, sizeof(winfo.detail), "device open/info failed");
 		}
 		if (!warm_ok && fd >= 0) {
 			close(fd);
@@ -1132,10 +1135,14 @@ static int run_session(const struct sdr_opts *o)
 	int acked = 0;
 
 	for (int w = 0; w < 6000; w += 100) {
-		if (radio_acked(&io, sreq, &sres, &rerr) != 0) {
+		int arc = radio_acked(&io, sreq, &sres, &rerr);
+
+		if (arc == 1) {
 			acked = 1;
 			break;
 		}
+		if (arc < 0)
+			break;
 		usleep(100000);
 	}
 	close(fd);

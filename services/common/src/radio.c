@@ -686,8 +686,9 @@ RADIO_SMALL
 int radio_warm_probe_wm(const struct radio_io *io, uint32_t required_band_mask, struct radio_warm_info *info,
 			struct radio_err *err)
 {
+	static const uint32_t idle_a[2] = { MT7996_PROBE_OCC_PERIOD, MT7996_PROBE_MACMON_ENABLE };
+	static const uint32_t idle_v[2] = { 0u, 0u };
 	uint32_t st[WM_STATUS_WORDS], ctl_st[2], first_beat;
-	uint32_t occ_a = MT7996_PROBE_OCC_PERIOD, occ_v = 0;
 
 	if (!io || !io->ctl || !io->nap || radio_status(io, st, err))
 		return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM probe read failed");
@@ -723,8 +724,8 @@ int radio_warm_probe_wm(const struct radio_io *io, uint32_t required_band_mask, 
 			return warm_fail(info, RADIO_WARM_WM_MAGIC_FAIL, err, "WM heartbeat stalled");
 		io->nap(io->ctx, POLL_MS);
 	}
-	if (wr(io, &occ_a, &occ_v, 1, err))
-		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "OCC clear failed");
+	if (wr(io, idle_a, idle_v, 2, err))
+		return warm_fail(info, RADIO_WARM_FAST_RECFG_FAIL, err, "idle clear failed");
 	return 0;
 }
 
@@ -782,6 +783,9 @@ int radio_try_warm_multi(const struct radio_io *io, const struct radio_multi_pla
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (radio_warm_check_state(opts, NULL, out) != 0)
 		return -1;
+	/* Consume the warm marker immediately so a crash or unguarded early exit can never
+	 * leave a stale clean_stop marker for a later service. */
+	radio_warm_invalidate(opts);
 	if (opts && opts->acquire_host && opts->acquire_host(opts->hook_ctx) != 0)
 		return warm_fail(out, RADIO_WARM_ACQUIRE_FAIL, err, "acquire_host failed");
 	if (radio_warm_probe_wm(io, plan ? plan->band_mask : 0u, out, err) != 0)

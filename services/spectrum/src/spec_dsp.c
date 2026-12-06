@@ -507,15 +507,35 @@ static int cmp_float(const void *a, const void *b)
 }
 
 void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins, uint32_t fft_n,
-			   int perf, const float *band_db, float *sorted, float *filled,
+			   int perf, const float *band_db, const float *cal_off,
+			   float cal_min_off, float cal_max_off,
+			   float *sorted, float *filled,
 			   uint64_t seq, uint64_t ts_ms, float sweep_ms, struct spec_frame *out)
 {
 	uint32_t n = out_bins;
-	float peak = SPEC_MIN_DB;
+	float min_db = SPEC_MIN_DB;
+	float step_db = SPEC_STEP_DB;
+	uint32_t max_q = SPEC_MAX_Q;
+	float max_db = 0.0f;
+
+	if (cal_off) {
+		float span_off = cal_max_off - cal_min_off;
+
+		max_q = 255u;
+		if (span_off <= 7.5f) {
+			step_db = SPEC_STEP_DB;
+			min_db = floorf((SPEC_MIN_DB + cal_min_off) * 2.0f) * 0.5f;
+		} else {
+			step_db = 1.0f;
+			min_db = floorf(SPEC_MIN_DB + cal_min_off);
+		}
+		max_db = min_db + (float)max_q * step_db;
+	}
+	float peak = min_db;
 
 	if (n > SPEC_MAX_BINS)
 		n = SPEC_MAX_BINS;
-	/* Fill any sparse gap bin from nearest valid neighbor so no holes appear. */
+	/* Fill any sparse gap bin from nearest valid neighbor while still in dBFS. */
 	for (uint32_t i = 0; i < n; i++)
 		filled[i] = band_db[i];
 	for (uint32_t i = 0; i < n; i++) {
@@ -540,20 +560,28 @@ void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins,
 			v = SPEC_MIN_DB;
 		else if (v > 0.0f)
 			v = 0.0f;
+		if (cal_off) {
+			v += cal_off[i];
+			if (v < min_db)
+				v = min_db;
+			else if (v > max_db)
+				v = max_db;
+		}
+		filled[i] = v;
 		sorted[i] = v;
 		if (v > peak)
 			peak = v;
-		int q = (int)lrintf((v - SPEC_MIN_DB) / SPEC_STEP_DB);
+		int q = (int)lrintf((v - min_db) / step_db);
 
 		if (q < 0)
 			q = 0;
-		else if (q > (int)SPEC_MAX_Q)
-			q = (int)SPEC_MAX_Q;
+		else if (q > (int)max_q)
+			q = (int)max_q;
 		out->q[i] = (uint8_t)q;
 	}
 	qsort(sorted, n, sizeof(float), cmp_float);
 	/* 15th percentile as robust noise floor (mirrors occ.c's 1/8th lowest bin). */
-	float floor_db = n ? sorted[n / 7u] : SPEC_MIN_DB;
+	float floor_db = n ? sorted[n / 7u] : min_db;
 	uint32_t busy = 0;
 	float thr = floor_db + 6.0f;
 
@@ -569,6 +597,9 @@ void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins,
 	out->bins = n;
 	out->fft_n = fft_n;
 	out->perf = perf;
+	out->min_db = min_db;
+	out->step_db = step_db;
+	out->calibrated = cal_off != NULL ? 1 : 0;
 	out->peak_db = peak;
 	out->floor_db = floor_db;
 	out->occ_pct = n ? (100.0f * (float)busy / (float)n) : 0.0f;
@@ -577,8 +608,9 @@ void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins,
 
 void spec_dsp_finalize(struct spec_dsp *d, const struct spec_band_plan *plan,
 		       uint32_t out_bins, uint32_t fft_n, int perf, const float *band_db,
+		       const float *cal_off, float cal_min_off, float cal_max_off,
 		       uint64_t seq, uint64_t ts_ms, float sweep_ms, struct spec_frame *out)
 {
-	spec_dsp_finalize_buf(plan, out_bins, fft_n, perf, band_db,
+	spec_dsp_finalize_buf(plan, out_bins, fft_n, perf, band_db, cal_off, cal_min_off, cal_max_off,
 			      d->sorted, d->filled, seq, ts_ms, sweep_ms, out);
 }

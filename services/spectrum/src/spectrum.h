@@ -78,7 +78,10 @@ struct spec_frame {
 	uint32_t bins;
 	uint32_t fft_n;
 	int perf;
-	uint8_t q[SPEC_MAX_BINS]; /* dBFS = SPEC_MIN_DB + SPEC_STEP_DB * q[i] */
+	uint8_t q[SPEC_MAX_BINS]; /* dB = min_db + step_db * q[i] */
+	float min_db;
+	float step_db;
+	int calibrated;           /* 1 = calibrated dBm, 0 = raw dBFS */
 	float peak_db;
 	float floor_db;
 	float occ_pct;            /* % of bins > floor_db + 6 dB */
@@ -137,13 +140,17 @@ void spec_dsp_stitch_step(const struct spec_band_plan *plan, const struct spec_s
 			  uint32_t fft_n, uint32_t out_bins, const float *step_db, float *band_db);
 
 /* Finalize band_db[0..out_bins-1] into quantized spec_frame + peak/floor/occupancy stats
- * using caller-supplied scratch arrays (thread-safe across concurrent band workers). */
+ * using caller-supplied scratch arrays (thread-safe across concurrent band workers).
+ * If cal_off != NULL, applies per-bin dbfs_to_dbm offsets and marks frame calibrated (dBm). */
 void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins, uint32_t fft_n,
-			   int perf, const float *band_db, float *sorted_buf, float *filled_buf,
+			   int perf, const float *band_db, const float *cal_off,
+			   float cal_min_off, float cal_max_off,
+			   float *sorted_buf, float *filled_buf,
 			   uint64_t seq, uint64_t ts_ms, float sweep_ms, struct spec_frame *out);
 
 void spec_dsp_finalize(struct spec_dsp *d, const struct spec_band_plan *plan,
 		       uint32_t out_bins, uint32_t fft_n, int perf, const float *band_db,
+		       const float *cal_off, float cal_min_off, float cal_max_off,
 		       uint64_t seq, uint64_t ts_ms, float sweep_ms, struct spec_frame *out);
 
 /* ---- Capture backend (spec_capture.c) -------------------------------------------------------- */

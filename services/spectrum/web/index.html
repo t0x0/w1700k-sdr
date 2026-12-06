@@ -43,6 +43,8 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
   padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
   border: 1px solid var(--border); background: var(--panel2); font-family: var(--mono);
 }
+.pill.cal { border-color: #15803d; background: #0b2919; color: #86efac; }
+.pill.cal-warn { border-color: #92400e; background: #2a1806; color: #fcd34d; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .dot.warn { background: var(--warn); }
@@ -177,6 +179,7 @@ canvas.wf {
     <canvas id="legSwatch" class="swatch" width="96" height="10"></canvas>
     <span id="legMax">-15 dBFS</span>
   </div>
+  <span id="calPill" class="pill" title="Uncalibrated relative power (dBFS)">dBFS</span>
   <span class="pill"><span id="stDot" class="dot"></span><span id="stText">Connecting…</span></span>
   <span id="sweepPill" class="pill">-- ms</span>
 </header>
@@ -238,6 +241,7 @@ canvas.wf {
       <option value="-80,-15" selected>-80..-15 dB</option>
       <option value="-95,-20">-95..-20 dB</option>
       <option value="-105,-25">-105..-25 dB</option>
+      <option value="-120,-30">-120..-30 dB</option>
       <option value="auto">Auto</option>
     </select>
   </div>
@@ -332,10 +336,46 @@ canvas.wf {
   let state = {
     bands_mask: 1, perf: 1, fft_n: 256, rate_hz: 5, avg_blocks: 2, gain: 'agc', paused: false,
     showPeak: true, showCh: true, palette: 'sdrsharp',
-    minDb: -80, maxDb: -15, autoScale: false
+    minDb: -80, maxDb: -15, autoScale: false,
+    calibrated: false, cal_loaded: false, cal_path: '', unit: 'dBFS'
   };
   let perfDragging = false;
   let perfTimer = null;
+
+  function viewUnit(v) {
+    if (v && v.unit) return v.unit;
+    return state.calibrated ? 'dBm' : 'dBFS';
+  }
+
+  function updateLegendLabels() {
+    if (state.autoScale) {
+      $('legMin').textContent = 'Auto';
+      $('legMax').textContent = 'Auto';
+    } else {
+      const u = state.calibrated ? 'dBm' : 'dBFS';
+      $('legMin').textContent = state.minDb + ' ' + u;
+      $('legMax').textContent = state.maxDb + ' ' + u;
+    }
+  }
+
+  function renderCalUi() {
+    const p = $('calPill');
+    if (state.calibrated) {
+      p.textContent = 'dBm (cal)';
+      p.className = 'pill cal';
+      p.title = 'Calibrated absolute power (dBm)' + (state.cal_path ? (' · ' + state.cal_path) : '');
+    } else if (state.cal_loaded) {
+      p.textContent = 'dBFS (AGC)';
+      p.className = 'pill cal-warn';
+      p.title = 'Calibration profile loaded' + (state.cal_path ? (' (' + state.cal_path + ')') : '') +
+                ' · Select a manual LNA,LPF gain rung to display calibrated dBm';
+    } else {
+      p.textContent = 'dBFS';
+      p.className = 'pill';
+      p.title = 'Uncalibrated relative power (dBFS) · Install /etc/w1700k/cal.json or /run/w1700k-cal.json';
+    }
+    updateLegendLabels();
+  }
 
   function renderPerfUi(level, fftOverride) {
     const pm = PERF_META[level] || PERF_META[1];
@@ -525,7 +565,7 @@ canvas.wf {
     let dbTxt = '';
     if (v.cur) {
       const idx = Math.min(v.cur.length - 1, Math.floor(frac * v.cur.length));
-      dbTxt = ' · ' + v.cur[idx].toFixed(1) + ' dBFS';
+      dbTxt = ' · ' + v.cur[idx].toFixed(1) + ' ' + viewUnit(v);
     }
     $('handoffTitle').textContent = 'Inspect / Demodulate at ' + freqMhz.toFixed(1) + ' MHz';
     $('handoffMeta').textContent = plan.label + (ch ? (' · ' + ch) : '') + dbTxt;
@@ -616,6 +656,7 @@ canvas.wf {
       elMs: mMs.val,
       elCursor,
       cur: null, smooth: null, peak: null,
+      calibrated: false, unit: 'dBFS',
       hoverFrac: -1, selectedFrac: -1, lastFloor: -95, lastPeak: -30,
       lastOcc: 0, lastMs: 0, lastBins: m.bins, lastFft: 256,
       lastDomMs: 0, dirty: false
@@ -662,8 +703,8 @@ canvas.wf {
 
   function dbRangeFor(v) {
     if (state.autoScale && v.cur) {
-      const lo = Math.max(-120, Math.floor((v.lastFloor - 6) / 5) * 5);
-      const hi = Math.min(0, Math.max(lo + 30, Math.ceil((v.lastPeak + 10) / 5) * 5));
+      const lo = Math.max(-160, Math.floor((v.lastFloor - 6) / 5) * 5);
+      const hi = Math.min(40, Math.max(lo + 30, Math.ceil((v.lastPeak + 10) / 5) * 5));
       return [lo, hi];
     }
     return [state.minDb, state.maxDb];
@@ -673,17 +714,20 @@ canvas.wf {
     if (v.hoverFrac < 0) return;
     const f = v.meta.start + (v.meta.stop - v.meta.start) * v.hoverFrac;
     const ch = v.meta.labelOf(f);
-    let dbTxt = '-- dBFS';
+    const u = viewUnit(v);
+    const uDisp = v.calibrated ? 'dBm (cal)' : u;
+    let dbTxt = '-- ' + uDisp;
     if (v.cur) {
       const idx = Math.min(v.cur.length - 1, Math.floor(v.hoverFrac * v.cur.length));
-      dbTxt = v.cur[idx].toFixed(1) + ' dBFS';
+      dbTxt = v.cur[idx].toFixed(1) + ' ' + uDisp;
       if (state.showPeak && v.peak) dbTxt += ' (pk ' + v.peak[idx].toFixed(1) + ')';
     }
     v.elCursor.textContent = f.toFixed(1) + ' MHz · ' + dbTxt + (ch ? ' · ' + ch : '');
   }
 
   function ensureGrid(v, w, h, lo, hi) {
-    const key = w + ':' + h + ':' + lo + ':' + hi + ':' + (state.showCh ? 1 : 0);
+    const u = viewUnit(v);
+    const key = w + ':' + h + ':' + lo + ':' + hi + ':' + (state.showCh ? 1 : 0) + ':' + u;
     if (v.gridKey === key) return;
     v.gridKey = key;
     if (v.gridCv.width !== w) v.gridCv.width = w;
@@ -705,7 +749,7 @@ canvas.wf {
       const db = lo + (spanDb * g) / 4;
       const y = Math.round(yBase - Math.max(0, Math.min(spanDb, db - lo)) * yScale) + 0.5;
       ctx.moveTo(0, y); ctx.lineTo(w, y);
-      ctx.fillText(db.toFixed(0) + ' dB', 6, Math.max(11, y - 3));
+      ctx.fillText(db.toFixed(0) + ' ' + u, 6, Math.max(11, y - 3));
     }
     ctx.stroke();
 
@@ -869,8 +913,9 @@ canvas.wf {
         drawSpectrum(v);
         if (now - v.lastDomMs >= 200) {
           v.lastDomMs = now;
-          v.elPeak.textContent = v.lastPeak.toFixed(1) + ' dBFS';
-          v.elFloor.textContent = v.lastFloor.toFixed(1) + ' dBFS';
+          const u = viewUnit(v);
+          v.elPeak.textContent = v.lastPeak.toFixed(1) + ' ' + u;
+          v.elFloor.textContent = v.lastFloor.toFixed(1) + ' ' + u;
           v.elOcc.textContent = v.lastOcc.toFixed(0) + '%';
           if (v.elBins) v.elBins.textContent = String(v.lastBins);
           v.elMs.textContent = v.lastMs.toFixed(1) + ' ms';
@@ -911,6 +956,11 @@ canvas.wf {
     if (!n) return;
     const qb = v.qBuf;
     const minDb = f.min_db, stepDb = f.step_db;
+    const frameCal = !!f.calibrated;
+    const frameUnit = f.unit || (frameCal ? 'dBm' : 'dBFS');
+    const unitChanged = (v.calibrated !== frameCal || v.unit !== frameUnit);
+    v.calibrated = frameCal;
+    v.unit = frameUnit;
 
     if (v.wfCv.width !== n) {
       v.wfCv.width = n;
@@ -919,7 +969,7 @@ canvas.wf {
       v.wfRowImg = v.wfCtx.createImageData(n, 1);
       v.wfPending.length = 0;
     }
-    if (!v.cur || v.cur.length !== n) {
+    if (!v.cur || v.cur.length !== n || unitChanged) {
       v.cur = new Float32Array(n);
       v.smooth = new Float32Array(n);
       v.peak = new Float32Array(n);
@@ -927,6 +977,7 @@ canvas.wf {
         const db = minDb + qb[i] * stepDb;
         v.cur[i] = db; v.smooth[i] = db; v.peak[i] = db;
       }
+      if (unitChanged) v.gridKey = '';
     } else {
       const cur = v.cur, sm = v.smooth, pk = v.peak;
       for (let i = 0; i < n; i++) {
@@ -1014,6 +1065,26 @@ canvas.wf {
         $('btnPause').textContent = state.paused ? 'Resume' : 'Pause';
         syncBandCards();
       }
+      const prevCal = state.calibrated;
+      state.calibrated = !!s.calibrated;
+      state.cal_loaded = !!s.cal_loaded;
+      state.cal_path = s.cal_path || '';
+      state.unit = s.unit || (state.calibrated ? 'dBm' : 'dBFS');
+      renderCalUi();
+      const bandMap = Array.isArray(s.bands) ? Object.fromEntries(s.bands.map((b) => [b.band, b])) : {};
+      for (const v of views) {
+        const bm = bandMap[v.meta.band];
+        const bCal = bm && typeof bm.calibrated === 'boolean' ? bm.calibrated : state.calibrated;
+        const bUnit = bCal ? 'dBm' : 'dBFS';
+        if (prevCal !== state.calibrated || v.calibrated !== bCal) {
+          v.calibrated = bCal;
+          v.unit = bUnit;
+          v.gridKey = '';
+          v.peak = null;
+          v.smooth = null;
+          drawSpectrum(v);
+        }
+      }
       dot.className = 'dot ' + (s.state === 'sweeping' ? 'ok' : (s.state === 'paused' || s.state === 'idle' ? 'warn' : 'bad'));
       txt.textContent = (s.state || 'unknown').toUpperCase() + (s.demo ? ' (DEMO)' : '');
       if (s.stats && s.stats.avg_sweep_ms > 0) {
@@ -1088,12 +1159,11 @@ canvas.wf {
   $('selRange').addEventListener('change', (e) => {
     if (e.target.value === 'auto') {
       state.autoScale = true;
-      $('legMin').textContent = 'Auto'; $('legMax').textContent = 'Auto';
     } else {
       const [lo, hi] = e.target.value.split(',').map(Number);
       state.autoScale = false; state.minDb = lo; state.maxDb = hi;
-      $('legMin').textContent = lo + ' dBFS'; $('legMax').textContent = hi + ' dBFS';
     }
+    updateLegendLabels();
     views.forEach(drawSpectrum);
   });
   $('btnPeak').addEventListener('click', () => {

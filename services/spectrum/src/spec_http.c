@@ -275,17 +275,21 @@ void spec_http_broadcast_frame(struct spec_http *s, const struct spec_frame *f)
 
 	pthread_mutex_lock(&s->fmt_lock);
 	size_t total_json = 0, total_b64 = 0;
+	double min_db = f->step_db > 0.0f ? (double)f->min_db : (double)SPEC_MIN_DB;
+	double step_db = f->step_db > 0.0f ? (double)f->step_db : (double)SPEC_STEP_DB;
+	const char *cal_s = f->calibrated ? "true" : "false";
+	const char *unit_s = f->calibrated ? "dBm" : "dBFS";
 
 	if (want_b64) {
 		char *msg = s->frame_buf_b64;
 		int hlen = snprintf(msg, HTTP_FRAME_B64_CAP,
 				    "event: frame\ndata: {\"band\":%u,\"seq\":%llu,\"ts_ms\":%llu,"
 				    "\"start_mhz\":%.2f,\"stop_mhz\":%.2f,\"bins\":%u,\"fft_n\":%u,\"perf\":%d,"
-				    "\"min_db\":%.1f,\"step_db\":%.1f,"
+				    "\"min_db\":%.1f,\"step_db\":%.1f,\"calibrated\":%s,\"unit\":\"%s\","
 				    "\"peak_db\":%.1f,\"floor_db\":%.1f,\"occ_pct\":%.1f,\"sweep_ms\":%.1f,\"b64\":\"",
 				    f->band, (unsigned long long)f->seq, (unsigned long long)f->ts_ms,
 				    f->start_mhz, f->stop_mhz, f->bins, f->fft_n, f->perf,
-				    (double)SPEC_MIN_DB, (double)SPEC_STEP_DB,
+				    min_db, step_db, cal_s, unit_s,
 				    (double)f->peak_db, (double)f->floor_db, (double)f->occ_pct, (double)f->sweep_ms);
 		if (hlen > 0 && (size_t)hlen < HTTP_FRAME_B64_CAP - 32) {
 			size_t pos = (size_t)hlen;
@@ -303,11 +307,11 @@ void spec_http_broadcast_frame(struct spec_http *s, const struct spec_frame *f)
 		int hlen = snprintf(msg, HTTP_FRAME_MSG_CAP,
 				    "event: frame\ndata: {\"band\":%u,\"seq\":%llu,\"ts_ms\":%llu,"
 				    "\"start_mhz\":%.2f,\"stop_mhz\":%.2f,\"bins\":%u,\"fft_n\":%u,\"perf\":%d,"
-				    "\"min_db\":%.1f,\"step_db\":%.1f,"
+				    "\"min_db\":%.1f,\"step_db\":%.1f,\"calibrated\":%s,\"unit\":\"%s\","
 				    "\"peak_db\":%.1f,\"floor_db\":%.1f,\"occ_pct\":%.1f,\"sweep_ms\":%.1f,\"q\":[",
 				    f->band, (unsigned long long)f->seq, (unsigned long long)f->ts_ms,
 				    f->start_mhz, f->stop_mhz, f->bins, f->fft_n, f->perf,
-				    (double)SPEC_MIN_DB, (double)SPEC_STEP_DB,
+				    min_db, step_db, cal_s, unit_s,
 				    (double)f->peak_db, (double)f->floor_db, (double)f->occ_pct, (double)f->sweep_ms);
 		if (hlen > 0 && (size_t)hlen < HTTP_FRAME_MSG_CAP - 32) {
 			size_t pos = (size_t)hlen;

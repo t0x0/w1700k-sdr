@@ -55,6 +55,9 @@ arguments() {
 	printf '%s\n' --gain "${SPECTRUM_GAIN:-agc}" \
 		--load "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \
 		--status "$RUN/status.json" --state "$STATE"
+	if [ -n "${SPECTRUM_CAL:-}" ]; then
+		printf '%s\n' --cal "$SPECTRUM_CAL"
+	fi
 	if [ -n "${SPECTRUM_EXTRA:-}" ]; then
 		set -f
 		# shellcheck disable=SC2086

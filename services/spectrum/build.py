@@ -27,6 +27,7 @@ NAME = 'w1700k-specd'
 SOURCES = ('spec_dsp.c', 'spec_capture.c', 'spec_http.c', 'main.c')
 COMMON_SOURCES = (
     COMMON / 'src' / 'radio.c',
+    COMMON / 'src' / 'cal.c',
     COMMON / 'third_party' / 'kissfft' / 'kiss_fft.c',
 )
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',

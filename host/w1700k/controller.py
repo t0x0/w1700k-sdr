@@ -46,7 +46,7 @@ import sys
 import threading
 import time
 
-from . import config, firmware, occupancy, rf, wm
+from . import cal as cal_mod, config, firmware, occupancy, rf, wm
 from .config import local_link_for
 from dataclasses import replace
 
@@ -160,6 +160,7 @@ class Controller:
         self._busy_is_sniffer = False     # True when an on-unit sniffer daemon holds the radio
         self.busy = None
         self.error = None
+        self.cal = cal_mod.load_default_safe()
         self._reset()
         self.snapshot = self.state()
 
@@ -185,8 +186,22 @@ class Controller:
 
     # --- state ---
 
+    def cal_offset(self, band=None, freq_mhz=None, lna=None, lpf=None):
+        """dbfs_to_dbm offset (dB) for current or requested (band, freq_mhz, lna, lpf), or None."""
+        if not self.cal.calibrated:
+            return None
+        b = self.band if band is None else band
+        rfs = self.rf[b]
+        if lna is None or lpf is None:
+            if rfs.get('agc') or rfs.get('lna') is None or rfs.get('lpf') is None:
+                return None
+            lna, lpf = rfs['lna'], rfs['lpf']
+        f_mhz = (rfs['lo_hz'] / 1e6) if freq_mhz is None else freq_mhz
+        return self.cal.dbfs_to_dbm_offset(b, f_mhz, lna, lpf)
+
     def state(self):
         cfg, rfs = self.bands[self.band], self.rf[self.band]
+        cal_off = self.cal_offset()
         return {
             'busy': self.busy or self.busy_other,
             'radio': {'loaded': self.loaded, 'band': self.band, 'rf_band': cfg.rf_band, 'lo_hz': cfg.lo_hz,
@@ -198,6 +213,9 @@ class Controller:
                        'sample_rate': cfg.sample_rate, 'center_hz': rfs['lo_hz'], 'channels': self.channels},
             'rf': dict(rfs, lo_range_hz=list(self.lo_lock.get(self.band, LO_RANGE[self.band])),
                        filter_follows_rate=self.filter_follows_rate, relocks=self.relocks[self.band]),
+            'cal': {'calibrated': cal_off is not None, 'cal_loaded': self.cal.calibrated,
+                    'cal_path': self.cal.path, 'dbfs_to_dbm': cal_off,
+                    'unit': 'dBm' if cal_off is not None else 'dBFS'},
             'error': self.error,
         }
 

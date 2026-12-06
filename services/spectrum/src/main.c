@@ -3,7 +3,7 @@
  * w1700k-specd [--device DEV] [--listen ADDRESS] [--port N]
  *              [--bands 2g4|5g|6g|all|MASK] [--perf 1..7]
  *              [--rate 0|1..60] [--avg 1|2|4]
- *              [--gain agc|LNA,LPF] [--load COMMAND] [--eeprom FILE]
+ *              [--gain agc|LNA,LPF] [--cal FILE] [--load COMMAND] [--eeprom FILE]
  *              [--status FILE] [--state FILE] [--demo]
  *
  * On-unit multi-band spectrum analyzer & waterfall service with 7 performance
@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cal.h"
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
@@ -42,10 +43,22 @@ struct options {
 	const char *eeprom;
 	const char *status_path;
 	const char *state_path;
+	const char *cal_path;
 	int port;
 	int demo;
 	int cold;
+	int gain_explicit;
 	struct spec_config cfg;
+};
+
+struct spec_cal_cache {
+	int valid[SPEC_NUM_BANDS];
+	int exact[SPEC_NUM_BANDS];
+	uint32_t bins[SPEC_NUM_BANDS];
+	float min_off[SPEC_NUM_BANDS];
+	float max_off[SPEC_NUM_BANDS];
+	float mid_off[SPEC_NUM_BANDS];
+	float bin_off[SPEC_NUM_BANDS][SPEC_MAX_BINS];
 };
 
 struct device {
@@ -63,6 +76,8 @@ struct app_state {
 	struct spec_dsp *dsp;
 	struct spec_http *http;
 	struct pipe_ctx *pipe;
+	w1700k_cal_t cal;
+	struct spec_cal_cache *cal_cache;
 	pthread_mutex_t lock;
 	pthread_t sweep_thr;
 	int sweep_started;
@@ -294,6 +309,94 @@ static int bring_up_all_bands(struct app_state *app)
 	return 0;
 }
 
+/* ---- Calibration Table Cache (recomputed only on startup / gain / perf change) --------------- */
+
+static void spec_cal_cache_update_locked(struct app_state *app)
+{
+	struct spec_cal_cache *cc = app->cal_cache;
+
+	if (!cc)
+		return;
+	for (uint32_t b = 0; b < SPEC_NUM_BANDS; b++) {
+		cc->valid[b] = 0;
+		cc->exact[b] = 0;
+		cc->bins[b] = 0u;
+		cc->min_off[b] = 0.0f;
+		cc->max_off[b] = 0.0f;
+		cc->mid_off[b] = 0.0f;
+	}
+	if (!app->cal.calibrated || app->cfg.gain.agc)
+		return;
+	int lna = app->cfg.gain.lna;
+	int lpf = app->cfg.gain.lpf;
+
+	for (uint32_t b = 0; b < SPEC_NUM_BANDS; b++) {
+		const struct spec_band_plan *pl = spec_band_plan(b);
+		uint32_t nb = spec_band_out_bins(b, app->cfg.perf);
+
+		if (!pl || nb == 0u || nb > SPEC_MAX_BINS)
+			continue;
+		double mid_f = 0.5 * (pl->start_mhz + pl->stop_mhz);
+		double mid_off = 0.0;
+		int exact = 0;
+
+		if (w1700k_cal_lookup(&app->cal, (int)b, mid_f, lna, lpf, 1, &mid_off, &exact) != 0)
+			continue;
+		double span = pl->stop_mhz - pl->start_mhz;
+		float mn = 1e9f;
+		float mx = -1e9f;
+		int ok = 1;
+
+		for (uint32_t i = 0; i < nb; i++) {
+			double f_mhz = pl->start_mhz + ((double)i + 0.5) * span / (double)nb;
+			double off = 0.0;
+
+			if (w1700k_cal_lookup(&app->cal, (int)b, f_mhz, lna, lpf, 1, &off, NULL) != 0) {
+				ok = 0;
+				break;
+			}
+			float fo = (float)off;
+
+			cc->bin_off[b][i] = fo;
+			if (fo < mn)
+				mn = fo;
+			if (fo > mx)
+				mx = fo;
+		}
+		if (!ok)
+			continue;
+		cc->valid[b] = 1;
+		cc->exact[b] = exact;
+		cc->bins[b] = nb;
+		cc->min_off[b] = mn;
+		cc->max_off[b] = mx;
+		cc->mid_off[b] = (float)mid_off;
+	}
+}
+
+static void json_escape(const char *src, char *dst, size_t dst_cap)
+{
+	if (!dst || dst_cap == 0u)
+		return;
+	size_t o = 0u;
+
+	if (src) {
+		for (size_t i = 0u; src[i] && o + 2u < dst_cap; i++) {
+			unsigned char ch = (unsigned char)src[i];
+
+			if (ch == '"' || ch == '\\') {
+				dst[o++] = '\\';
+				dst[o++] = (char)ch;
+			} else if (ch >= 0x20u) {
+				dst[o++] = (char)ch;
+			} else {
+				dst[o++] = ' ';
+			}
+		}
+	}
+	dst[o] = '\0';
+}
+
 /* ---- Status / State JSON & Control API ------------------------------------------------------- */
 
 static int build_status_json(void *ctx, char *buf, size_t cap)
@@ -305,9 +408,22 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 	struct spec_config cfg = app->cfg;
 	struct spec_stats st = app->stats;
 	char state_str[32], err_str[256];
+	int cal_loaded = app->cal.calibrated;
+	char cal_path_raw[W1700K_CAL_PATH_MAX];
+	int bcal_valid[SPEC_NUM_BANDS] = { 0 };
+	int bcal_exact[SPEC_NUM_BANDS] = { 0 };
+	float bcal_mid[SPEC_NUM_BANDS] = { 0 };
 
 	snprintf(state_str, sizeof(state_str), "%s", app->state_str);
 	snprintf(err_str, sizeof(err_str), "%s", app->error_str);
+	snprintf(cal_path_raw, sizeof(cal_path_raw), "%s", app->cal.path);
+	if (app->cal_cache) {
+		for (uint32_t b = 0; b < SPEC_NUM_BANDS; b++) {
+			bcal_valid[b] = app->cal_cache->valid[b];
+			bcal_exact[b] = app->cal_cache->exact[b];
+			bcal_mid[b] = app->cal_cache->mid_off[b];
+		}
+	}
 	int have[SPEC_NUM_BANDS];
 	struct spec_frame lf[SPEC_NUM_BANDS];
 
@@ -318,6 +434,15 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 	}
 	pthread_mutex_unlock(&app->lock);
 
+	int calibrated = 0;
+
+	for (uint32_t b = 0; b < SPEC_NUM_BANDS; b++) {
+		if ((cfg.bands_mask & (1u << b)) && bcal_valid[b]) {
+			calibrated = 1;
+			break;
+		}
+	}
+
 	char gain_s[24];
 
 	if (cfg.gain.agc)
@@ -326,26 +451,16 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 		snprintf(gain_s, sizeof(gain_s), "%d,%d", cfg.gain.lna, cfg.gain.lpf);
 
 	char err_esc[256];
-	size_t eo = 0;
+	char cal_path_esc[W1700K_CAL_PATH_MAX * 2u];
 
-	for (size_t ei = 0; err_str[ei] && eo + 2 < sizeof(err_esc); ei++) {
-		unsigned char ch = (unsigned char)err_str[ei];
-
-		if (ch == '"' || ch == '\\') {
-			err_esc[eo++] = '\\';
-			err_esc[eo++] = (char)ch;
-		} else if (ch >= 0x20) {
-			err_esc[eo++] = (char)ch;
-		} else {
-			err_esc[eo++] = ' ';
-		}
-	}
-	err_esc[eo] = '\0';
+	json_escape(err_str, err_esc, sizeof(err_esc));
+	json_escape(cal_path_raw, cal_path_esc, sizeof(cal_path_esc));
 
 	const struct spec_perf_profile *prof = spec_perf_profile(cfg.perf);
 
 	int pos = snprintf(buf, cap,
 			   "{\"state\":\"%s\",\"demo\":%s,\"error\":\"%s\",\"viewers\":%d,"
+			   "\"calibrated\":%s,\"cal_loaded\":%s,\"cal_path\":\"%s\",\"unit\":\"%s\","
 			   "\"config\":{\"bands_mask\":%u,\"perf\":%d,\"perf_name\":\"%s\","
 			   "\"fft_n\":%u,\"overlap\":%s,\"workers\":%u,"
 			   "\"rate_hz\":%d,\"avg_blocks\":%d,"
@@ -353,6 +468,8 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 			   "\"stats\":{\"sweeps_total\":%llu,\"capture_errors\":%llu,\"retunes\":%llu,"
 			   "\"last_sweep_ms\":%.2f,\"avg_sweep_ms\":%.2f,\"fps\":%.1f},\"bands\":[",
 			   state_str, app->o.demo ? "true" : "false", err_esc, viewers,
+			   calibrated ? "true" : "false", cal_loaded ? "true" : "false",
+			   cal_path_esc, calibrated ? "dBm" : "dBFS",
 			   cfg.bands_mask, prof->level, prof->name,
 			   prof->fft_n, prof->overlap ? "true" : "false", prof->workers,
 			   cfg.rate_hz, cfg.avg_blocks,
@@ -369,12 +486,22 @@ static int build_status_json(void *ctx, char *buf, size_t cap)
 		const struct spec_band_plan *pl = spec_band_plan(b);
 		uint32_t bins = spec_band_out_bins(b, cfg.perf);
 		int en = (cfg.bands_mask & (1u << b)) != 0;
+		char cal_off_s[32];
+
+		if (bcal_valid[b])
+			snprintf(cal_off_s, sizeof(cal_off_s), "%.2f", (double)bcal_mid[b]);
+		else
+			snprintf(cal_off_s, sizeof(cal_off_s), "null");
 		int n = snprintf(buf + pos, cap - (size_t)pos,
 				 "%s{\"band\":%u,\"id\":\"%s\",\"name\":\"%s\",\"enabled\":%s,"
 				 "\"start_mhz\":%.1f,\"stop_mhz\":%.1f,\"bins\":%u,\"steps\":%u,"
+				 "\"calibrated\":%s,\"cal_exact\":%s,\"cal_offset_db\":%s,"
 				 "\"sweeps\":%llu,\"peak_db\":%.1f,\"floor_db\":%.1f,\"occ_pct\":%.1f,\"sweep_ms\":%.1f}",
 				 b ? "," : "", b, pl->id, pl->name, en ? "true" : "false",
 				 pl->start_mhz, pl->stop_mhz, bins, pl->n_steps,
+				 bcal_valid[b] ? "true" : "false",
+				 (bcal_valid[b] && bcal_exact[b]) ? "true" : "false",
+				 cal_off_s,
 				 (unsigned long long)st.sweeps_band[b],
 				 have[b] ? (double)lf[b].peak_db : (double)SPEC_MIN_DB,
 				 have[b] ? (double)lf[b].floor_db : (double)SPEC_MIN_DB,
@@ -571,9 +698,13 @@ static int on_control(void *ctx, const char *body, char *resp, size_t resp_cap)
 		nc.gain = ng;
 		gain_dirty = 1;
 	}
+	int perf_changed = (nc.perf != app->cfg.perf);
+
 	app->cfg = nc;
 	if (gain_dirty)
 		app->gain_dirty = 1;
+	if (gain_dirty || perf_changed)
+		spec_cal_cache_update_locked(app);
 	struct spec_config cfg = app->cfg;
 	pthread_mutex_unlock(&app->lock);
 
@@ -605,6 +736,10 @@ struct band_job {
 	uint64_t t0_ms;
 	uint64_t retunes;
 	pthread_mutex_t mu;
+	int cal_valid;
+	float cal_min_off;
+	float cal_max_off;
+	float cal_off[SPEC_MAX_BINS];
 	float band_db[SPEC_MAX_BINS];
 	float sorted[SPEC_MAX_BINS];
 	float filled[SPEC_MAX_BINS];
@@ -727,7 +862,10 @@ static void *pipe_worker_main(void *arg)
 				float ms = (float)(now_ms() - bj->t0_ms);
 
 				spec_dsp_finalize_buf(spec_band_plan(bj->band), bj->out_bins, bj->fft_n,
-						      bj->perf, bj->band_db, bj->sorted, bj->filled,
+						      bj->perf, bj->band_db,
+						      bj->cal_valid ? bj->cal_off : NULL,
+						      bj->cal_min_off, bj->cal_max_off,
+						      bj->sorted, bj->filled,
 						      0, wall_ms(), ms, &bj->frame);
 				publish_completed_frame(p->app, &bj->frame, bj->retunes);
 			}
@@ -910,18 +1048,37 @@ static void pipe_abort_band(struct pipe_ctx *p, struct band_job *bj, uint32_t re
 
 /* ---- Capture Producer Thread (Core 0) -------------------------------------------------------- */
 
+static void snapshot_band_cal(struct app_state *app, uint32_t band, uint32_t out_bins,
+			      int *out_valid, float *out_min, float *out_max, float *out_off)
+{
+	*out_valid = 0;
+	*out_min = 0.0f;
+	*out_max = 0.0f;
+	pthread_mutex_lock(&app->lock);
+	if (app->cal_cache && band < SPEC_NUM_BANDS &&
+	    app->cal_cache->valid[band] && app->cal_cache->bins[band] == out_bins) {
+		*out_valid = 1;
+		*out_min = app->cal_cache->min_off[band];
+		*out_max = app->cal_cache->max_off[band];
+		memcpy(out_off, app->cal_cache->bin_off[band], out_bins * sizeof(float));
+	}
+	pthread_mutex_unlock(&app->lock);
+}
+
 static void *sweep_main(void *arg)
 {
 	struct app_state *app = arg;
 	uint32_t *iq_buf = malloc(SPEC_MAX_SAMPLES * sizeof(uint32_t));
 	float *step_db = malloc(SPEC_FFT_MAX_N * sizeof(float));
 	float *band_db = malloc(SPEC_MAX_BINS * sizeof(float));
+	float *band_cal = malloc(SPEC_MAX_BINS * sizeof(float));
 	struct spec_frame *frame = malloc(sizeof(*frame));
 
-	if (!iq_buf || !step_db || !band_db || !frame) {
+	if (!iq_buf || !step_db || !band_db || !band_cal || !frame) {
 		free(iq_buf);
 		free(step_db);
 		free(band_db);
+		free(band_cal);
 		free(frame);
 		say("out of memory allocating sweep buffers");
 		return NULL;
@@ -990,6 +1147,8 @@ static void *sweep_main(void *arg)
 								      prof->level, pl->n_steps, t0);
 				if (!bj)
 					break;
+				snapshot_band_cal(app, b, out_bins, &bj->cal_valid,
+						  &bj->cal_min_off, &bj->cal_max_off, bj->cal_off);
 				uint32_t submitted = 0;
 				int aborted = 0;
 
@@ -1037,7 +1196,10 @@ static void *sweep_main(void *arg)
 
 			/* Low-CPU inline path (Level 1 Eco / Level 2 Light, 1 core). */
 			int ok = 1;
+			int cal_valid = 0;
+			float cal_min_off = 0.0f, cal_max_off = 0.0f;
 
+			snapshot_band_cal(app, b, out_bins, &cal_valid, &cal_min_off, &cal_max_off, band_cal);
 			for (uint32_t i = 0; i < out_bins; i++)
 				band_db[i] = SPEC_MIN_DB;
 
@@ -1066,7 +1228,9 @@ static void *sweep_main(void *arg)
 			float ms = (float)(now_ms() - t0);
 
 			spec_dsp_finalize(app->dsp, pl, out_bins, fft_n, prof->level,
-					  band_db, 0, wall_ms(), ms, frame);
+					  band_db, cal_valid ? band_cal : NULL,
+					  cal_min_off, cal_max_off,
+					  0, wall_ms(), ms, frame);
 			publish_completed_frame(app, frame, app->cap.retunes);
 		}
 
@@ -1086,6 +1250,7 @@ static void *sweep_main(void *arg)
 	}
 	pipe_drain(app->pipe);
 	free(frame);
+	free(band_cal);
 	free(band_db);
 	free(step_db);
 	free(iq_buf);
@@ -1160,7 +1325,7 @@ static int parse_args(int argc, char **argv, struct options *o)
 				"usage: w1700k-specd [--device DEV] [--listen IP] [--port 57022]\n"
 				"       [--bands 2g4,5g,6g|all|1..7] [--perf 1..7]\n"
 				"       [--rate 0|1..60] [--avg 1|2|4]\n"
-				"       [--gain agc|LNA,LPF] [--cold] [--load CMD] [--eeprom FILE]\n"
+				"       [--gain agc|LNA,LPF] [--cal FILE] [--cold] [--load CMD] [--eeprom FILE]\n"
 				"       [--status FILE] [--state FILE] [--demo]\n");
 			return 1;
 		} else if (!v) {
@@ -1213,6 +1378,10 @@ static int parse_args(int argc, char **argv, struct options *o)
 				say("bad --gain %s", v);
 				return -1;
 			}
+			o->gain_explicit = 1;
+			i++;
+		} else if (!strcmp(a, "--cal")) {
+			o->cal_path = v;
 			i++;
 		} else if (!strcmp(a, "--load")) {
 			o->load = v;
@@ -1249,6 +1418,27 @@ int main(int argc, char **argv)
 	app.cfg = app.o.cfg;
 	snprintf(app.state_str, sizeof(app.state_str), "starting");
 
+	w1700k_cal_init(&app.cal);
+	app.cal_cache = calloc(1, sizeof(*app.cal_cache));
+	if (!app.cal_cache) {
+		say("out of memory allocating calibration cache");
+		pthread_mutex_destroy(&app.lock);
+		return 1;
+	}
+	char cal_err[256] = "";
+
+	if (w1700k_cal_load_default(&app.cal, app.o.cal_path, cal_err, sizeof(cal_err)) < 0) {
+		say("calibration disabled: %s", cal_err);
+	} else if (app.cal.calibrated) {
+		say("loaded calibration profile: %s", app.cal.path);
+		if (!app.o.gain_explicit) {
+			app.cfg.gain.agc = 0;
+			app.cfg.gain.lna = 4;
+			app.cfg.gain.lpf = 9;
+		}
+	}
+	spec_cal_cache_update_locked(&app);
+
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGPIPE, SIG_IGN);
@@ -1256,6 +1446,9 @@ int main(int argc, char **argv)
 	app.dsp = spec_dsp_new();
 	if (!app.dsp) {
 		say("out of memory allocating FFT");
+		free(app.cal_cache);
+		w1700k_cal_free(&app.cal);
+		pthread_mutex_destroy(&app.lock);
 		return 1;
 	}
 
@@ -1263,6 +1456,9 @@ int main(int argc, char **argv)
 	if (!app.http) {
 		say("could not bind %s:%d (%s)", app.o.listen, app.o.port, strerror(errno));
 		spec_dsp_free(app.dsp);
+		free(app.cal_cache);
+		w1700k_cal_free(&app.cal);
+		pthread_mutex_destroy(&app.lock);
 		return 1;
 	}
 	say("listening on http://%s:%d/ (%s mode)", app.o.listen, spec_http_bound_port(app.http),
@@ -1272,6 +1468,9 @@ int main(int argc, char **argv)
 		if (dev_open(&app.dev, app.o.device) < 0) {
 			spec_http_free(app.http);
 			spec_dsp_free(app.dsp);
+			free(app.cal_cache);
+			w1700k_cal_free(&app.cal);
+			pthread_mutex_destroy(&app.lock);
 			return 1;
 		}
 		app.io = (struct radio_io){ .ctl = dev_ctl, .nap = dev_nap, .ctx = &app.dev };
@@ -1286,10 +1485,16 @@ int main(int argc, char **argv)
 			close(app.dev.fd);
 			spec_http_free(app.http);
 			spec_dsp_free(app.dsp);
+			free(app.cal_cache);
+			w1700k_cal_free(&app.cal);
+			pthread_mutex_destroy(&app.lock);
 			return 1;
 		}
 	} else {
 		spec_capture_init(&app.cap, NULL, 1);
+		char gerr[128] = "";
+
+		(void)spec_capture_set_gain(&app.cap, app.cfg.gain, gerr, sizeof(gerr));
 	}
 
 	app.pipe = pipe_new(&app);
@@ -1316,11 +1521,7 @@ int main(int argc, char **argv)
 		pthread_join(app.sweep_thr, NULL);
 	pipe_free(app.pipe);
 	snprintf(app.state_str, sizeof(app.state_str), "stopped");
-	if (app.o.status_path && app.o.status_path[0]) {
-		char sbuf[4096];
-		if (build_status_json(&app, sbuf, sizeof(sbuf)) > 0)
-			write_file_atomic(app.o.status_path, sbuf);
-	}
+	write_status_only(&app);
 	if (app.o.state_path && app.o.state_path[0] && !app.o.demo) {
 		struct radio_warm_opts wopts = {
 			.state_path = app.o.state_path,
@@ -1338,6 +1539,8 @@ int main(int argc, char **argv)
 		close(app.dev.fd);
 	spec_http_free(app.http);
 	spec_dsp_free(app.dsp);
+	free(app.cal_cache);
+	w1700k_cal_free(&app.cal);
 	pthread_mutex_destroy(&app.lock);
 	return 0;
 }

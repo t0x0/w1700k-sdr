@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cal.h"
+
 #define RADIO_EEPROM_BYTES 7680		/* of the unit's calibration image the WM takes */
 #define RADIO_BANDS_MAX 3u
 #define RADIO_SHA256_HEX_LEN 64u

@@ -15,6 +15,7 @@ RUN=${W1700K_ESB_VIDEO_RUN:-/run/w1700k-esb-video}
 ESB=${W1700K_ESB:-/usr/sbin/w1700k-esb}
 ESB_RUN=${W1700K_ESB_RUN:-/run/w1700k-esb}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-esb-videod
 
 say() { echo "w1700k-esb-video: $*" >&2; }
@@ -24,6 +25,7 @@ settings() {
 	[ -r "$ESB_CONF" ] && . "$ESB_CONF"
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 	listen=${ESB_VIDEO_LISTEN:-}
 	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
 	listen=${listen%/*}

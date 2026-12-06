@@ -31,7 +31,7 @@ canvas{width:100%;height:260px;background:#090c10;border:1px solid var(--bd);bor
 <body>
 <header>
   <a id="hub-link" href="/" style="color:var(--dim);text-decoration:none;border:1px solid var(--bd);border-radius:4px;padding:2px 7px;font-size:12px">&#8592; Hub</a>
-  <script>document.getElementById('hub-link').href=location.protocol+'//'+location.hostname+'/';</script>
+  <script>document.getElementById('hub-link').href=location.pathname.startsWith('/svc/')?'/':(location.protocol+'//'+location.hostname+'/');</script>
   <h1>w1700k-droneidd</h1>
   <span id="st-state" class="pill">connecting</span>
   <span id="st-rfstate" class="pill">ambient</span>
@@ -214,7 +214,7 @@ function renderDrones(drones){
 
 async function postControl(obj){
   if(syncing) return;
-  await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
+  await fetch('./api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
   pollStatus();
 }
 $('c-band').onchange = e => postControl({band: e.target.value});
@@ -226,12 +226,12 @@ $('b-pause').onclick = e => { paused = !paused; e.target.textContent = paused ? 
 async function pollStatus(){
   if(polling) return;
   polling = true;
-  try{ const r = await fetch('/api/status'); if(r.ok) renderStatus(await r.json()); }catch(_){}finally{ polling = false; }
+  try{ const r = await fetch('./api/status'); if(r.ok) renderStatus(await r.json()); }catch(_){}finally{ polling = false; }
 }
 pollStatus();
 setInterval(pollStatus, 1000);
 
-const es = new EventSource('/events');
+const es = new EventSource('./events');
 es.onmessage = ev => {
   if(paused) return;
   try{

@@ -15,6 +15,7 @@ RUN=${W1700K_SIGWATCH_RUN:-/run/w1700k-sigwatch}
 SNIFFER=${W1700K_SNIFFER:-/usr/sbin/w1700k-sniffer}
 SNIFFER_RUN=${W1700K_SNIFFER_RUN:-/run/w1700k-sniffer}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-sigwatchd
 
 say() { echo "w1700k-sigwatch: $*" >&2; }
@@ -24,6 +25,7 @@ settings() {
 	[ -r "$SNIFFER_CONF" ] && . "$SNIFFER_CONF"
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 	listen=${SIGWATCH_LISTEN:-}
 	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
 	listen=${listen%/*}

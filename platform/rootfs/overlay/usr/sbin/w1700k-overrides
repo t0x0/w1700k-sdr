@@ -1,0 +1,94 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Persist and restore opt-in per-service runtime overrides in /durable/overrides/.
+#
+#   w1700k-overrides save <service> <file>   atomically save validated override.conf to /durable
+#   w1700k-overrides clear <service>         remove saved override from /durable
+#   w1700k-overrides restore                 copy any saved overrides into /run/w1700k-<svc>/override.conf
+set -eu
+DURABLE_RUN=${W1700K_OVERRIDES_DURABLE_RUN:-/usr/sbin/durable-run}
+OVR_DIR=${W1700K_OVERRIDES_DIR:-/durable/overrides}
+RUN_ROOT=${W1700K_RUN_ROOT:-/run}
+
+fail() { echo "w1700k-overrides: $*" >&2; exit 1; }
+
+valid_svc()
+{
+	case $1 in
+	sniffer|sigwatch|gpsview|spectrum|radar|elrs|esb|esb-video|droneid|sdr|tx) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Every non-comment line must be strict KEY=VALUE with safe shell-unquoted chars only.
+validate_file()
+{
+	[ -r "$1" ] || fail "cannot read $1"
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		''|'#'*) continue ;;
+		*=*)
+			k=${line%%=*}
+			v=${line#*=}
+			case $k in
+			''|*[!A-Z0-9_]*) fail "invalid key in override file" ;;
+			esac
+			case $v in
+			*[!A-Za-z0-9.,_-]*) fail "invalid value in override file" ;;
+			esac
+			;;
+		*) fail "malformed line in override file" ;;
+		esac
+	done < "$1"
+}
+
+case ${1:-} in
+save)
+	svc=${2:-}
+	src=${3:-}
+	valid_svc "$svc" || fail "unknown service '$svc'"
+	validate_file "$src"
+	"$DURABLE_RUN" sh -eu -c '
+		dir=$1 svc=$2 src=$3
+		mkdir -p "$dir"
+		cp "$src" "$dir/$svc.conf.tmp"
+		chmod 644 "$dir/$svc.conf.tmp"
+		sync
+		mv "$dir/$svc.conf.tmp" "$dir/$svc.conf"
+		sync
+	' sh "$OVR_DIR" "$svc" "$src" || fail "cannot write /durable/overrides/$svc.conf"
+	echo "saved $svc overrides to /durable"
+	;;
+clear)
+	svc=${2:-}
+	valid_svc "$svc" || fail "unknown service '$svc'"
+	"$DURABLE_RUN" sh -eu -c '
+		dir=$1 svc=$2
+		rm -f "$dir/$svc.conf" "$dir/$svc.conf.tmp"
+		sync
+	' sh "$OVR_DIR" "$svc" || fail "cannot remove /durable/overrides/$svc.conf"
+	echo "cleared $svc overrides from /durable"
+	;;
+restore)
+	"$DURABLE_RUN" sh -eu -c '
+		dir=$1 run_root=$2
+		[ -d "$dir" ] || exit 0
+		for f in "$dir"/*.conf; do
+			[ -r "$f" ] || continue
+			svc=$(basename "$f" .conf)
+			case $svc in
+			sniffer|sigwatch|gpsview|spectrum|radar|elrs|esb|esb-video|droneid|sdr|tx)
+				mkdir -p "$run_root/w1700k-$svc"
+				cp "$f" "$run_root/w1700k-$svc/override.conf.tmp"
+				mv "$run_root/w1700k-$svc/override.conf.tmp" "$run_root/w1700k-$svc/override.conf"
+				;;
+			esac
+		done
+	' sh "$OVR_DIR" "$RUN_ROOT" || exit 0
+	: > "$RUN_ROOT/w1700k-overrides.restored"
+	;;
+*)
+	echo "usage: w1700k-overrides save <svc> <file> | clear <svc> | restore" >&2
+	exit 2
+	;;
+esac

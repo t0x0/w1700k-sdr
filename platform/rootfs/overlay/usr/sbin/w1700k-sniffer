@@ -30,6 +30,7 @@ TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 GPS=${W1700K_GPS:-w1700k-gps}
 GPS_PORT=${W1700K_GPS_PORT:-/dev/ttyS2}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-sniffd
 
 say() { echo "w1700k-sniffer: $*" >&2; }
@@ -38,6 +39,7 @@ die() { say "$*"; exit 1; }
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 	listen=${SNIFFER_LISTEN:-}
 	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
 	listen=${listen%/*}

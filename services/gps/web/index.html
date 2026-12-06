@@ -348,7 +348,7 @@ let lastData = null;
 let ctrlTouched = false;
 let logPaused = false;
 
-$('hub-link').href = location.protocol + '//' + location.hostname + '/';
+$('hub-link').href = location.pathname.startsWith('/svc/') ? '/' : (location.protocol + '//' + location.hostname + '/');
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -389,7 +389,7 @@ $('sel-rate').addEventListener('change', () => { ctrlTouched = true; });
 
 async function postControl(payload, okMsg) {
   try {
-    const r = await fetch('/api/control', {
+    const r = await fetch('./api/control', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
@@ -504,7 +504,7 @@ $('btn-rec-start').addEventListener('click', async () => {
     updStatus();
     recTimer = setInterval(updStatus, 500);
 
-    const resp = await fetch(`/api/rtcm/download?seconds=${secs}`, {signal: recAbort.signal});
+    const resp = await fetch(`./api/rtcm/download?seconds=${secs}`, {signal: recAbort.signal});
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
     const reader = resp.body.getReader();
     while (true) {
@@ -937,7 +937,7 @@ function render(d) {
 
 async function pollOnce() {
   try {
-    const r = await fetch('/api/status', {cache: 'no-store'});
+    const r = await fetch('./api/status', {cache: 'no-store'});
     if (r.ok) render(await r.json());
   } catch (_) {}
 }
@@ -945,7 +945,7 @@ async function pollOnce() {
 function startStream() {
   pollOnce();
   if (typeof EventSource !== 'undefined') {
-    const es = new EventSource('/events');
+    const es = new EventSource('./events');
     es.onopen = () => { $('conn-pill').textContent = 'SSE: live'; $('conn-pill').className = 'pill ok'; };
     es.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (_) {} };
     es.onerror = () => { $('conn-pill').textContent = 'SSE: reconnecting'; $('conn-pill').className = 'pill warn'; };

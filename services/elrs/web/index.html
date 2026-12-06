@@ -41,7 +41,7 @@ th{color:var(--soft);font-size:11px;text-transform:uppercase;border-top:none}
 <body>
 <header>
   <h1><a id="hubLink" href="/" style="color:var(--soft);text-decoration:none;margin-right:10px;font-size:13px">&#8592; Hub</a>W1700K ExpressLRS 2.4 GHz Passive Sniffer</h1>
-  <script>document.getElementById('hubLink').href=location.protocol+'//'+location.hostname+'/';</script>
+  <script>document.getElementById('hubLink').href=location.pathname.startsWith('/svc/')?'/':(location.protocol+'//'+location.hostname+'/');</script>
   <div class="badges">
     <span id="sseBadge" class="pill warn">SSE connecting</span>
     <span id="radioBadge" class="pill">--</span>
@@ -128,7 +128,7 @@ async function pollStatus(){
   if(polling) return;
   polling = true;
   try{
-    const r = await fetch('/api/status');
+    const r = await fetch('./api/status');
     const s = await r.json();
     if(!ctlSynced){
       if(s.mode==='all'||s.mode==='tlm') $('ctlMode').value = s.mode;
@@ -220,7 +220,7 @@ function pushLog(ev){
 }
 
 async function sendControl(obj){
-  await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  await fetch('./api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
   pollStatus();
 }
 window.setPrio = (uid, priority) => sendControl({priority_uid: uid, priority});
@@ -229,7 +229,7 @@ $('btnClear').onclick = () => {tlmByUid.clear(); renderTlm(); sendControl({clear
 $('btnPause').onclick = () => {paused = !paused; $('btnPause').textContent = paused ? 'Resume' : 'Pause';};
 
 function connectSse(){
-  const es = new EventSource('/events');
+  const es = new EventSource('./events');
   es.onopen = () => {$('sseBadge').textContent='SSE live'; $('sseBadge').className='pill ok';};
   es.onerror = () => {$('sseBadge').textContent='SSE reconnecting'; $('sseBadge').className='pill bad';};
   es.onmessage = m => {

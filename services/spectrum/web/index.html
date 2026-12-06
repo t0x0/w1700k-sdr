@@ -291,7 +291,7 @@ canvas.wf {
   const WF_ROWS = 196;
   const $ = (id) => document.getElementById(id);
   const hubLink = $('hubLink');
-  if (location.hostname) hubLink.href = location.protocol + '//' + location.hostname + '/';
+  if (location.hostname) hubLink.href = location.pathname.startsWith('/svc/') ? '/' : (location.protocol + '//' + location.hostname + '/');
 
   let lut = new Uint8Array(256 * 4);
   let state = {
@@ -730,7 +730,7 @@ canvas.wf {
 
   async function sendControl(patch) {
     try {
-      const r = await fetch('/api/control', {
+      const r = await fetch('./api/control', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(patch)
       });
@@ -749,7 +749,7 @@ canvas.wf {
 
   async function pollStatus() {
     try {
-      const r = await fetch('/api/status');
+      const r = await fetch('./api/status');
       const s = await r.json();
       const dot = $('stDot'), txt = $('stText');
       if (s.config) {
@@ -882,7 +882,7 @@ canvas.wf {
   let es = null;
   function connectSse() {
     if (es) es.close();
-    es = new EventSource('/events?fmt=b64');
+    es = new EventSource('./events?fmt=b64');
     es.addEventListener('frame', (ev) => {
       try { ingestFrame(JSON.parse(ev.data)); } catch {}
     });

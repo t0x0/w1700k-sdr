@@ -476,7 +476,7 @@ html, body {
   };
 
   const $ = (id) => document.getElementById(id);
-  $('hubLink').href = `${location.protocol}//${location.hostname}/`;
+  $('hubLink').href = location.pathname.startsWith('/svc/') ? '/' : `${location.protocol}//${location.hostname}/`;
 
   function esc(s) {
     return String(s == null ? '' : s)

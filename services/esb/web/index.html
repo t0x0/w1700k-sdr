@@ -36,7 +36,7 @@ th{color:var(--dim);font-weight:600}
 <body>
 <header>
   <a id="hub-link" class="navlink" href="/">&#8592; Hub</a>
-  <script>document.getElementById('hub-link').href=location.protocol+'//'+location.hostname+'/';</script>
+  <script>document.getElementById('hub-link').href=location.pathname.startsWith('/svc/')?'/':(location.protocol+'//'+location.hostname+'/');</script>
   <h1>w1700k-esbd</h1>
   <span id="st-state" class="pill">connecting</span>
   <span id="st-rf" class="dim">160 Msps · 2462.5 MHz</span>
@@ -178,7 +178,7 @@ function renderDevices(devs){
 
 async function postControl(obj){
   if(syncing) return;
-  await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
+  await fetch('./api/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
   pollStatus();
 }
 
@@ -194,7 +194,7 @@ async function pollStatus(){
   if(polling) return;
   polling = true;
   try{
-    const r = await fetch('/api/status');
+    const r = await fetch('./api/status');
     if(r.ok) renderStatus(await r.json());
   }catch(_){}
   finally{ polling = false; }

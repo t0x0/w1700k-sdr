@@ -258,7 +258,7 @@ let curCat = 'ALL';
 let lastStatus = null;
 let alertsBuf = [];
 
-$('hub-link').href = 'http://' + (window.location.hostname || '10.77.0.1') + '/';
+$('hub-link').href = location.pathname.startsWith('/svc/') ? '/' : ('http://' + (window.location.hostname || '10.77.0.1') + '/');
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -288,7 +288,7 @@ function renderStatus(st) {
     const showHint = Boolean(st.ble_device) && !st.ble_connected;
     bh.style.display = showHint ? 'block' : 'none';
     const hl = $('ble-hub-link');
-    if (hl) hl.href = location.protocol + '//' + location.hostname + '/';
+    if (hl) hl.href = location.pathname.startsWith('/svc/') ? '/' : (location.protocol + '//' + location.hostname + '/');
   }
 
   const dp = $('p-dfs');
@@ -328,7 +328,7 @@ function renderStatus(st) {
 
 async function refreshSightings() {
   const only = $('f-matches').checked ? '1' : '0';
-  const r = await fetch('/api/sightings?matches=' + only, {cache:'no-store'});
+  const r = await fetch('./api/sightings?matches=' + only, {cache:'no-store'});
   if (!r.ok) return;
   const d = await r.json();
   const band = $('f-band').value;
@@ -373,7 +373,7 @@ async function refreshSightings() {
   }).join('');
   $('tbody-sightings').querySelectorAll('button[data-allow]').forEach(b => {
     b.onclick = async () => {
-      await fetch('/api/rules', {
+      await fetch('./api/rules', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:'add_allow', value:b.dataset.allow, note:'Allowed from scope'})
@@ -397,7 +397,7 @@ function renderAlerts() {
 }
 
 async function refreshAlerts() {
-  const r = await fetch('/api/alerts', {cache:'no-store'});
+  const r = await fetch('./api/alerts', {cache:'no-store'});
   if (!r.ok) return;
   const d = await r.json();
   alertsBuf = d.alerts || [];
@@ -405,7 +405,7 @@ async function refreshAlerts() {
 }
 
 async function refreshRules() {
-  const r = await fetch('/api/rules', {cache:'no-store'});
+  const r = await fetch('./api/rules', {cache:'no-store'});
   if (!r.ok) return;
   const d = await r.json();
   const rules = d.rules || [];
@@ -422,7 +422,7 @@ async function refreshRules() {
   </tr>`).join('');
   $('tbody-rules').querySelectorAll('button[data-del-rule]').forEach(b => {
     b.onclick = async () => {
-      await fetch('/api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_rule', id:b.dataset.delRule})});
+      await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_rule', id:b.dataset.delRule})});
       refreshRules();
     };
   });
@@ -433,7 +433,7 @@ async function refreshRules() {
   </tr>`).join('') || '<tr><td colspan="3" class="dim">Allowlist empty</td></tr>';
   $('tbody-allow').querySelectorAll('button[data-del-allow]').forEach(b => {
     b.onclick = async () => {
-      await fetch('/api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_allow', idx:Number(b.dataset.delAllow)})});
+      await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_allow', idx:Number(b.dataset.delAllow)})});
       refreshRules();
       refreshSightings();
     };
@@ -441,7 +441,7 @@ async function refreshRules() {
 }
 
 async function refreshDfs() {
-  const r = await fetch('/api/dfs', {cache:'no-store'});
+  const r = await fetch('./api/dfs', {cache:'no-store'});
   if (!r.ok) return;
   const d = await r.json();
   const mode = d.target_freq_mhz ? ('Pinned ' + d.target_freq_mhz + ' MHz') : 'Auto 5 GHz DFS sweep';
@@ -480,17 +480,17 @@ $('tab-dfs').onclick = () => setTab('dfs');
 $('tab-rules').onclick = () => setTab('rules');
 $('btn-dfs-tune').onclick = async () => {
   const freq = Number($('dfs-freq').value || 0);
-  const r = await fetch('/api/dfs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'tune', freq_mhz:freq})});
+  const r = await fetch('./api/dfs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'tune', freq_mhz:freq})});
   $('dfs-msg').textContent = r.ok ? (freq ? ('Tuned WF4 to ' + freq + ' MHz') : 'Enabled 5 GHz DFS auto-sweep') : 'Tune failed';
   setTimeout(refreshDfs, 300);
 };
 $('btn-dfs-test').onclick = async () => {
-  const r = await fetch('/api/dfs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'test_pulse'})});
+  const r = await fetch('./api/dfs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'test_pulse'})});
   $('dfs-msg').textContent = r.ok ? 'HW test pulse requested (RDD1_TOP_5)' : 'Request failed';
   setTimeout(() => { refreshDfs(); refreshAlerts(); }, 300);
 };
 $('btn-clear').onclick = async () => {
-  await fetch('/api/clear', {method:'POST'});
+  await fetch('./api/clear', {method:'POST'});
   alertsBuf = [];
   renderAlerts();
   refreshSightings();
@@ -503,13 +503,13 @@ $('btn-add-rule').onclick = async () => {
     tier:$('r-tier').value, weight:Number($('r-weight').value || 3)
   };
   if (!payload.value) return;
-  const r = await fetch('/api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const r = await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
   if (r.ok) { $('r-val').value = ''; $('r-name').value = ''; refreshRules(); }
 };
 $('btn-add-allow').onclick = async () => {
   const val = $('a-val').value.trim();
   if (!val) return;
-  const r = await fetch('/api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'add_allow', value:val, note:$('a-note').value.trim()})});
+  const r = await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'add_allow', value:val, note:$('a-note').value.trim()})});
   if (r.ok) { $('a-val').value = ''; $('a-note').value = ''; refreshRules(); refreshSightings(); }
 };
 $('f-band').onchange = refreshSightings;
@@ -517,11 +517,11 @@ $('f-matches').onchange = refreshSightings;
 $('f-q').oninput = refreshSightings;
 
 (async () => {
-  const r = await fetch('/api/status', {cache:'no-store'});
+  const r = await fetch('./api/status', {cache:'no-store'});
   if (r.ok) renderStatus(await r.json());
   await refreshSightings();
   await refreshAlerts();
-  const es = new EventSource('/api/events');
+  const es = new EventSource('./api/events');
   es.addEventListener('status', e => { renderStatus(JSON.parse(e.data)); });
   es.addEventListener('alerts', e => {
     const d = JSON.parse(e.data);

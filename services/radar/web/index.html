@@ -180,7 +180,7 @@ tr.src-row.active{background:#0f2942}
 </section>
 
 <script>
-document.getElementById('hub-link').href = location.protocol + '//' + location.hostname + '/';
+document.getElementById('hub-link').href = location.pathname.startsWith('/svc/') ? '/' : (location.protocol + '//' + location.hostname + '/');
 let lastDrawnSeq = -1;
 const CHANS = {
   0: [1,2,3,4,5,6,7,8,9,10,11,12,13],
@@ -215,7 +215,7 @@ fillChannels(1, 36);
 
 async function sendControl(obj){
   try{
-    const r = await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+    const r = await fetch('./api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
     if(r.ok) applyStatus(await r.json());
   }catch(e){console.error(e);}
 }
@@ -534,13 +534,13 @@ function applyStatus(st){
 }
 
 async function pollStatus(){
-  try{ const r = await fetch('/api/status'); if(r.ok) applyStatus(await r.json()); }catch(e){}
+  try{ const r = await fetch('./api/status'); if(r.ok) applyStatus(await r.json()); }catch(e){}
 }
 pollStatus();
 setInterval(pollStatus, 2000);
 
 function connectSSE(){
-  const es = new EventSource('/events');
+  const es = new EventSource('./events');
   es.addEventListener('frame', e=>{ try{ applyFrame(JSON.parse(e.data)); }catch(_){} });
   es.onerror = ()=>{ const cp=document.getElementById('connPill'); cp.textContent='Reconnecting...'; cp.className='pill warn'; };
 }

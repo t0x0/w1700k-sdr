@@ -889,6 +889,313 @@ class HubServerTest(unittest.TestCase):
         _, raw = req2('GET', '/api/services')
         self.assertFalse(json.loads(raw)['system']['ota_pending'])
 
+    def test_reverse_proxy_http_sse_mjpeg_and_ssrf_hardening(self):
+        # Local mock upstream SPA server supporting HTML, JSON GET/POST, streaming SSE, and MJPEG
+        seen = []
+        sse_closed = threading.Event()
+        stop_up = threading.Event()
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        up_srv.bind(('127.0.0.1', 0))
+        up_port = up_srv.getsockname()[1]
+        up_srv.listen(8)
+        up_srv.settimeout(0.1)
+
+        def handle_up(conn):
+            try:
+                conn.settimeout(2.0)
+                data = b''
+                while b'\r\n\r\n' not in data and len(data) < 8192:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                hdr, _, rest = data.partition(b'\r\n\r\n')
+                lines = hdr.decode('utf-8', 'replace').split('\r\n')
+                method, target, _ = lines[0].split(' ', 2)
+                clen = 0
+                for ln in lines[1:]:
+                    if ln.lower().startswith('content-length:'):
+                        clen = int(ln.split(':', 1)[1].strip())
+                while len(rest) < clen:
+                    chunk = conn.recv(clen - len(rest))
+                    if not chunk:
+                        break
+                    rest += chunk
+                seen.append((method, target, rest.decode('utf-8', 'replace')))
+                if target == '/':
+                    body = b'<html><body>mock-spectrum</body></html>'
+                    conn.sendall(
+                        f'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode()
+                        + body
+                    )
+                elif target.startswith('/api/status'):
+                    body = json.dumps({'ok': True, 'target': target}).encode()
+                    conn.sendall(
+                        f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode()
+                        + body
+                    )
+                elif method == 'POST' and target == '/api/control':
+                    body = json.dumps({'ok': True, 'echo': json.loads(rest.decode())}).encode()
+                    conn.sendall(
+                        f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode()
+                        + body
+                    )
+                elif target.startswith('/events'):
+                    conn.sendall(
+                        b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n'
+                    )
+                    for seq in range(1, 20):
+                        try:
+                            conn.sendall(f'data: {{"seq":{seq}}}\n\n'.encode())
+                        except OSError:
+                            break
+                        time.sleep(0.05)
+                    sse_closed.set()
+                elif target.startswith('/api/video/mjpg'):
+                    conn.sendall(
+                        b'HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n'
+                    )
+                    for idx in range(2):
+                        frame = b'\xff\xd8FRAME' + str(idx).encode() + b'\xff\xd9'
+                        conn.sendall(
+                            b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                            + str(len(frame)).encode() + b'\r\n\r\n' + frame + b'\r\n'
+                        )
+                        time.sleep(0.02)
+                else:
+                    conn.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            finally:
+                conn.close()
+
+        def serve_up():
+            while not stop_up.is_set():
+                try:
+                    c, _ = up_srv.accept()
+                except socket.timeout:
+                    continue
+                threading.Thread(target=handle_up, args=(c,), daemon=True).start()
+
+        up_thread = threading.Thread(target=serve_up, daemon=True)
+        up_thread.start()
+        self.addCleanup(lambda: (stop_up.set(), up_thread.join(timeout=2), up_srv.close()))
+
+        # Find a guaranteed closed port for 502 test
+        closed_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_s.bind(('127.0.0.1', 0))
+        closed_port = closed_s.getsockname()[1]
+        closed_s.close()
+
+        pf = self.tmp / 'proxy-port'
+        p = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--state', str(self.tmp / 'proxy-state.json'),
+                '--status', str(self.tmp / 'proxy-status.json'),
+                '--port-file', str(pf),
+                '--spectrum-port', str(up_port),
+                '--elrs-port', str(closed_port),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        hub_port = 0
+        while time.monotonic() < deadline:
+            if pf.is_file() and pf.read_text().strip().isdigit():
+                hub_port = int(pf.read_text().strip())
+                if hub_port > 0:
+                    break
+            time.sleep(0.02)
+        self.assertGreater(hub_port, 0)
+        self.addCleanup(lambda: (p.terminate(), p.wait(timeout=5), p.stdout.close(), p.stderr.close()))
+
+        def req(method, path, payload=None):
+            c = http.client.HTTPConnection('127.0.0.1', hub_port, timeout=5)
+            try:
+                hdrs = {'Content-Type': 'application/json'} if payload is not None else {}
+                c.request(method, path, body=payload, headers=hdrs)
+                r = c.getresponse()
+                return r.status, dict(r.getheaders()), r.read()
+            finally:
+                c.close()
+
+        # 1) Trailing-slash redirect /svc/spectrum -> /svc/spectrum/
+        code, hdrs, _ = req('GET', '/svc/spectrum')
+        self.assertEqual(code, 302)
+        self.assertEqual(hdrs.get('Location'), '/svc/spectrum/')
+
+        # 2) GET HTML + GET JSON with query string + POST JSON body
+        code, _, body = req('GET', '/svc/spectrum/')
+        self.assertEqual(code, 200)
+        self.assertIn(b'mock-spectrum', body)
+
+        code, _, body = req('GET', '/svc/spectrum/api/status?fmt=compact')
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {'ok': True, 'target': '/api/status?fmt=compact'})
+
+        code, _, body = req('POST', '/svc/spectrum/api/control', json.dumps({'perf': 5}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {'ok': True, 'echo': {'perf': 5}})
+
+        # 3) Streaming SSE arrives incrementally while Hub stays non-blocking for other clients
+        sse_conn = http.client.HTTPConnection('127.0.0.1', hub_port, timeout=5)
+        sse_conn.request('GET', '/svc/spectrum/events?fmt=b64')
+        sse_resp = sse_conn.getresponse()
+        self.assertEqual(sse_resp.status, 200)
+        self.assertIn('text/event-stream', sse_resp.getheader('Content-Type', ''))
+        ev1 = sse_resp.readline()
+        self.assertIn(b'"seq":1', ev1)
+        # While SSE stream is open, GET /api/services responds immediately
+        t0 = time.monotonic()
+        c_hub, _, _ = req('GET', '/api/services')
+        self.assertEqual(c_hub, 200)
+        self.assertLess(time.monotonic() - t0, 0.25)
+        sse_conn.close()
+        self.assertTrue(sse_closed.wait(timeout=3.0), 'closing proxied SSE client must close upstream socket')
+
+        # 4) Streaming MJPEG frames pass through cleanly
+        code, hdrs, body = req('GET', '/svc/spectrum/api/video/mjpg?addr=1')
+        self.assertEqual(code, 200)
+        self.assertIn('multipart/x-mixed-replace', hdrs.get('Content-Type', ''))
+        self.assertIn(b'FRAME0', body)
+        self.assertIn(b'FRAME1', body)
+
+        # 5) SSRF, non-HTTP service, path-traversal, and stopped-upstream hardening
+        for bad_method, bad_path, expected in [
+            ('GET', '/svc/unknown/', 404),
+            ('GET', '/svc/sniffer/', 404),
+            ('GET', '/svc/sdr/', 404),
+            ('GET', '/svc/tx/', 404),
+            ('GET', '/svc/127.0.0.1:22/', 404),
+            ('GET', '/svc/spectrum/../etc/passwd', 400),
+            ('GET', '/svc/spectrum/%2e%2e/secret', 400),
+            ('GET', '/svc/spectrum/%2f/secret', 400),
+            ('CONNECT', '/svc/spectrum/', 405),
+            ('GET', '/svc/elrs/', 502),
+        ]:
+            with self.subTest(method=bad_method, path=bad_path):
+                c_bad, _, _ = req(bad_method, bad_path)
+                self.assertEqual(c_bad, expected)
+
+    def test_runtime_config_drawer_whitelist_and_durable_persistence(self):
+        conf_dir = self.tmp / 'etc-w1700k'
+        conf_dir.mkdir()
+        (conf_dir / 'sniffer.conf').write_text('SNIFFER_FRAMES=mgmt\nSNIFFER_TRIBAND=1\n')
+        (conf_dir / 'network.conf').write_text('EXPORT_IF=eth1\nEXPORT_ADDRESS=10.77.0.1/24\n')
+
+        run_sniffer = self.tmp / 'cfg-run-sniffer'
+        run_sniffer.mkdir()
+        durable_dir = self.tmp / 'durable-overrides'
+        durable_run = self.tmp / 'mock-durable-run'
+        durable_run.write_text('#!/bin/sh\nexec "$@"\n')
+        durable_run.chmod(0o755)
+        ovr_wrap = self.tmp / 'w1700k-overrides-wrap'
+        real_ovr = ROOT / 'platform/rootfs/overlay/usr/sbin/w1700k-overrides'
+        ovr_wrap.write_text(
+            '#!/bin/sh\n'
+            f'export W1700K_OVERRIDES_DURABLE_RUN="{durable_run}"\n'
+            f'export W1700K_OVERRIDES_DIR="{durable_dir}"\n'
+            f'export W1700K_RUN_ROOT="{self.tmp / "restored-run"}"\n'
+            f'exec sh "{real_ovr}" "$@"\n'
+        )
+        ovr_wrap.chmod(0o755)
+        dlock = self.tmp / 'durable.lock'
+
+        req = self._spawn_custom_hub([
+            '--conf-dir', str(conf_dir),
+            '--sniffer-run', str(run_sniffer),
+            '--overrides-script', str(ovr_wrap),
+            '--durable-lock', str(dlock),
+            '--ota-script', str(self.tmp / 'no-ota'),
+        ])
+
+        # GET /api/config/sniffer returns schema + defaults
+        code, raw = req('GET', '/api/config/sniffer')
+        self.assertEqual(code, 200, raw)
+        cfg = json.loads(raw)
+        self.assertTrue(cfg['ok'])
+        self.assertFalse(cfg['has_override'])
+        self.assertTrue(cfg['durable_available'])
+        fields = {f['key']: f for f in cfg['fields']}
+        self.assertEqual(fields['SNIFFER_FRAMES']['value'], 'mgmt')
+        self.assertEqual(fields['SNIFFER_TRIBAND']['value'], '1')
+
+        # POST /api/config/sniffer writes validated override.conf
+        code, raw = req('POST', '/api/config/sniffer', json.dumps({
+            'values': {'SNIFFER_FRAMES': 'all', 'SNIFFER_TRIBAND': '0', 'SNIFFER_GAIN': '2,9'},
+        }).encode())
+        self.assertEqual(code, 200, raw)
+        resp = json.loads(raw)
+        self.assertEqual((resp['ok'], resp['written'], resp['has_override']), (True, 3, True))
+        ov_text = (run_sniffer / 'override.conf').read_text()
+        self.assertIn('SNIFFER_FRAMES=all\n', ov_text)
+        self.assertIn('SNIFFER_TRIBAND=0\n', ov_text)
+        self.assertIn('SNIFFER_GAIN=2,9\n', ov_text)
+
+        # Wrapper script w1700k-sniffer honors override.conf cleanly
+        senv = dict(
+            os.environ,
+            W1700K_SNIFFER_CONF=str(conf_dir / 'sniffer.conf'),
+            W1700K_NETWORK_CONF=str(conf_dir / 'network.conf'),
+            W1700K_SNIFFER_RUN=str(run_sniffer),
+            W1700K_GPS='/bin/false',
+        )
+        sres = subprocess.run(
+            ['sh', str(ROOT / 'platform/rootfs/overlay/usr/sbin/w1700k-sniffer'), 'args'],
+            capture_output=True, text=True, env=senv,
+        )
+        self.assertEqual(sres.returncode, 0, sres.stderr)
+        sargs = sres.stdout.splitlines()
+        self.assertEqual(sargs[sargs.index('--frames') + 1], 'all')
+        self.assertEqual(sargs[sargs.index('--gain') + 1], '2,9')
+        self.assertNotIn('--triband', sargs)
+
+        # Injection & disallowed keys rejected with 400 without corrupting override.conf
+        for bad in [
+            {'values': {'SNIFFER_EXTRA': '--bad'}},
+            {'values': {'SNIFFER_PORT': '1234'}},
+            {'values': {'SNIFFER_FRAMES': 'all; id'}},
+            {'values': {'SNIFFER_FRAMES': 'all\nEVIL=1'}},
+            {'values': {'SNIFFER_GAIN': '$(id)'}},
+        ]:
+            with self.subTest(bad=bad):
+                c_bad, _ = req('POST', '/api/config/sniffer', json.dumps(bad).encode())
+                self.assertEqual(c_bad, 400)
+        self.assertEqual((run_sniffer / 'override.conf').read_text(), ov_text)
+
+        # Durable lock guard -> 409 Conflict
+        dlock.mkdir()
+        code, _ = req('POST', '/api/config/sniffer/durable', json.dumps({'action': 'save'}).encode())
+        self.assertEqual(code, 409)
+        dlock.rmdir()
+
+        # Opt-in Save to /durable succeeds & restore brings override.conf back into fresh /run tree
+        code, raw = req('POST', '/api/config/sniffer/durable', json.dumps({'action': 'save'}).encode())
+        self.assertEqual(code, 200, raw)
+        self.assertTrue(json.loads(raw)['ok'])
+        self.assertTrue((durable_dir / 'sniffer.conf').is_file())
+        restored_root = self.tmp / 'restored-run'
+        restored_root.mkdir()
+        rres = subprocess.run([str(ovr_wrap), 'restore'], capture_output=True, text=True)
+        self.assertEqual(rres.returncode, 0, rres.stderr)
+        self.assertEqual((restored_root / 'w1700k-sniffer/override.conf').read_text(), ov_text)
+
+        # Reset overrides unlinks override.conf; saving without override returns 400; clear removes durable file
+        code, raw = req('POST', '/api/config/sniffer', json.dumps({'values': {}}).encode())
+        self.assertEqual(code, 200, raw)
+        self.assertFalse((run_sniffer / 'override.conf').exists())
+        code, _ = req('POST', '/api/config/sniffer/durable', json.dumps({'action': 'save'}).encode())
+        self.assertEqual(code, 400)
+        code, raw = req('POST', '/api/config/sniffer/durable', json.dumps({'action': 'clear'}).encode())
+        self.assertEqual(code, 200, raw)
+        self.assertFalse((durable_dir / 'sniffer.conf').exists())
+
+        # Hub SPA contains Configure drawer and single-origin /svc/ link helper
+        code, html = req('GET', '/')
+        self.assertEqual(code, 200)
+        for token in (b'id="cfg-modal"', b'/api/config/', b"'/svc/'", b'Save to /durable'):
+            self.assertIn(token, html)
+
 
 class HubUnitAndSourceTest(unittest.TestCase):
     def setUp(self):
@@ -917,6 +1224,23 @@ class HubUnitAndSourceTest(unittest.TestCase):
                 str(ROOT / 'services/hub/tests/health_check.c'),
                 str(HUB_SRC / 'health.c'),
                 '-o', str(out_bin), '-lm',
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+        run_res = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertIn('all tests passed', run_res.stdout)
+
+    @unittest.skipUnless(shutil.which('gcc'), 'needs gcc')
+    def test_c_config_unit_checks(self):
+        out_bin = self.tmp / 'config_check'
+        compile_res = subprocess.run(
+            [
+                'gcc', '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                str(ROOT / 'services/hub/tests/config_check.c'),
+                str(HUB_SRC / 'config.c'),
+                '-o', str(out_bin),
             ],
             capture_output=True, text=True,
         )

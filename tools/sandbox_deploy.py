@@ -84,8 +84,8 @@ SERVICES = {**RX_SERVICES, **TX_SERVICES}
 OVERLAY_SCRIPTS = (
     'w1700k-dhcp', 'w1700k-droneid', 'w1700k-efr32', 'w1700k-elrs', 'w1700k-esb',
     'w1700k-esb-video', 'w1700k-gps', 'w1700k-gpsview', 'w1700k-hub', 'w1700k-keyslot',
-    'w1700k-network', 'w1700k-radar', 'w1700k-sdr', 'w1700k-sigwatch', 'w1700k-sniffer',
-    'w1700k-spectrum',
+    'w1700k-network', 'w1700k-overrides', 'w1700k-radar', 'w1700k-sdr', 'w1700k-sigwatch',
+    'w1700k-sniffer', 'w1700k-spectrum',
 )
 TX_OVERLAY_SCRIPTS = ('w1700k-tx',)
 

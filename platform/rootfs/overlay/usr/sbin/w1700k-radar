@@ -22,6 +22,7 @@ DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=${W1700K_RADAR_BIN:-w1700k-radard}
 DAEMON_NAME=w1700k-radard
 
@@ -31,6 +32,7 @@ die() { say "$*"; exit 1; }
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 	listen=${RADAR_LISTEN:-}
 	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
 	listen=${listen%/*}

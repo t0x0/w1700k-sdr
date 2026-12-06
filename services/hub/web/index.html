@@ -58,6 +58,17 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .toast.show{display:block}
 .toast.ok{border-color:var(--ok);color:var(--ok)}
 .toast.bad{border-color:var(--bad);color:var(--bad)}
+.drawer-bg{display:none;position:fixed;inset:0;background:rgba(1,4,9,.72);z-index:40;align-items:center;justify-content:center;padding:16px}
+.drawer-bg.open{display:flex}
+.drawer{width:100%;max-width:560px;max-height:88vh;overflow:auto;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--bd);padding-bottom:10px}
+.drawer-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(max-width:580px){.drawer-grid{grid-template-columns:1fr}}
+.drawer-grid label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--dim)}
+.drawer-grid input,.drawer-grid select{background:#0b0f14;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:6px 8px;font:inherit;font-size:12px}
+.drawer-grid .ovr-tag{color:var(--warn);font-size:10.5px;margin-left:4px}
+.drawer-foot{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;border-top:1px solid var(--bd);padding-top:10px}
+.drawer-err{color:var(--bad);font-size:12px;display:none}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -104,6 +115,31 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
   </div>
   <div id="cards" class="grid"></div>
 </main>
+<div id="cfg-modal" class="drawer-bg" role="dialog" aria-modal="true" aria-labelledby="cfg-title">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div>
+        <strong id="cfg-title">Configure service</strong>
+        <span id="cfg-badge" class="pill dim" style="margin-left:8px;display:none"></span>
+      </div>
+      <button id="btn-cfg-close" type="button">Close</button>
+    </div>
+    <div class="dim" style="font-size:11.5px">Writes strictly validated keys to <code>/run/w1700k-&lt;svc&gt;/override.conf</code> (tmpfs, zero NAND wear). Use <b>Save to /durable</b> only when you want overrides to persist across reboots.</div>
+    <div id="cfg-err" class="drawer-err"></div>
+    <div id="cfg-fields" class="drawer-grid"></div>
+    <div class="drawer-foot">
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button id="btn-cfg-apply" type="button" class="primary">Apply (tmpfs)</button>
+        <button id="btn-cfg-apply-restart" type="button">Apply &amp; Restart</button>
+        <button id="btn-cfg-reset" type="button" class="danger">Reset Overrides</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button id="btn-cfg-durable" type="button" title="Persist current tmpfs override.conf to /durable across reboots (writes NAND)">Save to /durable</button>
+        <button id="btn-cfg-durable-clear" type="button" class="danger" title="Remove saved persistent override from /durable">Clear /durable</button>
+      </div>
+    </div>
+  </div>
+</div>
 <footer>
   <span>Launching any daemon or Wideband SDR automatically stops the others via unit mutual exclusion.</span>
   <span id="last-upd">Last update: —</span>
@@ -141,8 +177,8 @@ function unitHost() {
   return window.location.hostname || '10.77.0.1';
 }
 
-function spaUrl(port) {
-  return 'http://' + unitHost() + ':' + port + '/';
+function spaUrl(svcId) {
+  return '/svc/' + encodeURIComponent(svcId) + '/';
 }
 
 function ncHost() {
@@ -904,7 +940,7 @@ function render(data) {
       rightAction = `<button type="button" class="${s.running ? 'primary' : ''}" data-act="config" data-svc="tx" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${s.running ? 'Apply Mode Live' : 'Save Mode'}</button>`;
     } else if (s.spa_port > 0) {
       const spaReady = s.running;
-      rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(spaUrl(s.spa_port))}" target="_blank" rel="noopener">Open SPA :${s.spa_port} &#8599;</a>`;
+      rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(spaUrl(s.id))}" title="Proxied via /svc/${esc(s.id)}/ (direct :${s.spa_port})" target="_blank" rel="noopener">Open SPA :${s.spa_port} &#8599;</a>`;
     } else {
       rightAction = `<span class="dim" style="font-size:11px">PCAP-over-IP stream (no separate SPA)</span>`;
     }
@@ -928,6 +964,7 @@ function render(data) {
       <div class="actions">
         <button type="button" class="${isActive ? '' : 'primary'}" data-act="start" data-svc="${esc(s.id)}" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${isActive ? (isSdr ? 'Apply &amp; Restart' : 'Restart / Re-enable') : 'Launch'}</button>
         <button type="button" class="danger" data-act="stop" data-svc="${esc(s.id)}" data-base-disabled="${stopBaseDisabled ? '1' : '0'}" ${(stopBaseDisabled || busyAction) ? 'disabled' : ''}>Stop</button>
+        <button type="button" data-cfg-svc="${esc(s.id)}" data-cfg-name="${esc(s.name)}" data-cfg-active="${isActive ? '1' : '0'}">Configure</button>
         ${rightAction}
       </div>`;
     cards.appendChild(card);
@@ -957,6 +994,9 @@ function render(data) {
   });
   cards.querySelectorAll('button[data-copy]').forEach(btn => {
     btn.addEventListener('click', () => copyText(btn.dataset.copy, btn));
+  });
+  cards.querySelectorAll('button[data-cfg-svc]').forEach(btn => {
+    btn.addEventListener('click', () => openConfigDrawer(btn.dataset.cfgSvc, btn.dataset.cfgName, btn.dataset.cfgActive === '1'));
   });
   const gpsBtn = $('btn-gps-toggle');
   const gpsChk = $('chk-gps-boot');
@@ -1010,9 +1050,168 @@ async function poll() {
   }
 }
 
+const cfgState = {svc: '', name: '', active: false, fields: [], durableAvailable: false, hasOverride: false};
+
+function showCfgErr(msg) {
+  const el = $('cfg-err');
+  if (!msg) {
+    el.style.display = 'none';
+    el.textContent = '';
+  } else {
+    el.style.display = 'block';
+    el.textContent = msg;
+  }
+}
+
+function closeConfigDrawer() {
+  $('cfg-modal').className = 'drawer-bg';
+  cfgState.svc = '';
+  showCfgErr('');
+}
+
+function renderConfigDrawer() {
+  $('cfg-title').textContent = 'Configure ' + (cfgState.name || cfgState.svc);
+  const badge = $('cfg-badge');
+  if (cfgState.hasOverride) {
+    badge.style.display = '';
+    badge.className = 'pill warn';
+    badge.textContent = 'override.conf active';
+  } else {
+    badge.style.display = 'none';
+  }
+  const box = $('cfg-fields');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  for (const f of cfgState.fields) {
+    const lbl = document.createElement('label');
+    const hdr = document.createElement('span');
+    hdr.textContent = f.label || f.key;
+    if (f.overridden) {
+      const ov = document.createElement('span');
+      ov.className = 'ovr-tag';
+      ov.textContent = '(override)';
+      hdr.appendChild(ov);
+    }
+    lbl.appendChild(hdr);
+    let inp;
+    if (f.type === 'enum' && Array.isArray(f.options)) {
+      inp = document.createElement('select');
+      for (const opt of f.options) {
+        const o = document.createElement('option');
+        o.value = opt;
+        o.textContent = opt;
+        if (String(f.value) === String(opt)) o.selected = true;
+        inp.appendChild(o);
+      }
+    } else if (f.type === 'bool') {
+      inp = document.createElement('select');
+      for (const [val, txt] of [['1', '1 (enabled)'], ['0', '0 (disabled)']]) {
+        const o = document.createElement('option');
+        o.value = val;
+        o.textContent = txt;
+        if (String(f.value) === val) o.selected = true;
+        inp.appendChild(o);
+      }
+    } else {
+      inp = document.createElement('input');
+      inp.type = 'text';
+      inp.value = f.value == null ? '' : String(f.value);
+      inp.placeholder = f.default ? ('default: ' + f.default) : 'blank = default';
+    }
+    inp.dataset.cfgKey = f.key;
+    inp.dataset.cfgDefault = f.default == null ? '' : String(f.default);
+    lbl.title = f.key + (f.default ? (' (default ' + f.default + ')') : '');
+    lbl.appendChild(inp);
+    box.appendChild(lbl);
+  }
+  $('btn-cfg-durable').disabled = !cfgState.durableAvailable || !cfgState.hasOverride;
+  $('btn-cfg-durable-clear').disabled = !cfgState.durableAvailable;
+}
+
+async function openConfigDrawer(svc, name, active) {
+  cfgState.svc = svc;
+  cfgState.name = name || svc;
+  cfgState.active = !!active;
+  showCfgErr('');
+  $('cfg-modal').className = 'drawer-bg open';
+  try {
+    const r = await fetch('/api/config/' + encodeURIComponent(svc), {cache: 'no-store'});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    cfgState.fields = Array.isArray(d.fields) ? d.fields : [];
+    cfgState.hasOverride = !!d.has_override;
+    cfgState.durableAvailable = !!d.durable_available;
+    renderConfigDrawer();
+  } catch (e) {
+    showCfgErr('Failed to load config: ' + e);
+  }
+}
+
+function collectCfgValues() {
+  const vals = {};
+  $('cfg-fields').querySelectorAll('[data-cfg-key]').forEach(el => {
+    const v = el.value.trim();
+    if (v !== el.dataset.cfgDefault) vals[el.dataset.cfgKey] = v;
+  });
+  return vals;
+}
+
+async function saveConfig(values, restartAfter) {
+  if (!cfgState.svc) return;
+  showCfgErr('');
+  try {
+    const r = await fetch('/api/config/' + encodeURIComponent(cfgState.svc), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({values}),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showCfgErr(d.error || ('HTTP ' + r.status));
+      return;
+    }
+    showToast('Saved ' + cfgState.svc + ' overrides (' + d.written + ' keys in tmpfs)', true);
+    await openConfigDrawer(cfgState.svc, cfgState.name, cfgState.active);
+    if (restartAfter) {
+      const svc = cfgState.svc;
+      closeConfigDrawer();
+      await doAction(svc, 'start');
+    }
+  } catch (e) {
+    showCfgErr('Save failed: ' + e);
+  }
+}
+
+async function durableConfig(action) {
+  if (!cfgState.svc) return;
+  showCfgErr('');
+  try {
+    const r = await fetch('/api/config/' + encodeURIComponent(cfgState.svc) + '/durable', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action}),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showCfgErr(d.error || d.output || ('HTTP ' + r.status));
+      return;
+    }
+    showToast((action === 'clear' ? 'Cleared /durable override for ' : 'Persisted ' + cfgState.svc + ' overrides to /durable: ') + (d.output || 'ok'), true);
+  } catch (e) {
+    showCfgErr('Durable request failed: ' + e);
+  }
+}
+
 $('btn-refresh').addEventListener('click', poll);
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
 $('btn-ota-confirm').addEventListener('click', confirmOta);
+$('btn-cfg-close').addEventListener('click', closeConfigDrawer);
+$('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && cfgState.svc) closeConfigDrawer(); });
+$('btn-cfg-apply').addEventListener('click', () => saveConfig(collectCfgValues(), false));
+$('btn-cfg-apply-restart').addEventListener('click', () => saveConfig(collectCfgValues(), true));
+$('btn-cfg-reset').addEventListener('click', () => saveConfig({}, false));
+$('btn-cfg-durable').addEventListener('click', () => durableConfig('save'));
+$('btn-cfg-durable-clear').addEventListener('click', () => durableConfig('clear'));
 poll();
 setInterval(poll, 1500);
 </script>

@@ -41,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "health.h"
 
 extern const unsigned char hub_web_index_html[];
@@ -52,6 +53,9 @@ extern const size_t hub_web_index_html_len;
 #define REQ_TIMEOUT_MS 5000
 #define RESP_TIMEOUT_MS 15000
 #define REQ_BUF_MAX 4096
+#define PROXY_BUF_SIZE 16384
+#define PROXY_CONNECT_TIMEOUT_MS 3000
+#define PROXY_IDLE_TIMEOUT_MS 120000
 #define SVC_JSON_MAX 131072
 #define RESP_BUF_MAX 524288
 #define SCRIPT_TIMEOUT_MS 35000
@@ -100,6 +104,8 @@ struct hub_cfg {
 	const char *efr32_script;
 	const char *ota_script;
 	const char *durable_lock;
+	const char *conf_dir;
+	const char *overrides_script;
 	uint64_t ota_poll_idle_ms;
 	uint64_t ota_poll_pending_ms;
 	struct health_paths health;
@@ -109,7 +115,9 @@ struct hub_cfg {
 enum client_mode {
 	CLI_REQ = 0,
 	CLI_WAIT_ACTION,
-	CLI_RESP
+	CLI_RESP,
+	CLI_PROXY_CONNECT,
+	CLI_PROXY_STREAM
 };
 
 struct http_client {
@@ -121,6 +129,18 @@ struct http_client {
 	uint8_t *resp_heap;
 	const uint8_t *resp_ptr;
 	size_t resp_len, resp_sent;
+	/* Non-blocking reverse proxy (/svc/<id>/...) state; buffers allocated only while proxying. */
+	int up_fd;
+	int up_svc_idx;
+	uint16_t up_port;
+	uint8_t up_fallback_tried;
+	uint8_t up_eof;
+	uint8_t up_sent_any;
+	uint8_t *up_req;
+	size_t up_req_len, up_req_sent;
+	uint8_t *up_buf;
+	size_t up_buf_off, up_buf_len;
+	uint64_t up_last_io_ms;
 };
 
 /* Non-blocking child-script job driven by the main poll() loop. */
@@ -131,9 +151,13 @@ struct action_job {
 	int is_gps;
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
 	int is_ota;		/* 1 when running system-update confirm */
+	int is_override;	/* 1 when running w1700k-overrides save|clear <svc> [path] */
 	int svc_idx;		/* single service index, or current index in all-stop */
-	const char *cmd;	/* "start", "stop", "on", "off", or "confirm" */
-	const char *arg2;	/* optional second arg (e.g. "--keep" for w1700k-gps) */
+	const char *cmd;	/* "start", "stop", "on", "off", "confirm", "save", or "clear" */
+	const char *arg2;	/* optional second arg (e.g. "--keep" or service id) */
+	const char *arg3;	/* optional third arg (e.g. override.conf path) */
+	char ov_svc[32];
+	char ov_path[512];
 	pid_t pid;
 	int pipe_fd;
 	uint64_t step_deadline_ms;
@@ -748,6 +772,14 @@ static void close_client(struct hub_server *h, int idx)
 
 	if (h->job.active && h->job.client_idx == idx)
 		h->job.client_idx = -1;
+	if (c->up_fd >= 0) {
+		close(c->up_fd);
+		c->up_fd = -1;
+	}
+	free(c->up_req);
+	c->up_req = NULL;
+	free(c->up_buf);
+	c->up_buf = NULL;
 	free(c->resp_heap);
 	c->resp_heap = NULL;
 	close(c->fd);
@@ -828,7 +860,9 @@ static void job_finish(struct hub_server *h)
 	char resp[4096];
 	struct sb sb;
 	int rc = j->any_fail;
-	const char *svc_name = j->is_ota ? "ota" : (j->is_gps ? "gps" : (j->is_efr32 ? "efr32" : (j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id)));
+	const char *svc_name = j->is_override ? j->ov_svc :
+		(j->is_ota ? "ota" : (j->is_gps ? "gps" : (j->is_efr32 ? "efr32" :
+		(j->is_all ? "all" : h->cfg.svcs[j->svc_idx].id))));
 	const char *out_text = j->is_all ? j->agg_out : j->step_out;
 
 	if (j->is_gps)
@@ -871,8 +905,9 @@ static int job_spawn_step(struct hub_server *h)
 		return 0;
 	}
 
-	const char *script = j->is_ota ? h->cfg.ota_script :
-		(j->is_gps ? h->cfg.gps_script : (j->is_efr32 ? h->cfg.efr32_script : h->cfg.svcs[j->svc_idx].script));
+	const char *script = j->is_override ? h->cfg.overrides_script :
+		(j->is_ota ? h->cfg.ota_script :
+		(j->is_gps ? h->cfg.gps_script : (j->is_efr32 ? h->cfg.efr32_script : h->cfg.svcs[j->svc_idx].script)));
 
 	if (!script || access(script, X_OK) != 0) {
 		snprintf(j->step_out, sizeof(j->step_out), "%s: %s", script ? script : "(null)", strerror(errno));
@@ -929,7 +964,8 @@ static int job_spawn_step(struct hub_server *h)
 			close(pfd[0]);
 		if (pfd[1] > 2)
 			close(pfd[1]);
-		char *argv[4] = { (char *)script, (char *)j->cmd, (char *)j->arg2, NULL };
+		char *argv[5] = { (char *)script, (char *)j->cmd, (char *)j->arg2,
+				  j->arg2 ? (char *)j->arg3 : NULL, NULL };
 
 		execv(script, argv);
 		_exit(127);
@@ -2124,18 +2160,647 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	job_spawn_step(h);
 }
 
-static void handle_request(struct hub_server *h, int cidx)
+/* ---- Runtime Config Drawer API (/api/config/<id>, /api/config/<id>/durable) ------------------ */
+
+static int find_service_idx(const struct hub_server *h, const char *id)
+{
+	if (!id || !*id)
+		return -1;
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		if (strcmp(h->cfg.svcs[i].id, id) == 0) {
+			if (i == SVC_TX && (!h->cfg.svcs[i].script ||
+					    access(h->cfg.svcs[i].script, X_OK) != 0))
+				return -1;
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void handle_config_route(struct hub_server *h, int cidx, const char *method,
+				const char *sub, const char *body)
 {
 	struct http_client *c = &h->clients[cidx];
-	char method[16] = "", path[256] = "";
+	char svc_id[32] = "";
+	int is_durable = 0;
+
+	const char *sl = strchr(sub, '/');
+
+	if (sl) {
+		size_t idlen = (size_t)(sl - sub);
+
+		if (idlen == 0 || idlen >= sizeof(svc_id) || strcmp(sl, "/durable") != 0) {
+			const char *nf = "{\"ok\":false,\"error\":\"not found\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+			return;
+		}
+		memcpy(svc_id, sub, idlen);
+		svc_id[idlen] = '\0';
+		is_durable = 1;
+	} else {
+		if (!*sub || strlen(sub) >= sizeof(svc_id)) {
+			const char *nf = "{\"ok\":false,\"error\":\"not found\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+			return;
+		}
+		snprintf(svc_id, sizeof(svc_id), "%s", sub);
+	}
+
+	int idx = find_service_idx(h, svc_id);
+	const struct cfg_svc_spec *spec = idx >= 0 ? cfg_find_service(svc_id) : NULL;
+
+	if (idx < 0 || !spec) {
+		const char *err = "{\"ok\":false,\"error\":\"unknown or unsupported service\"}\n";
+
+		set_response(c, 404, "Not Found", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	if (!is_durable && !strcmp(method, "GET")) {
+		int dur_ok = h->cfg.overrides_script && access(h->cfg.overrides_script, X_OK) == 0;
+		int n = cfg_build_json(spec, h->cfg.conf_dir, h->cfg.svcs[idx].run_dir,
+				       dur_ok, h->resp_buf, RESP_BUF_MAX);
+		if (n > 0) {
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)h->resp_buf, (size_t)n);
+		} else {
+			const char *err = "{\"ok\":false,\"error\":\"config payload overflow\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)err, strlen(err));
+		}
+		return;
+	}
+
+	if (!is_durable && !strcmp(method, "POST")) {
+		struct cfg_kv kvs[16];
+		char perr[160] = "";
+		int nkvs = cfg_parse_values_json(body, kvs, 16, perr, sizeof(perr));
+
+		if (nkvs < 0) {
+			char resp[256];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, perr[0] ? perr : "invalid config payload");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+		int written = 0;
+
+		if (cfg_write_override_file(spec, h->cfg.svcs[idx].run_dir, kvs, (size_t)nkvs,
+					    &written, perr, sizeof(perr)) != 0) {
+			char resp[256];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, perr[0] ? perr : "invalid config values");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":true,\"service\":");
+		sb_put_json_str(&sb, svc_id);
+		sb_printf(&sb, ",\"written\":%d,\"has_override\":%s}\n",
+			  written, written > 0 ? "true" : "false");
+		set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return;
+	}
+
+	if (is_durable && !strcmp(method, "POST")) {
+		if (h->job.active) {
+			const char *err = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+			set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		if (!h->cfg.overrides_script || access(h->cfg.overrides_script, X_OK) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"w1700k-overrides is not available\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		if (h->ota_probe.active ||
+		    (h->cfg.durable_lock && h->cfg.durable_lock[0] && access(h->cfg.durable_lock, F_OK) == 0)) {
+			const char *err = "{\"ok\":false,\"error\":\"durable storage is busy, retry shortly\"}\n";
+
+			set_response(c, 409, "Conflict", "application/json", (const uint8_t *)err, strlen(err));
+			return;
+		}
+		char act[16] = "save";
+
+		if (body && *body && json_find_val(body, "action") != NULL) {
+			if (!json_get_str(body, "action", act, sizeof(act)) ||
+			    (strcmp(act, "save") != 0 && strcmp(act, "clear") != 0)) {
+				const char *err = "{\"ok\":false,\"error\":\"action must be save or clear\"}\n";
+
+				set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+				return;
+			}
+		}
+		int is_clear = (strcmp(act, "clear") == 0);
+		char ov_path[512] = "";
+
+		if (!is_clear) {
+			if (snprintf(ov_path, sizeof(ov_path), "%s/override.conf", h->cfg.svcs[idx].run_dir) >= (int)sizeof(ov_path) ||
+			    access(ov_path, R_OK) != 0) {
+				const char *err = "{\"ok\":false,\"error\":\"no runtime override to save; apply settings first\"}\n";
+
+				set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+				return;
+			}
+		}
+		memset(&h->job, 0, sizeof(h->job));
+		h->job.active = 1;
+		h->job.client_idx = cidx;
+		h->job.is_override = 1;
+		h->job.svc_idx = idx;
+		h->job.cmd = is_clear ? "clear" : "save";
+		snprintf(h->job.ov_svc, sizeof(h->job.ov_svc), "%s", svc_id);
+		h->job.arg2 = h->job.ov_svc;
+		if (!is_clear) {
+			snprintf(h->job.ov_path, sizeof(h->job.ov_path), "%s", ov_path);
+			h->job.arg3 = h->job.ov_path;
+		}
+		h->job.pid = -1;
+		h->job.pipe_fd = -1;
+		c->mode = CLI_WAIT_ACTION;
+		c->mode_start_ms = now_ms();
+		job_spawn_step(h);
+		return;
+	}
+
+	const char *ma = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+	set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)ma, strlen(ma));
+}
+
+/* ---- Single-Origin Non-Blocking Reverse Proxy (/svc/<id>/...) -------------------------------- */
+
+static int proxy_header_val(const char *req, const char *hdr_end, const char *name,
+			    char *out, size_t cap)
+{
+	size_t nlen = strlen(name);
+	const char *line = strstr(req, "\r\n");
+
+	while (line && line < hdr_end) {
+		line += 2;
+		if (line >= hdr_end)
+			break;
+		const char *eol = strstr(line, "\r\n");
+
+		if (!eol || eol > hdr_end)
+			eol = hdr_end;
+		size_t llen = (size_t)(eol - line);
+
+		if (llen > nlen + 1 && strncasecmp(line, name, nlen) == 0 && line[nlen] == ':') {
+			const char *v = line + nlen + 1;
+
+			while (v < eol && (*v == ' ' || *v == '\t'))
+				v++;
+			size_t vlen = (size_t)(eol - v);
+
+			while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
+				vlen--;
+			if (vlen == 0 || vlen >= cap)
+				return 0;
+			for (size_t i = 0; i < vlen; i++) {
+				unsigned char ch = (unsigned char)v[i];
+
+				if (ch < 0x20 || ch >= 0x7f)
+					return 0;
+			}
+			memcpy(out, v, vlen);
+			out[vlen] = '\0';
+			return 1;
+		}
+		line = eol;
+	}
+	return 0;
+}
+
+static int proxy_safe_subpath(const char *sub)
+{
+	if (!sub || sub[0] != '/')
+		return 0;
+	size_t len = strlen(sub);
+
+	if (len > 440)
+		return 0;
+	const char *q = strchr(sub, '?');
+	size_t plen = q ? (size_t)(q - sub) : len;
+
+	for (size_t i = 0; i < len; i++) {
+		unsigned char ch = (unsigned char)sub[i];
+
+		if (ch <= 0x20 || ch >= 0x7f)
+			return 0;
+	}
+	/* Reject path traversal ("..", "%2e", "%2f", backslash) in path portion */
+	for (size_t i = 0; i < plen; i++) {
+		if (sub[i] == '\\')
+			return 0;
+		if (sub[i] == '.' && i + 1 < plen && sub[i + 1] == '.') {
+			int left_ok = (i == 0 || sub[i - 1] == '/');
+			int right_ok = (i + 2 == plen || sub[i + 2] == '/');
+
+			if (left_ok && right_ok)
+				return 0;
+		}
+		if (sub[i] == '%' && i + 2 < plen) {
+			int h1 = tolower((unsigned char)sub[i + 1]);
+			int h2 = tolower((unsigned char)sub[i + 2]);
+
+			if ((h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+			    (h1 == '5' && h2 == 'c') ||
+			    (h1 == '0' && (h2 == '0' || h2 == 'a' || h2 == 'd')))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+static uint32_t proxy_primary_ip(const struct hub_server *h)
+{
+	if (h->addr.sin_addr.s_addr == htonl(INADDR_ANY))
+		return htonl(INADDR_LOOPBACK);
+	return h->addr.sin_addr.s_addr;
+}
+
+static int proxy_open_upstream(uint32_t ip_be, uint16_t port, int *connected_now)
+{
+	*connected_now = 0;
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return -1;
+	int one = 1;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = ip_be;
+	int r = connect(fd, (const struct sockaddr *)&sa, sizeof(sa));
+
+	if (r == 0) {
+		*connected_now = 1;
+		return fd;
+	}
+	if (errno == EINPROGRESS)
+		return fd;
+	close(fd);
+	return -1;
+}
+
+static void proxy_fail_502(struct http_client *c)
+{
+	if (c->up_fd >= 0) {
+		close(c->up_fd);
+		c->up_fd = -1;
+	}
+	free(c->up_req);
+	c->up_req = NULL;
+	free(c->up_buf);
+	c->up_buf = NULL;
+	const char *err = "{\"ok\":false,\"error\":\"upstream service unavailable\"}\n";
+
+	set_response(c, 502, "Bad Gateway", "application/json", (const uint8_t *)err, strlen(err));
+}
+
+static void start_proxy(struct hub_server *h, int cidx, const char *method,
+			const char *raw_target, const char *hdr_end, size_t body_len)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0 &&
+	    strcmp(method, "POST") != 0 && strcmp(method, "PUT") != 0 &&
+	    strcmp(method, "DELETE") != 0) {
+		const char *err = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	const char *rest = raw_target + 5;	/* after "/svc/" */
+	const char *sl = strchr(rest, '/');
+	const char *qm = strchr(rest, '?');
+	const char *id_end = sl;
+
+	if (!id_end || (qm && qm < id_end))
+		id_end = qm;
+	size_t id_len = id_end ? (size_t)(id_end - rest) : strlen(rest);
+	char svc_id[32];
+
+	if (id_len == 0 || id_len >= sizeof(svc_id)) {
+		const char *nf = "{\"ok\":false,\"error\":\"unknown service\"}\n";
+
+		set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+		return;
+	}
+	memcpy(svc_id, rest, id_len);
+	svc_id[id_len] = '\0';
+
+	/* Strict allowlist: ONLY known local HTTP SPA services (never TX raw TCP :7702 or arbitrary host). */
+	int idx = find_service_idx(h, svc_id);
+
+	if (idx < 0 || idx == SVC_TX || h->cfg.svcs[idx].spa_port <= 0) {
+		const char *nf = "{\"ok\":false,\"error\":\"unknown or non-HTTP service\"}\n";
+
+		set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+		return;
+	}
+
+	/* Redirect /svc/<id> (no trailing slash) -> /svc/<id>/ so relative SPA URLs resolve cleanly. */
+	if (!sl || (qm && qm < sl)) {
+		if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
+			const char *nf = "{\"ok\":false,\"error\":\"trailing slash required\"}\n";
+
+			set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
+			return;
+		}
+		char rdr[256];
+		int rlen = snprintf(rdr, sizeof(rdr),
+				    "HTTP/1.1 302 Found\r\n"
+				    "Location: /svc/%s/\r\n"
+				    "Content-Length: 0\r\n"
+				    "Connection: close\r\n\r\n", svc_id);
+		if (rlen <= 0 || (size_t)rlen >= sizeof(rdr)) {
+			close_client(h, cidx);
+			return;
+		}
+		uint8_t *buf = malloc((size_t)rlen);
+
+		free(c->resp_heap);
+		c->resp_heap = buf;
+		c->resp_ptr = buf;
+		c->resp_len = buf ? (size_t)rlen : 0;
+		c->resp_sent = 0;
+		if (buf)
+			memcpy(buf, rdr, (size_t)rlen);
+		c->mode = CLI_RESP;
+		c->mode_start_ms = now_ms();
+		return;
+	}
+
+	if (!proxy_safe_subpath(sl)) {
+		const char *err = "{\"ok\":false,\"error\":\"invalid proxy path\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	uint16_t port = (uint16_t)h->cfg.svcs[idx].spa_port;
+	char ct[128] = "", acc[128] = "", lei[128] = "";
+	int has_ct = proxy_header_val(c->req, hdr_end, "Content-Type", ct, sizeof(ct));
+	int has_acc = proxy_header_val(c->req, hdr_end, "Accept", acc, sizeof(acc));
+	int has_lei = proxy_header_val(c->req, hdr_end, "Last-Event-ID", lei, sizeof(lei));
+
+	char hdr[1024];
+	struct sb sb;
+
+	sb_init(&sb, hdr, sizeof(hdr));
+	sb_printf(&sb, "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n",
+		  method, sl, (unsigned)port);
+	if (has_ct)
+		sb_printf(&sb, "Content-Type: %s\r\n", ct);
+	if (has_acc)
+		sb_printf(&sb, "Accept: %s\r\n", acc);
+	if (has_lei)
+		sb_printf(&sb, "Last-Event-ID: %s\r\n", lei);
+	if (body_len > 0)
+		sb_printf(&sb, "Content-Length: %zu\r\n", body_len);
+	sb_puts(&sb, "\r\n");
+	if (sb.truncated) {
+		const char *err = "{\"ok\":false,\"error\":\"proxy header overflow\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	uint8_t *req_buf = malloc(sb.len + body_len);
+	uint8_t *up_buf = malloc(PROXY_BUF_SIZE);
+
+	if (!req_buf || !up_buf) {
+		free(req_buf);
+		free(up_buf);
+		proxy_fail_502(c);
+		return;
+	}
+	memcpy(req_buf, sb.buf, sb.len);
+	if (body_len > 0)
+		memcpy(req_buf + sb.len, hdr_end + 4, body_len);
+
+	uint32_t ip = proxy_primary_ip(h);
+	int connected = 0;
+	int ufd = proxy_open_upstream(ip, port, &connected);
+	uint8_t fb_tried = (ip == htonl(INADDR_LOOPBACK)) ? 1 : 0;
+
+	if (ufd < 0 && !fb_tried) {
+		fb_tried = 1;
+		ufd = proxy_open_upstream(htonl(INADDR_LOOPBACK), port, &connected);
+	}
+	if (ufd < 0) {
+		free(req_buf);
+		free(up_buf);
+		proxy_fail_502(c);
+		return;
+	}
+
+	c->up_fd = ufd;
+	c->up_svc_idx = idx;
+	c->up_port = port;
+	c->up_fallback_tried = fb_tried;
+	c->up_eof = 0;
+	c->up_sent_any = 0;
+	c->up_req = req_buf;
+	c->up_req_len = sb.len + body_len;
+	c->up_req_sent = 0;
+	c->up_buf = up_buf;
+	c->up_buf_off = 0;
+	c->up_buf_len = 0;
+	c->mode = connected ? CLI_PROXY_STREAM : CLI_PROXY_CONNECT;
+	c->mode_start_ms = now_ms();
+	c->up_last_io_ms = c->mode_start_ms;
+}
+
+static void step_proxy(struct hub_server *h, int cidx, uint64_t now,
+		       short *out_cli_ev, short *out_up_ev)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	*out_cli_ev = 0;
+	*out_up_ev = 0;
+
+	if (c->mode == CLI_PROXY_CONNECT) {
+		struct pollfd p = { .fd = c->up_fd, .events = POLLOUT };
+		int pr = poll(&p, 1, 0);
+
+		if (pr > 0) {
+			int so_err = 0;
+			socklen_t slen = sizeof(so_err);
+
+			if (getsockopt(c->up_fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+				if (!c->up_fallback_tried) {
+					close(c->up_fd);
+					c->up_fallback_tried = 1;
+					int connected = 0;
+
+					c->up_fd = proxy_open_upstream(htonl(INADDR_LOOPBACK), c->up_port, &connected);
+					if (c->up_fd >= 0) {
+						c->mode = connected ? CLI_PROXY_STREAM : CLI_PROXY_CONNECT;
+						c->mode_start_ms = now;
+						c->up_last_io_ms = now;
+						if (c->mode == CLI_PROXY_CONNECT) {
+							*out_up_ev = POLLOUT;
+							return;
+						}
+					} else {
+						proxy_fail_502(c);
+						return;
+					}
+				} else {
+					proxy_fail_502(c);
+					return;
+				}
+			} else {
+				c->mode = CLI_PROXY_STREAM;
+				c->up_last_io_ms = now;
+			}
+		} else if (now >= c->mode_start_ms && now - c->mode_start_ms >= PROXY_CONNECT_TIMEOUT_MS) {
+			proxy_fail_502(c);
+			return;
+		} else {
+			*out_up_ev = POLLOUT;
+			return;
+		}
+	}
+
+	if (c->mode != CLI_PROXY_STREAM)
+		return;
+
+	/* Detect immediate client disconnect (e.g. closed SSE/MJPEG browser tab). */
+	char peek = 0;
+	ssize_t pr = recv(c->fd, &peek, 1, MSG_PEEK);
+
+	if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+		close_client(h, cidx);
+		return;
+	}
+
+	/* 1. Forward reconstructed request to upstream */
+	while (c->up_fd >= 0 && c->up_req_sent < c->up_req_len) {
+		ssize_t n = send(c->up_fd, c->up_req + c->up_req_sent,
+				 c->up_req_len - c->up_req_sent, MSG_NOSIGNAL);
+		if (n > 0) {
+			c->up_req_sent += (size_t)n;
+			c->up_last_io_ms = now;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			break;
+		} else {
+			if (!c->up_sent_any)
+				proxy_fail_502(c);
+			else
+				close_client(h, cidx);
+			return;
+		}
+	}
+
+	/* 2. Pump upstream -> buffer -> client (zero buffering lag for SSE/MJPEG) */
+	for (int iter = 0; iter < 8; iter++) {
+		if (c->up_buf_off == c->up_buf_len) {
+			c->up_buf_off = 0;
+			c->up_buf_len = 0;
+		}
+		int progressed = 0;
+
+		if (c->up_fd >= 0 && !c->up_eof && c->up_buf_len < PROXY_BUF_SIZE) {
+			ssize_t n = recv(c->up_fd, c->up_buf + c->up_buf_len,
+					 PROXY_BUF_SIZE - c->up_buf_len, 0);
+			if (n > 0) {
+				c->up_buf_len += (size_t)n;
+				c->up_last_io_ms = now;
+				progressed = 1;
+			} else if (n == 0) {
+				c->up_eof = 1;
+				close(c->up_fd);
+				c->up_fd = -1;
+			} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				c->up_eof = 1;
+				close(c->up_fd);
+				c->up_fd = -1;
+			}
+		}
+		while (c->up_buf_off < c->up_buf_len) {
+			ssize_t n = send(c->fd, c->up_buf + c->up_buf_off,
+					 c->up_buf_len - c->up_buf_off, MSG_NOSIGNAL);
+			if (n > 0) {
+				c->up_buf_off += (size_t)n;
+				c->up_sent_any = 1;
+				c->up_last_io_ms = now;
+				progressed = 1;
+			} else if (n < 0 && errno == EINTR) {
+				continue;
+			} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				break;
+			} else {
+				close_client(h, cidx);
+				return;
+			}
+		}
+		if (c->up_buf_off == c->up_buf_len) {
+			c->up_buf_off = 0;
+			c->up_buf_len = 0;
+		}
+		if (!progressed)
+			break;
+	}
+
+	if (c->up_eof && c->up_buf_off == c->up_buf_len) {
+		if (!c->up_sent_any)
+			proxy_fail_502(c);
+		else
+			close_client(h, cidx);
+		return;
+	}
+
+	if (now >= c->up_last_io_ms && now - c->up_last_io_ms >= PROXY_IDLE_TIMEOUT_MS) {
+		close_client(h, cidx);
+		return;
+	}
+
+	*out_cli_ev = POLLIN | (c->up_buf_off < c->up_buf_len ? POLLOUT : 0);
+	if (c->up_fd >= 0) {
+		*out_up_ev = (c->up_req_sent < c->up_req_len ? POLLOUT : 0) |
+			     (!c->up_eof && c->up_buf_len < PROXY_BUF_SIZE ? POLLIN : 0);
+	}
+}
+
+static void handle_request(struct hub_server *h, int cidx, size_t body_len)
+{
+	struct http_client *c = &h->clients[cidx];
+	char method[16] = "", raw_target[512] = "", path[512] = "";
 	const char *hdr_end = strstr(c->req, "\r\n\r\n");
 
 	if (!hdr_end)
 		return;
-	if (sscanf(c->req, "%15s %255s", method, path) != 2) {
+	if (sscanf(c->req, "%15s %511s", method, raw_target) != 2) {
 		set_response(c, 400, "Bad Request", "text/plain", (const uint8_t *)"bad request\n", 12);
 		return;
 	}
+	snprintf(path, sizeof(path), "%s", raw_target);
 	char *q = strchr(path, '?');
 
 	if (q)
@@ -2161,6 +2826,11 @@ static void handle_request(struct hub_server *h, int cidx)
 			memcpy(buf, resp, rlen);
 		c->mode = CLI_RESP;
 		c->mode_start_ms = now_ms();
+		return;
+	}
+
+	if (strncmp(raw_target, "/svc/", 5) == 0) {
+		start_proxy(h, cidx, method, raw_target, hdr_end, body_len);
 		return;
 	}
 
@@ -2196,19 +2866,28 @@ static void handle_request(struct hub_server *h, int cidx)
 		return;
 	}
 
+	if (strncmp(path, "/api/config/", 12) == 0) {
+		handle_config_route(h, cidx, method, path + 12, hdr_end + 4);
+		return;
+	}
+
 	const char *nf = "{\"error\":\"not found\"}\n";
 
 	set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
 }
 
-static short step_client(struct hub_server *h, int cidx, uint64_t now)
+static void step_client(struct hub_server *h, int cidx, uint64_t now,
+			short *out_cli_ev, short *out_up_ev)
 {
 	struct http_client *c = &h->clients[cidx];
+
+	*out_cli_ev = 0;
+	*out_up_ev = 0;
 
 	if (c->mode == CLI_REQ) {
 		if (now >= c->mode_start_ms && now - c->mode_start_ms >= REQ_TIMEOUT_MS) {
 			close_client(h, cidx);
-			return 0;
+			return;
 		}
 		ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
 
@@ -2235,7 +2914,7 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now)
 				} else if (have_body >= content_len) {
 					/* NUL-terminate strictly at Content-Length boundary (no pipelined bleed). */
 					c->req[hdr_len + content_len] = '\0';
-					handle_request(h, cidx);
+					handle_request(h, cidx, content_len);
 				}
 			} else if (c->req_len >= sizeof(c->req) - 1) {
 				set_response(c, 413, "Payload Too Large", "text/plain",
@@ -2243,33 +2922,41 @@ static short step_client(struct hub_server *h, int cidx, uint64_t now)
 			}
 		} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 			close_client(h, cidx);
-			return 0;
+			return;
 		}
 	}
 
 	if (c->mode == CLI_WAIT_ACTION)
-		return 0;	/* waiting for async job_step(); don't poll POLLIN/POLLOUT */
+		return;	/* waiting for async job_step(); don't poll POLLIN/POLLOUT */
+
+	if (c->mode == CLI_PROXY_CONNECT || c->mode == CLI_PROXY_STREAM) {
+		step_proxy(h, cidx, now, out_cli_ev, out_up_ev);
+		if (c->fd < 0 || c->mode != CLI_RESP)
+			return;
+	}
 
 	if (c->mode == CLI_RESP) {
 		if (now >= c->mode_start_ms && now - c->mode_start_ms >= RESP_TIMEOUT_MS) {
 			close_client(h, cidx);
-			return 0;
+			return;
 		}
 		while (c->resp_sent < c->resp_len) {
 			ssize_t n = send(c->fd, c->resp_ptr + c->resp_sent, c->resp_len - c->resp_sent, MSG_NOSIGNAL);
 
 			if (n <= 0) {
-				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-					return POLLOUT;
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+					*out_cli_ev = POLLOUT;
+					return;
+				}
 				close_client(h, cidx);
-				return 0;
+				return;
 			}
 			c->resp_sent += (size_t)n;
 		}
 		close_client(h, cidx);
-		return 0;
+		return;
 	}
-	return POLLIN;
+	*out_cli_ev = POLLIN;
 }
 
 static void accept_clients(struct hub_server *h)
@@ -2291,6 +2978,7 @@ static void accept_clients(struct hub_server *h)
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 		memset(c, 0, sizeof(*c));
 		c->fd = fd;
+		c->up_fd = -1;
 		c->mode = CLI_REQ;
 		c->mode_start_ms = now_ms();
 	}
@@ -2331,6 +3019,7 @@ static int usage(void)
 	fprintf(stderr,
 		"usage: w1700k-hubd [--listen ADDRESS] [--port N] [--state FILE] [--status FILE] [--port-file FILE]\n"
 		"       [--ota-script PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
+		"       [--conf-dir DIR] [--overrides-script PATH]\n"
 		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
 		"       [--board-file FILE] [--uptime-file FILE]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
@@ -2379,6 +3068,10 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->ota_script = v;
 		} else if (!strcmp(a, "--durable-lock")) {
 			c->durable_lock = v;
+		} else if (!strcmp(a, "--conf-dir")) {
+			c->conf_dir = v;
+		} else if (!strcmp(a, "--overrides-script")) {
+			c->overrides_script = v;
 		} else if (!strcmp(a, "--ota-poll-ms")) {
 			char *end = NULL;
 
@@ -2523,6 +3216,8 @@ int main(int argc, char **argv)
 		.efr32_script = "/usr/sbin/w1700k-efr32",
 		.ota_script = "/usr/sbin/system-update",
 		.durable_lock = "/run/durable.lock",
+		.conf_dir = "/etc/w1700k",
+		.overrides_script = "/usr/sbin/w1700k-overrides",
 		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
 		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
 		.svcs = {
@@ -2652,8 +3347,10 @@ int main(int argc, char **argv)
 		return usage();
 	}
 	h->bound_port = h->cfg.port;
-	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
+	for (int i = 0; i < HTTP_CLIENTS_MAX; i++) {
 		h->clients[i].fd = -1;
+		h->clients[i].up_fd = -1;
+	}
 	h->radio_buf = malloc(16384);
 	h->svc_buf = malloc(SVC_JSON_MAX);
 	h->resp_buf = malloc(RESP_BUF_MAX);
@@ -2683,7 +3380,7 @@ int main(int argc, char **argv)
 	ota_probe_tick(h, last_bind_ms);
 
 	while (!stopping) {
-		struct pollfd fds[HTTP_CLIENTS_MAX + 3];
+		struct pollfd fds[HTTP_CLIENTS_MAX * 2 + 3];
 		int n = 0;
 		uint64_t now = now_ms();
 
@@ -2708,10 +3405,13 @@ int main(int argc, char **argv)
 
 			if (c->fd < 0)
 				continue;
-			short ev = step_client(h, i, now);
+			short cli_ev = 0, up_ev = 0;
 
-			if (c->fd >= 0 && ev)
-				fds[n++] = (struct pollfd){ .fd = c->fd, .events = ev };
+			step_client(h, i, now, &cli_ev, &up_ev);
+			if (c->fd >= 0 && cli_ev)
+				fds[n++] = (struct pollfd){ .fd = c->fd, .events = cli_ev };
+			if (c->fd >= 0 && c->up_fd >= 0 && up_ev)
+				fds[n++] = (struct pollfd){ .fd = c->up_fd, .events = up_ev };
 		}
 		poll(fds, (nfds_t)n, TICK_MS);
 		if (h->listener >= 0)

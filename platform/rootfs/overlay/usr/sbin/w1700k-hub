@@ -124,6 +124,9 @@ running() { pidof "$DAEMON" > /dev/null 2>&1; }
 run() {
 	settings
 	mkdir -p "$RUN"
+	if [ ! -e /run/w1700k-overrides.restored ] && [ -x /usr/sbin/w1700k-overrides ]; then
+		/usr/sbin/w1700k-overrides restore >/dev/null 2>&1 || :
+	fi
 	if [ -e "$HOLD" ] || { [ "$HUB_ENABLE" != 1 ] && [ ! -e "$RUN/wanted" ]; }; then
 		exec sleep 5
 	fi

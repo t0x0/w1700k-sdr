@@ -17,6 +17,7 @@
 #define MAX_FRAME_SLOTS        900
 #define MAX_FRAME_DURATION_SEC 0.25
 #define FRAME_GAP_SPLIT_SEC    0.022
+#define ARQ_PENDING_WINDOW_SEC 0.018
 #define POST_EOI_HOLDOFF_SEC   0.045
 #define MAX_IDLE_PENDING       3
 #define VIEWER_ACTIVE_TTL_MS   10000
@@ -38,6 +39,7 @@ struct frame_pkt_slot {
 	int unw_seq;
 	int dt_mismatch;
 	int tdm_wrap;
+	uint8_t arq_inserted;
 	uint8_t data[31];
 	uint8_t len;
 };
@@ -59,6 +61,25 @@ struct pending_idle_frame {
 	int64_t now_ms;
 	struct frame_pkt_slot *slots;
 	int slot_count;
+};
+
+struct pending_arq_frame {
+	int active;
+	int dirty;
+	int already_repaired;
+	int has_start_anchor;
+	int has_end_anchor;
+	int short_tdm_frame;
+	uint8_t frame_q_level;
+	uint8_t start_seq;
+	int expected_frame_pkts;
+	int max_unw;
+	int missing_count;
+	int64_t now_ms;
+	double eoi_ts;
+	struct frame_pkt_slot *slots;
+	int slot_count;
+	int slot_cap;
 };
 
 struct esbv_video_stream {
@@ -98,16 +119,22 @@ struct esbv_video_stream {
 	int has_last_seq;
 	int last_was_eoi;
 	int unw_seq;
+	uint8_t frame_start_seq;
+	int frame_arq_repaired;
 
 	struct frame_pkt_slot cur_slots[MAX_FRAME_SLOTS];
 	int cur_slot_count;
 	uint8_t cur_quality;
 	char aligned_mode[24];
 
+	struct pending_arq_frame pending_arq;
+
 	uint64_t expected_pkts;
 	uint64_t received_pkts;
 	uint64_t video_pkts;
 	uint64_t audio_pkts;
+	uint64_t arq_recovered_pkts;
+	uint64_t arq_repaired_frames;
 
 	struct cached_slice *slice_cache;
 	int slice_rows;
@@ -628,8 +655,11 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 				     const struct frame_pkt_slot *slots, int slot_count,
 				     int has_start_anchor, int has_end_anchor,
 				     int short_tdm_frame, uint8_t frame_q_level,
-				     int expected_frame_pkts, int64_t now_ms, int count_stats)
+				     int expected_frame_pkts, int64_t now_ms, int count_stats,
+				     int *out_arq_repaired)
 {
+	if (out_arq_repaired)
+		*out_arq_repaired = 0;
 	if (slot_count <= 0 || (!has_start_anchor && !has_end_anchor))
 		return 0;
 
@@ -682,6 +712,16 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 						pos += slots[i].len;
 					}
 					if (esbv_validate_jpeg_scan(scan, raw_len)) {
+						int any_arq = 0;
+
+						for (int i = 0; i < slot_count; i++) {
+							if (slots[i].arq_inserted) {
+								any_arq = 1;
+								break;
+							}
+						}
+						if (out_arq_repaired && any_arq)
+							*out_arq_repaired = 1;
 						cache_lossless_rows_locked(d, scan, raw_len,
 									   d->active_q_level, now_ms);
 						uint64_t notify_seq = 0;
@@ -764,14 +804,19 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 	int seg_cap = 32;
 	int seg_count = 0;
 	struct esbv_rst_seg *segs = calloc((size_t)seg_cap, sizeof(*segs));
+	uint8_t *seg_has_arq = calloc((size_t)seg_cap, sizeof(*seg_has_arq));
 
-	if (!segs)
+	if (!segs || !seg_has_arq) {
+		free(segs);
+		free(seg_has_arq);
 		return 0;
+	}
 
 	int cur_rst = has_start_anchor ? -1 : -2;
 	int cur_start_pkt = slots[0].unw_seq;
 	int cur_clean = has_start_anchor && (slots[0].unw_seq == 0);
 	int cur_max_lost = 0;
+	int cur_has_arq = 0;
 	struct byte_vec cur_buf = { 0 };
 	uint8_t *cur_prefix = NULL;
 	size_t cur_prefix_len = 0;
@@ -784,9 +829,13 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 		if (seg_count >= seg_cap) { \
 			int ncap = seg_cap * 2; \
 			struct esbv_rst_seg *ns = realloc(segs, (size_t)ncap * sizeof(*ns)); \
-			if (ns) { \
+			uint8_t *na = ns ? realloc(seg_has_arq, (size_t)ncap * sizeof(*na)) : NULL; \
+			if (ns && na) { \
 				segs = ns; \
+				seg_has_arq = na; \
 				seg_cap = ncap; \
+			} else if (ns) { \
+				segs = ns; \
 			} \
 		} \
 		if (seg_count < seg_cap) { \
@@ -807,6 +856,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 					cur_prefix = NULL; \
 					cur_prefix_len = 0; \
 				} \
+				seg_has_arq[seg_count] = (uint8_t)(cur_has_arq ? 1 : 0); \
 				segs[seg_count++] = (struct esbv_rst_seg){ \
 					.unw_pkt = cur_start_pkt, \
 					.end_pkt = (END_PKT), \
@@ -861,6 +911,9 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 			}
 		}
 
+		if (sl->arq_inserted)
+			cur_has_arq = 1;
+
 		/* Boundary FF -> D0..D7 across consecutive packets */
 		if (has_prev && contiguous && prev_last_byte == 0xFF &&
 		    blen > 0 && b[0] >= 0xD0 && b[0] <= 0xD7) {
@@ -875,6 +928,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 			cur_buf.len = 0;
 			b++;
 			blen--;
+			cur_has_arq = (blen > 0 && sl->arq_inserted) ? 1 : 0;
 		}
 
 		size_t start = 0;
@@ -890,6 +944,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 				prefix_frozen = 0;
 				cur_buf.len = 0;
 				start = k + 2;
+				cur_has_arq = (start < blen && sl->arq_inserted) ? 1 : 0;
 				k++;
 			}
 		}
@@ -920,6 +975,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 						     has_start_anchor, has_end_anchor,
 						     rows, row_map);
 			int updated = 0;
+			int arq_clean_rows = 0;
 
 			for (int i = 0; i < seg_count; i++) {
 				int row_idx = row_map[i];
@@ -949,6 +1005,8 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 								d->slice_cache[row_idx].q_level = d->active_q_level;
 								d->slice_cache[row_idx].updated_ms = now_ms;
 								updated++;
+								if (seg_has_arq[i])
+									arq_clean_rows++;
 								san = NULL;
 							}
 							free(san);
@@ -1002,6 +1060,8 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 				}
 			}
 
+			if (out_arq_repaired && arq_clean_rows > 0)
+				*out_arq_repaired = 1;
 			if (updated > 0) {
 				if (!count_stats) {
 					d->latest_stale = 1;
@@ -1033,6 +1093,7 @@ static uint64_t process_frame_locked(struct esbv_video_stream *d,
 		free(segs[i].prefix_data);
 	}
 	free(segs);
+	free(seg_has_arq);
 	return notify_seq;
 }
 
@@ -1053,7 +1114,7 @@ static void materialize_idle_frames_locked(struct esbv_video_stream *d)
 		process_frame_locked(d, pf->slots, pf->slot_count,
 				     pf->has_start_anchor, pf->has_end_anchor,
 				     pf->short_tdm_frame, pf->frame_q_level,
-				     pf->expected_frame_pkts, pf->now_ms, 0);
+				     pf->expected_frame_pkts, pf->now_ms, 0, NULL);
 		free_idle_frame(pf);
 	}
 	d->idle_pending_count = 0;
@@ -1076,6 +1137,204 @@ static void ensure_latest_jpeg_locked(struct esbv_video_stream *d)
 	}
 }
 
+static int arq_find_unique_hole(const struct frame_pkt_slot *slots, int slot_count,
+				uint8_t start_seq, int max_unw, uint8_t wire_seq)
+{
+	if (slot_count <= 0 || max_unw <= 0)
+		return -1;
+	if (start_seq < 1 || start_seq > 254 || wire_seq < 1 || wire_seq > 254)
+		return -1;
+	int off = esbv_seq_delta_254(start_seq, wire_seq, NULL);
+	int match = -1;
+
+	for (int cand = off; cand < max_unw; cand += 254) {
+		if (cand <= 0)
+			continue;
+		int lo = 0, hi = slot_count - 1;
+		int found = 0;
+
+		while (lo <= hi) {
+			int mid = lo + (hi - lo) / 2;
+
+			if (slots[mid].unw_seq == cand) {
+				found = 1;
+				break;
+			}
+			if (slots[mid].unw_seq < cand)
+				lo = mid + 1;
+			else
+				hi = mid - 1;
+		}
+		if (!found) {
+			if (match >= 0)
+				return -1; /* Ambiguous across multiple TDM cycles */
+			match = cand;
+		}
+	}
+	return match;
+}
+
+static int arq_insert_slot_sorted(struct frame_pkt_slot *slots, int *slot_count, int cap,
+				  int target_unw, const uint8_t data[31])
+{
+	if (!slots || !slot_count || *slot_count >= cap || target_unw <= 0)
+		return 0;
+	if (find_eoi(data, 31) >= 0)
+		return 0;
+
+	int n = *slot_count;
+	int lo = 0, hi = n;
+
+	while (lo < hi) {
+		int mid = lo + (hi - lo) / 2;
+
+		if (slots[mid].unw_seq < target_unw)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < n && slots[lo].unw_seq == target_unw)
+		return 0;
+
+	if (lo < n) {
+		memmove(&slots[lo + 1], &slots[lo],
+			(size_t)(n - lo) * sizeof(*slots));
+	}
+	slots[lo].unw_seq = target_unw;
+	slots[lo].dt_mismatch = 0;
+	slots[lo].tdm_wrap = 0;
+	slots[lo].arq_inserted = 1;
+	slots[lo].len = 31;
+	memcpy(slots[lo].data, data, 31);
+	*slot_count = n + 1;
+	return 1;
+}
+
+static void clear_pending_arq_locked(struct esbv_video_stream *d)
+{
+	free(d->pending_arq.slots);
+	memset(&d->pending_arq, 0, sizeof(d->pending_arq));
+}
+
+static void save_pending_arq_locked(struct esbv_video_stream *d, int64_t now_ms,
+				    double eoi_ts, int has_end_anchor)
+{
+	clear_pending_arq_locked(d);
+	if (d->cur_slot_count < 8 || d->cur_slot_count >= MAX_FRAME_SLOTS)
+		return;
+	if (!d->has_start_anchor && !has_end_anchor)
+		return;
+	if (d->frame_start_seq < 1 || d->frame_start_seq > 254)
+		return;
+
+	int max_unw = d->cur_slots[d->cur_slot_count - 1].unw_seq;
+	int min_unw = d->cur_slots[0].unw_seq;
+
+	if (min_unw != 0 || max_unw <= 0 || max_unw >= MAX_FRAME_SLOTS)
+		return;
+	int missing = (max_unw + 1) - d->cur_slot_count;
+
+	if (missing <= 0)
+		return;
+
+	int cap = max_unw + 1;
+
+	if (cap > MAX_FRAME_SLOTS)
+		cap = MAX_FRAME_SLOTS;
+	struct frame_pkt_slot *cp = malloc((size_t)cap * sizeof(*cp));
+
+	if (!cp)
+		return;
+	memcpy(cp, d->cur_slots, (size_t)d->cur_slot_count * sizeof(*cp));
+	d->pending_arq.active = 1;
+	d->pending_arq.dirty = 0;
+	d->pending_arq.already_repaired = d->frame_arq_repaired;
+	d->pending_arq.has_start_anchor = d->has_start_anchor;
+	d->pending_arq.has_end_anchor = has_end_anchor;
+	d->pending_arq.short_tdm_frame = d->short_tdm_frame;
+	d->pending_arq.frame_q_level = d->frame_q_level;
+	d->pending_arq.start_seq = d->frame_start_seq;
+	d->pending_arq.expected_frame_pkts = d->expected_frame_pkts;
+	d->pending_arq.max_unw = max_unw;
+	d->pending_arq.missing_count = missing;
+	d->pending_arq.now_ms = now_ms;
+	d->pending_arq.eoi_ts = eoi_ts;
+	d->pending_arq.slots = cp;
+	d->pending_arq.slot_count = d->cur_slot_count;
+	d->pending_arq.slot_cap = cap;
+}
+
+static uint64_t flush_pending_arq_locked(struct esbv_video_stream *d, int64_t now_ms)
+{
+	struct pending_arq_frame *pa = &d->pending_arq;
+
+	if (!pa->active)
+		return 0;
+	uint64_t notify_seq = 0;
+
+	if (pa->dirty && pa->slots && pa->slot_count > 0) {
+		int arq_repaired = 0;
+		int64_t use_ms = now_ms > 0 ? now_ms : pa->now_ms;
+
+		if (d->idle_pending_count > 0 &&
+		    d->idle_pending[d->idle_pending_count - 1].now_ms == pa->now_ms) {
+			struct frame_pkt_slot *cp = malloc((size_t)pa->slot_count * sizeof(*cp));
+
+			if (cp) {
+				memcpy(cp, pa->slots, (size_t)pa->slot_count * sizeof(*cp));
+				free(d->idle_pending[d->idle_pending_count - 1].slots);
+				d->idle_pending[d->idle_pending_count - 1].slots = cp;
+				d->idle_pending[d->idle_pending_count - 1].slot_count = pa->slot_count;
+			}
+			for (int i = 0; i < d->idle_pending_count; i++) {
+				struct pending_idle_frame *pf = &d->idle_pending[i];
+				int rep_i = 0;
+
+				process_frame_locked(d, pf->slots, pf->slot_count,
+						     pf->has_start_anchor, pf->has_end_anchor,
+						     pf->short_tdm_frame, pf->frame_q_level,
+						     pf->expected_frame_pkts, pf->now_ms, 0, &rep_i);
+				if (i == d->idle_pending_count - 1)
+					arq_repaired = rep_i;
+				free_idle_frame(pf);
+			}
+			d->idle_pending_count = 0;
+		} else {
+			process_frame_locked(d, pa->slots, pa->slot_count,
+					     pa->has_start_anchor, pa->has_end_anchor,
+					     pa->short_tdm_frame, pa->frame_q_level,
+					     pa->expected_frame_pkts, use_ms, 0, &arq_repaired);
+		}
+
+		if (arq_repaired) {
+			if (!pa->already_repaired)
+				d->arq_repaired_frames++;
+			if (d->frames_decoded == 0) {
+				int rows = d->slice_rows > 0 ? d->slice_rows : 17;
+
+				record_frame_stats_locked(d, rows, use_ms);
+			}
+			if (d->sub_count > 0 && d->slice_rows > 0) {
+				size_t jlen = 0;
+				uint8_t *jpg = stitch_raw_jpeg_locked(d, d->slice_rows, &jlen);
+
+				if (jpg) {
+					free(d->latest_jpeg);
+					d->latest_jpeg = jpg;
+					d->latest_jpeg_len = jlen;
+					d->last_frame_bytes = (int)jlen;
+					d->latest_stale = 0;
+					notify_seq = d->frames_decoded;
+				}
+			} else {
+				d->latest_stale = 1;
+			}
+		}
+	}
+	clear_pending_arq_locked(d);
+	return notify_seq;
+}
+
 static uint64_t finalize_frame_locked(struct esbv_video_stream *d, int64_t now_ms,
 				      int has_end_anchor)
 {
@@ -1084,8 +1343,17 @@ static uint64_t finalize_frame_locked(struct esbv_video_stream *d, int64_t now_m
 	if (!d->has_start_anchor && !has_end_anchor)
 		return 0;
 
-	/* Idle-viewer fast path */
-	if (!viewer_active_locked(d, now_ms)) {
+	int has_mid_arq = 0;
+
+	for (int i = 0; i < d->cur_slot_count; i++) {
+		if (d->cur_slots[i].arq_inserted) {
+			has_mid_arq = 1;
+			break;
+		}
+	}
+
+	/* Idle-viewer fast path (skip only when no mid-frame ARQ needs Huffman validation) */
+	if (!viewer_active_locked(d, now_ms) && !has_mid_arq) {
 		size_t raw_bytes = d->full_hdr_len + 2;
 
 		for (int i = 0; i < d->cur_slot_count; i++)
@@ -1121,10 +1389,20 @@ static uint64_t finalize_frame_locked(struct esbv_video_stream *d, int64_t now_m
 		return 0;
 	}
 
-	return process_frame_locked(d, d->cur_slots, d->cur_slot_count,
-				    d->has_start_anchor, has_end_anchor,
-				    d->short_tdm_frame, d->frame_q_level,
-				    d->expected_frame_pkts, now_ms, 1);
+	if (d->idle_pending_count > 0)
+		materialize_idle_frames_locked(d);
+
+	int arq_repaired = 0;
+	uint64_t seq = process_frame_locked(d, d->cur_slots, d->cur_slot_count,
+					    d->has_start_anchor, has_end_anchor,
+					    d->short_tdm_frame, d->frame_q_level,
+					    d->expected_frame_pkts, now_ms, 1,
+					    &arq_repaired);
+	if (arq_repaired && !d->frame_arq_repaired) {
+		d->frame_arq_repaired = 1;
+		d->arq_repaired_frames++;
+	}
+	return seq;
 }
 
 static void reset_cur_frame_locked(struct esbv_video_stream *d)
@@ -1135,6 +1413,8 @@ static void reset_cur_frame_locked(struct esbv_video_stream *d)
 	d->frame_q_level = 0;
 	d->expected_frame_pkts = 0;
 	d->cur_slot_count = 0;
+	d->frame_start_seq = 0;
+	d->frame_arq_repaired = 0;
 }
 
 static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct decoded_pkt *dp)
@@ -1142,20 +1422,105 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 	int64_t now_ms = dp->recv_ms > 0 ? dp->recv_ms : esbv_now_utc_ms();
 	uint64_t notify_seq = 0;
 
+	/* Post-EOI Selective ARQ retransmission harvester (18 ms window) */
+	if (d->pending_arq.active) {
+		if (dp->is_video || dp->is_audio) {
+			uint64_t arq_seq = flush_pending_arq_locked(d, now_ms);
+
+			if (arq_seq)
+				notify_seq = arq_seq;
+		} else {
+			double arq_dt = dp->ts - d->pending_arq.eoi_ts;
+
+			if (arq_dt < 0.0 || arq_dt > ARQ_PENDING_WINDOW_SEC) {
+				uint64_t arq_seq = flush_pending_arq_locked(d, now_ms);
+
+				if (arq_seq)
+					notify_seq = arq_seq;
+			} else {
+				struct pending_arq_frame *pa = &d->pending_arq;
+				int target_unw = arq_find_unique_hole(pa->slots, pa->slot_count,
+								      pa->start_seq, pa->max_unw,
+								      dp->seq);
+
+				if (target_unw > 0 &&
+				    arq_insert_slot_sorted(pa->slots, &pa->slot_count,
+							   pa->slot_cap, target_unw, dp->data)) {
+					pa->dirty = 1;
+					pa->missing_count--;
+					d->arq_recovered_pkts++;
+					d->video_pkts++;
+					if (d->received_pkts < d->expected_pkts)
+						d->received_pkts++;
+					d->last_pkt_ts = dp->ts;
+					d->last_pkt_ms = now_ms;
+					if (pa->missing_count <= 0) {
+						uint64_t arq_seq = flush_pending_arq_locked(d, now_ms);
+
+						if (arq_seq)
+							notify_seq = arq_seq;
+					}
+					return notify_seq;
+				}
+				if (d->wait_next_frame)
+					return notify_seq;
+			}
+		}
+	}
+
 	if (d->has_last_seq && !dp->is_video && !dp->is_audio) {
 		double dt = dp->ts - d->last_pkt_ts;
 		int dseq = esbv_seq_delta_254(d->last_seq, dp->seq, NULL);
 
+		/* Mid-frame Selective ARQ harvester: fill unique missing holes without aborting */
+		if (d->has_frame && !d->in_audio && !d->wait_next_frame &&
+		    d->cur_slot_count >= 2 && d->cur_slot_count < MAX_FRAME_SLOTS &&
+		    d->frame_start_seq >= 1 && d->frame_start_seq <= 254 && dt >= 0.0) {
+			int is_arq_cadence = (dt < 0.010 && dseq >= 238) ||
+					     (dt < 0.00022 && dseq > 1) ||
+					     (dt < 0.003 && dseq > 20);
+
+			if (is_arq_cadence) {
+				int max_unw = d->cur_slots[d->cur_slot_count - 1].unw_seq;
+
+				if (max_unw > 0 && (max_unw + 1) > d->cur_slot_count) {
+					int target_unw = arq_find_unique_hole(d->cur_slots,
+									      d->cur_slot_count,
+									      d->frame_start_seq,
+									      max_unw, dp->seq);
+
+					if (target_unw > 0 &&
+					    arq_insert_slot_sorted(d->cur_slots,
+								   &d->cur_slot_count,
+								   MAX_FRAME_SLOTS,
+								   target_unw, dp->data)) {
+						d->arq_recovered_pkts++;
+						d->video_pkts++;
+						if (d->received_pkts < d->expected_pkts)
+							d->received_pkts++;
+						d->last_pkt_ts = dp->ts;
+						d->last_pkt_ms = now_ms;
+						return notify_seq;
+					}
+				}
+			}
+		}
+
 		if (dt >= 0.0 && dt < 0.010 && (dseq == 0 || dseq >= 238))
-			return 0;
+			return notify_seq;
 		if (dt >= 0.0 && dt < 0.00012 && dseq > 2)
-			return 0;
+			return notify_seq;
 		if (dp->seq == 254 && dt >= 0.0 && dt < 0.00035 && dseq > 30)
-			return 0;
+			return notify_seq;
 		if (dt >= 0.0 && dt < 0.00022 && dseq > 1 &&
 		    dp->channel == d->last_channel && !d->in_audio && !d->wait_next_frame) {
-			if (d->has_frame && d->cur_slot_count >= 8)
-				notify_seq = finalize_frame_locked(d, now_ms, 0);
+			if (d->has_frame && d->cur_slot_count >= 8) {
+				uint64_t seq2 = finalize_frame_locked(d, now_ms, 0);
+
+				if (seq2)
+					notify_seq = seq2;
+				save_pending_arq_locked(d, now_ms, dp->ts, 0);
+			}
 			reset_cur_frame_locked(d);
 			d->wait_next_frame = 1;
 			d->last_eoi_ts = dp->ts;
@@ -1189,8 +1554,12 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 	/* Audio burst marker (a5a5a5a5) */
 	if (dp->is_audio) {
-		if (d->has_frame && d->cur_slot_count >= 8)
-			notify_seq = finalize_frame_locked(d, now_ms, 0);
+		if (d->has_frame && d->cur_slot_count >= 8) {
+			uint64_t seq2 = finalize_frame_locked(d, now_ms, 0);
+
+			if (seq2)
+				notify_seq = seq2;
+		}
 		d->in_audio = 1;
 		d->audio_start_ts = dp->ts;
 		d->wait_next_frame = 0;
@@ -1201,8 +1570,12 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 	/* Video frame start marker (5a5a5a5a) */
 	if (dp->is_video) {
-		if (d->has_frame && d->cur_slot_count >= 8)
-			notify_seq = finalize_frame_locked(d, now_ms, 0);
+		if (d->has_frame && d->cur_slot_count >= 8) {
+			uint64_t seq2 = finalize_frame_locked(d, now_ms, 0);
+
+			if (seq2)
+				notify_seq = seq2;
+		}
 		d->in_audio = 0;
 		d->wait_next_frame = 0;
 		d->has_frame = 1;
@@ -1212,6 +1585,8 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		d->frame_start_ms = now_ms;
 		d->frame_start_ts = dp->ts;
 		d->unw_seq = 0;
+		d->frame_start_seq = dp->seq;
+		d->frame_arq_repaired = 0;
 		d->has_last_seq = 1;
 		d->expected_frame_pkts = 0;
 
@@ -1243,6 +1618,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		sl->unw_seq = 0;
 		sl->dt_mismatch = 0;
 		sl->tdm_wrap = 0;
+		sl->arq_inserted = 0;
 		sl->len = 21;
 		memcpy(sl->data, dp->data + 10, 21);
 		d->video_pkts++;
@@ -1251,7 +1627,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 	if (d->wait_next_frame) {
 		if (dp->ts - d->last_eoi_ts < POST_EOI_HOLDOFF_SEC)
-			return 0;
+			return notify_seq;
 		d->wait_next_frame = 0;
 	}
 
@@ -1262,7 +1638,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 			d->in_audio = 0;
 		} else {
 			d->audio_pkts++;
-			return 0;
+			return notify_seq;
 		}
 	}
 
@@ -1280,6 +1656,8 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		d->frame_start_ms = now_ms;
 		d->frame_start_ts = dp->ts;
 		d->unw_seq = 0;
+		d->frame_start_seq = dp->seq;
+		d->frame_arq_repaired = 0;
 		d->has_last_seq = 1;
 		d->cur_slot_count = 0;
 	} else {
@@ -1287,8 +1665,12 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 		if (dp->ts - d->frame_start_ts > MAX_FRAME_DURATION_SEC ||
 		    gap_dt > FRAME_GAP_SPLIT_SEC) {
-			if (d->cur_slot_count >= 8)
-				notify_seq = finalize_frame_locked(d, now_ms, 0);
+			if (d->cur_slot_count >= 8) {
+				uint64_t seq2 = finalize_frame_locked(d, now_ms, 0);
+
+				if (seq2)
+					notify_seq = seq2;
+			}
 			d->frame_start_ms = now_ms;
 			d->frame_start_ts = dp->ts;
 			d->has_start_anchor = 0;
@@ -1296,6 +1678,8 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 			d->frame_q_level = 0;
 			d->expected_frame_pkts = 0;
 			d->unw_seq = 0;
+			d->frame_start_seq = dp->seq;
+			d->frame_arq_repaired = 0;
 			d->cur_slot_count = 0;
 		} else if (d->has_last_seq) {
 			int wrapped = 0;
@@ -1346,6 +1730,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 			sl->unw_seq = d->unw_seq;
 			sl->dt_mismatch = dt_mismatch;
 			sl->tdm_wrap = tdm_wrap;
+			sl->arq_inserted = 0;
 			sl->len = (uint8_t)eoi_idx;
 			if (eoi_idx > 0)
 				memcpy(sl->data, dp->data, (size_t)eoi_idx);
@@ -1355,6 +1740,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 
 			if (seq2)
 				notify_seq = seq2;
+			save_pending_arq_locked(d, now_ms, dp->ts, 1);
 		}
 		reset_cur_frame_locked(d);
 		return notify_seq;
@@ -1366,6 +1752,7 @@ static uint64_t process_ordered_locked(struct esbv_video_stream *d, const struct
 		sl->unw_seq = d->unw_seq;
 		sl->dt_mismatch = dt_mismatch;
 		sl->tdm_wrap = tdm_wrap;
+		sl->arq_inserted = 0;
 		sl->len = 31;
 		memcpy(sl->data, dp->data, 31);
 	}
@@ -1468,6 +1855,7 @@ void esbv_video_stream_free(struct esbv_video_stream *d)
 	}
 	for (int i = 0; i < d->idle_pending_count; i++)
 		free_idle_frame(&d->idle_pending[i]);
+	clear_pending_arq_locked(d);
 	pthread_mutex_destroy(&d->mu);
 	free(d);
 }
@@ -1488,6 +1876,10 @@ static void ingest_decoded(struct esbv_video_stream *d, const struct decoded_pkt
 
 		if (s)
 			notify_seq = s;
+		uint64_t arq_s = flush_pending_arq_locked(d, dp->recv_ms);
+
+		if (arq_s)
+			notify_seq = arq_s;
 		d->max_seen_ts = 0.0;
 		d->has_last_seq = 0;
 		d->wait_next_frame = 0;
@@ -1591,6 +1983,12 @@ void esbv_video_stream_flush(struct esbv_video_stream *d)
 	pthread_mutex_lock(&d->mu);
 	if (d->reorder_len > d->reorder_head) {
 		uint64_t s = drain_reorder_locked(d, d->max_seen_ts + 1.0);
+
+		if (s)
+			notify_seq = s;
+	}
+	if (d->pending_arq.active) {
+		uint64_t s = flush_pending_arq_locked(d, esbv_now_utc_ms());
 
 		if (s)
 			notify_seq = s;
@@ -1818,6 +2216,8 @@ void esbv_video_stream_stats(struct esbv_video_stream *d, struct esbv_video_stat
 	out->fps = (double)((int)(fps * 10.0)) / 10.0;
 	out->video_packets = d->video_pkts;
 	out->audio_packets = d->audio_pkts;
+	out->arq_recovered_packets = d->arq_recovered_pkts;
+	out->arq_repaired_frames = d->arq_repaired_frames;
 	out->packet_loss_pct = (double)((int)(loss_pct * 10.0)) / 10.0;
 	out->last_frame_bytes = d->last_frame_bytes;
 	out->last_slices = d->last_slices;
@@ -2011,12 +2411,15 @@ void esbv_video_stats_to_json(struct esbv_sbuf *b, const struct esbv_video_stats
 			 "{\"has_video\":%s,\"frames_decoded\":%llu,\"fps\":%.1f,"
 			 "\"video_packets\":%llu,\"audio_packets\":%llu,"
 			 "\"packet_loss_pct\":%.1f,\"last_frame_bytes\":%d,"
-			 "\"last_slices\":%d",
+			 "\"last_slices\":%d,"
+			 "\"arq_recovered_packets\":%llu,\"arq_repaired_frames\":%llu",
 			 vs->has_video ? "true" : "false",
 			 (unsigned long long)vs->frames_decoded, vs->fps,
 			 (unsigned long long)vs->video_packets,
 			 (unsigned long long)vs->audio_packets,
-			 vs->packet_loss_pct, vs->last_frame_bytes, vs->last_slices);
+			 vs->packet_loss_pct, vs->last_frame_bytes, vs->last_slices,
+			 (unsigned long long)vs->arq_recovered_packets,
+			 (unsigned long long)vs->arq_repaired_frames);
 	if (vs->quality_byte != 0)
 		esbv_sbuf_printf(b, ",\"quality_byte\":%u", (unsigned)vs->quality_byte);
 	if (vs->aligned_mode[0]) {

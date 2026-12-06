@@ -250,9 +250,11 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 ### Video Classification & 4:2:0 JPEG Reconstruction
 
-- **Device Grouping & Confidence Scoring (`src/esbv_classifier.c`):** Coalesces 4-pipe `/38` sequential LSB address rotations (e.g., `56:95:a9:a9:cc..cf`), suppresses preamble-shift ghost aliases, detects bimodal RSSI peers, and scores transmitters on near-MTU payloads (`>= 24 B`), `NO_ACK` / raw ShockBurst framing, multi-channel FHSS hopping, high sustained packet rate, and video frame signatures, filtering out low-rate HID peripherals and isolated CRC collisions.
-- **Dual-Anchor 4:2:0 JPEG Decoder (`src/esbv_jpeg.c`, `src/esbv_video.c`):**
+- **Device Grouping & Confidence Scoring (`src/esbv_classifier.c`):** Coalesces 4-pipe `/38` sequential LSB address rotations (e.g., `56:95:a9:a9:cc..cf`), suppresses preamble-shift ghost aliases, detects bimodal RSSI peers, and scores transmitters on near-MTU payloads (`>= 24 B`), `NO_ACK` / raw ShockBurst framing, multi-channel FHSS hopping, high sustained packet rate (`>= 12 pps`), and video frame signatures, filtering out low-rate HID peripherals and isolated CRC collisions.
+  - **`2 pps` Weak-Signal JPEG Marker Bypass:** Lowers the rate gate from `12.0 pps` to `2.0 pps` once a device has `>= 2` verified JPEG framing marker packets (`video_start` `5a5a5a5a`, `video_rst` `FF D0..D7`, or `video_eoi` `FF D9`), surfacing distant weak-signal cameras while rejecting sparse non-video 32B ShockBurst bursts (`video_burst`), HID, and noise.
+- **Dual-Anchor 4:2:0 JPEG Decoder & Selective ARQ Harvester (`src/esbv_jpeg.c`, `src/esbv_video.c`):**
   - Reconstructs `480×272` (17 MCU rows) YCbCr 4:2:0 JPEG streams from `1..254` sequenced `0x33` (and legacy 1-bit shifted `0x11`) packets and handles the `254 -> 1` TDM audio/control slot cleanly (`shortTDMFrame`, `wrapUnverified`, `pastExpectedEnd`).
+  - **Selective ARQ Retransmission Harvester:** Harvests camera Selective ARQ retransmissions both mid-frame (without aborting the active frame) and inside an `18 ms` post-EOI pending window to fill unique missing sequence holes in the frame buffer (skipping duplicates, interior `FF D9` payloads, and multi-cycle ambiguous wire sequences on `>254`-packet frames). Every repaired row is validated through `esbv_count_clean_mcus_420` (exact 30-MCU Annex K Huffman check) or `esbv_validate_jpeg_scan` before updating the slice cache, exposing `arq_recovered_packets` and `arq_repaired_frames` in `/api/snapshot` and an `ARQ +N` badge on the video wall.
   - Tracks dynamic per-frame DQT quantization changes and performs pure-C11 DCT-domain DQT transcoding on persisted clean rows (zero `libjpeg` dependency) so frames stay seamless across bitrate transitions and custom geometry/quality presets.
   - Uses adaptive `effMinRowBytes`, Annex K Huffman MCU validation, clean-row protection, and lossless bit-level MCU prefix splicing (`esbv_splice_mcus_420`) to prevent torn RF packets from overwriting already-decoded rows.
   - **Idle-Viewer Fast Path:** Skips JPEG stitching when 0 MJPEG viewers are connected, keeping a 3-frame `idlePending` ring that materializes lazily on demand when a viewer subscribes or fetches a snapshot.
@@ -270,7 +272,7 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 **HTTP Endpoints:** `GET /api/health`, `GET /api/snapshot[?all=true]`, `GET /api/devices[?all=true]`, `GET /api/packets[?device_id=...&limit=100&all=true]`, `GET /api/stream[?all=true]` (SSE), `GET /api/video/mjpg?device_id=...` (MJPEG), `GET /api/video/frame.jpg?device_id=...` (JPEG snapshot), `POST /api/reset`.
 
-> **Rootfs Footprint:** As a static stripped ARM64 musl C11 binary (~222 KiB uncompressed / ~80 KiB in zstd SquashFS, down from ~6.5 MiB Go + Angular), `w1700k-esb-videod` requires no Go, Node.js, or UPX build tools and leaves ample SquashFS headroom for automatic transactional OTA rollback on both W25N04KV and W25N04LV units.
+> **Rootfs Footprint:** As a static stripped ARM64 musl C11 binary (~232 KiB uncompressed / ~82 KiB in zstd SquashFS, down from ~6.5 MiB Go + Angular), `w1700k-esb-videod` requires no Go, Node.js, or UPX build tools and leaves ample SquashFS headroom for automatic transactional OTA rollback on both W25N04KV and W25N04LV units.
 
 ---
 

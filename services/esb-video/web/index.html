@@ -669,6 +669,10 @@ html, body {
         if (vs.packet_loss_pct > 5) {
           html += `<span class="badge badge-amber" title="Estimated sequence packet loss from upstream capture">${fmt0(vs.packet_loss_pct)}% loss</span>`;
         }
+        if (vs.arq_recovered_packets > 0) {
+          const rf = Number(vs.arq_repaired_frames || 0);
+          html += `<span class="badge badge-cyan" title="Selective ARQ recovered packets (${esc(fmtInt(rf))} repaired frames)">ARQ +${esc(fmtInt(vs.arq_recovered_packets))}</span>`;
+        }
         statsEl.innerHTML = html;
       } else {
         statsEl.innerHTML = `<span class="badge badge-slate">Waiting for JPEG frames...</span>`;

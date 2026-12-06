@@ -121,7 +121,7 @@ class EsbVideoCUnitTest(unittest.TestCase):
             cc = os.environ.get('CC', 'gcc')
             cmd = [
                 cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
-                '-fno-strict-aliasing',
+                '-Wstack-usage=16384', '-fno-strict-aliasing',
                 f'-I{SRC_DIR}',
                 str(ROOT / 'tests/esb_video_check.c'),
                 str(SRC_DIR / 'esbv_pcap.c'),
@@ -136,7 +136,7 @@ class EsbVideoCUnitTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f'compile failed:\n{res.stderr}')
             run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, f'C tests failed:\n{run.stderr}\n{run.stdout}')
-            self.assertIn('6/6 test groups passed', run.stdout)
+            self.assertIn('8/8 test groups passed', run.stdout)
 
 
 class EsbVideoDaemonTest(unittest.TestCase):
@@ -374,6 +374,183 @@ class EsbVideoDaemonTest(unittest.TestCase):
                 proc.wait(timeout=5)
                 proc.stdout.close()
                 proc.stderr.close()
+
+    def test_arq_harvesting_and_2pps_marker_bypass(self):
+        port = free_port()
+
+        # Build a 17-row JPEG scan, drop 2 interior packets, and send them as post-EOI ARQ within 18 ms
+        row = bytes([0x28, 0xA2, 0x8A, 0x00]) * 30
+        scan = bytearray([0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3])
+        for r in range(17):
+            if r > 0:
+                scan += bytes([0xFF, 0xD0 + ((r - 1) % 8)])
+            scan += row
+        scan += bytes([0xFF, 0xD9])
+
+        total_pkts = (len(scan) + 30) // 31
+        drops = {10, 35}
+        dropped_frames = []
+        base_ts = 3000.0
+
+        def pcap_rec(ts, frame):
+            sec = int(ts)
+            usec = int((ts - sec) * 1_000_000)
+            return struct.pack('<IIII', sec, usec, len(frame), len(frame)) + frame
+
+        pcap_hdr = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
+        cam1_blob = bytearray(pcap_hdr)
+        ts = base_ts
+        eoi_ts = base_ts
+        for i in range(total_pkts):
+            chunk = bytearray(31)
+            part = scan[i * 31:(i + 1) * 31]
+            chunk[:len(part)] = part
+            pipe = 0xcc + (i & 3)
+            hdr = bytes([
+                0x01, 20, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+                0x12, 0x34, 0x20, 0x00,
+                0x56, 0x95, 0xa9, 0xa9, pipe, 0x00,
+            ])
+            frame = hdr + bytes([1 + (i % 254)]) + bytes(chunk)
+            if i in drops:
+                dropped_frames.append(frame)
+            else:
+                cam1_blob += pcap_rec(ts, frame)
+                if i == total_pkts - 1:
+                    eoi_ts = ts
+            ts += 0.000161
+
+        # Post-EOI Selective ARQ retransmissions within 18 ms window
+        for idx, df in enumerate(dropped_frames):
+            cam1_blob += pcap_rec(eoi_ts + 0.003 + idx * 0.002, df)
+        # Trailing audio marker +0.1s later to flush reorder buffer
+        tail_hdr = bytes([
+            0x01, 20, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+            0x12, 0x34, 0x20, 0x00, 0x56, 0x95, 0xa9, 0xa9, 0xcc, 0x00,
+        ])
+        cam1_blob += pcap_rec(eoi_ts + 0.1, tail_hdr + bytes([200, 0xa5, 0xa5, 0xa5, 0xa5]) + bytes(27))
+
+        # Weak-signal camera (12:34:56:78:10) sending 6 marker-confirmed packets over ~1.8s (~3.3 pps)
+        weak_frames = []
+        for i in range(6):
+            hdr = bytes([
+                0x01, 24, 0x05, 0x11, 0x00, 0xbf, 0xa1, 0x02,
+                0x12, 0x34, 0x20, 0x00,
+                0x12, 0x34, 0x56, 0x78, 0x10, 0x00,
+            ])
+            pl = bytearray(32)
+            pl[0] = i + 1
+            if i in (0, 3):
+                pl[1:5] = b'\x5a\x5a\x5a\x5a'
+            elif i in (1, 4):
+                pl[5:7] = b'\xff\xd0'
+            else:
+                pl[10:12] = b'\xff\xd9'
+            weak_frames.append(hdr + bytes(pl))
+
+        # Non-video 32B ShockBurst bursts (22:34:56:78:20, zero markers) over ~1.8s (~5.5 pps)
+        nonvid_frames = []
+        for i in range(10):
+            hdr = bytes([
+                0x01, 28, 0x05, 0x11, 0x00, 0xbf, 0xa1, 0x02,
+                0x12, 0x34, 0x20, 0x00,
+                0x22, 0x34, 0x56, 0x78, 0x20, 0x00,
+            ])
+            pl = bytearray(32)
+            pl[0] = i + 1
+            nonvid_frames.append(hdr + bytes(pl))
+
+        with tempfile.TemporaryDirectory(prefix='w1700k-esbv-arq-') as td:
+            sock_path = Path(td) / 'esb.sock'
+            stop_srv = threading.Event()
+            ln = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ln.bind(str(sock_path))
+            ln.listen(4)
+            ln.settimeout(0.2)
+
+            def feed_unix():
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = ln.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        try:
+                            conn.sendall(bytes(cam1_blob))
+                            # Pace weak camera (~3.3 pps) & non-video (~5.5 pps) in real time
+                            t_stream = eoi_ts + 0.2
+                            for step in range(10):
+                                if stop_srv.is_set():
+                                    break
+                                conn.sendall(pcap_rec(t_stream, nonvid_frames[step]))
+                                if step < len(weak_frames):
+                                    conn.sendall(pcap_rec(t_stream + 0.01, weak_frames[step]))
+                                t_stream += 0.20
+                                time.sleep(0.18)
+                            while not stop_srv.is_set():
+                                time.sleep(0.05)
+                        except OSError:
+                            pass
+
+            t = threading.Thread(target=feed_unix, daemon=True)
+            t.start()
+
+            proc = subprocess.Popen(
+                [str(BIN), '-source', f'unix://{sock_path}', '-listen', f'127.0.0.1:{port}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                snap = None
+                for _ in range(100):
+                    try:
+                        code, _, body = http_req(base + '/api/snapshot')
+                        if code == 200:
+                            data = json.loads(body.decode())
+                            devs = {d['id']: d for d in data.get('devices', [])}
+                            vmap = data.get('video', {})
+                            vs1 = vmap.get('56:95:a9:a9:cc/38', {})
+                            if ('12:34:56:78:10/38' in devs and
+                                vs1.get('arq_recovered_packets', 0) >= 2 and
+                                vs1.get('arq_repaired_frames', 0) >= 1):
+                                snap = data
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+
+                self.assertIsNotNone(snap, 'timed out waiting for ARQ repair + 2 pps weak camera')
+                vs1 = snap['video']['56:95:a9:a9:cc/38']
+                self.assertEqual(vs1['arq_recovered_packets'], 2)
+                self.assertGreaterEqual(vs1['arq_repaired_frames'], 1)
+                self.assertEqual(vs1['frames_decoded'], 1)
+
+                devs_by_id = {d['id']: d for d in snap['devices']}
+                self.assertIn('12:34:56:78:10/38', devs_by_id)
+                self.assertTrue(devs_by_id['12:34:56:78:10/38']['is_video_tx'])
+                # Non-video 32B ShockBurst bursts (zero markers) must NOT be promoted
+                self.assertNotIn('22:34:56:78:20/38', devs_by_id)
+                self.assertGreaterEqual(snap['stats']['filtered_other_devices'], 1)
+
+                # Verify repaired JPEG snapshot is valid 480x272
+                qdev = urllib.parse.quote('56:95:a9:a9:cc/38', safe='')
+                code, _, jpg = http_req(f'{base}/api/video/frame.jpg?device_id={qdev}')
+                self.assertEqual(code, 200)
+                self.assertEqual(parse_jpeg_sof0(jpg), (480, 272))
+
+                # SPA renders ARQ badge
+                code, _, body = http_req(base + '/')
+                self.assertEqual(code, 200)
+                self.assertIn('ARQ +', body.decode())
+            finally:
+                stop_srv.set()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+                ln.close()
 
 
 if __name__ == '__main__':

@@ -17,9 +17,11 @@
 #define RATE_BUCKET_MS     100
 #define RATE_BUCKET_COUNT  50 /* 50 * 100ms = 5.0 s sliding window */
 #define RATE_WINDOW_SEC    5.0
-#define HISTORY_POINTS     60
-#define MIN_VIDEOTX_PPS    12.0
-#define MAX_DEVICES        2048
+#define HISTORY_POINTS         60
+#define MIN_VIDEOTX_PPS        12.0
+#define MIN_VIDEOTX_MARKER_PPS 2.0
+#define MIN_VIDEO_MARKER_PKTS  2u
+#define MAX_DEVICES            2048
 
 static const char hex_digits[] = "0123456789abcdef";
 
@@ -173,6 +175,7 @@ struct device_state {
 	uint64_t empty_ack_pkts;
 	uint64_t fhss_frame_pkt;
 	uint64_t sb_video_pkt;
+	uint64_t sb_video_marker_pkt;	/* verified JPEG markers: video_start / video_eoi / video_rst */
 	uint64_t hid_pkts;
 	uint16_t max_payload;
 
@@ -511,7 +514,10 @@ static void classify_locked(struct esbv_tracker *t, struct device_state *dev, do
 		score = 100;
 
 	dev->confidence = score;
-	if (score >= t->cfg.min_confidence && eff_pps >= MIN_VIDEOTX_PPS)
+	int marker_confirmed = (dev->sb_video_marker_pkt >= MIN_VIDEO_MARKER_PKTS);
+	double req_pps = marker_confirmed ? MIN_VIDEOTX_MARKER_PPS : MIN_VIDEOTX_PPS;
+
+	if (score >= t->cfg.min_confidence && eff_pps >= req_pps)
 		dev->category = ESBV_CAT_VIDEO_TX;
 	else if (no_ack_ratio < 0.25 && avg_payload < 16.0)
 		dev->category = ESBV_CAT_HID;
@@ -695,13 +701,16 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 
 	const char *k = pkt->decoded.kind;
 
-	if (!strcmp(k, "fhss_sync") || !strcmp(k, "fhss_pad") || !strcmp(k, "fhss_data"))
+	if (!strcmp(k, "fhss_sync") || !strcmp(k, "fhss_pad") || !strcmp(k, "fhss_data")) {
 		dev->fhss_frame_pkt++;
-	else if (!strcmp(k, "video_burst") || !strcmp(k, "video_start") ||
-		 !strcmp(k, "video_rst") || !strcmp(k, "video_eoi"))
+	} else if (!strcmp(k, "video_start") || !strcmp(k, "video_rst") || !strcmp(k, "video_eoi")) {
 		dev->sb_video_pkt++;
-	else if (!strcmp(k, "hid_keepalive") || !strcmp(k, "hid_mouse") || !strcmp(k, "hid_report"))
+		dev->sb_video_marker_pkt++;
+	} else if (!strcmp(k, "video_burst")) {
+		dev->sb_video_pkt++;
+	} else if (!strcmp(k, "hid_keepalive") || !strcmp(k, "hid_mouse") || !strcmp(k, "hid_report")) {
 		dev->hid_pkts++;
+	}
 
 	dev->rssi_sum += pkt->rssi;
 	dev->noise_sum += pkt->noise;
@@ -736,7 +745,7 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 	double pps = 0.0, bps = 0.0;
 
 	rw_rates(&dev->window, now_ms, dev->first_seen_ms, &pps, &bps);
-	if (pps > dev->peak_pps)
+	if (dev->total_packets >= (uint64_t)t->cfg.min_packets && pps > dev->peak_pps)
 		dev->peak_pps = pps;
 
 	dev_push_recent(dev, pkt);
@@ -896,13 +905,21 @@ static void build_reasons(const struct device_state *dev, struct esbv_classifier
 		snprintf(reasons[(*count)++], 96,
 			 "Multi-pipe address rotation (%d pipes)", dev->addr_count);
 	}
+	int marker_confirmed = (dev->sb_video_marker_pkt >= MIN_VIDEO_MARKER_PKTS);
+	double req_pps = marker_confirmed ? MIN_VIDEOTX_MARKER_PPS : MIN_VIDEOTX_PPS;
+
 	if (eff_pps >= 20.0) {
 		snprintf(reasons[(*count)++], 96,
 			 "High packet rate (peak %.0f pkt/s)", eff_pps);
-	} else if (eff_pps < MIN_VIDEOTX_PPS) {
+	} else if (marker_confirmed && eff_pps >= MIN_VIDEOTX_MARKER_PPS &&
+		   eff_pps < MIN_VIDEOTX_PPS) {
+		snprintf(reasons[(*count)++], 96,
+			 "Weak-signal JPEG marker bypass (%llu markers, %.1f pkt/s >= 2.0)",
+			 (unsigned long long)dev->sb_video_marker_pkt, eff_pps);
+	} else if (eff_pps < req_pps) {
 		snprintf(reasons[(*count)++], 96,
 			 "Low packet rate (peak %.1f pkt/s < %.0f required for video TX)",
-			 eff_pps, MIN_VIDEOTX_PPS);
+			 eff_pps, req_pps);
 	}
 	if (dev->sb_video_pkt > 0) {
 		snprintf(reasons[(*count)++], 96,

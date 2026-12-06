@@ -43,7 +43,12 @@ static void test_whitelist_validation(void)
 	assert(cfg_validate_kv("sdr", "SDR_LO", "5250000000", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "1456", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("sdr", "SDR_PIECE", "0", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "wide", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "ism", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "oob", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "sweep160", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_FILTER", "320", err, sizeof(err)) == 0);
+	assert(cfg_validate_kv("esb", "ESB_FILTER", "20", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "all", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "0-125", err, sizeof(err)) == 0);
 	assert(cfg_validate_kv("tx", "TX_MODE", "loopback", err, sizeof(err)) == 0);
@@ -65,6 +70,8 @@ static void test_whitelist_validation(void)
 	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "15", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "13-1", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("sniffer", "SNIFFER_CHANNELS", "1-2-3", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "narrow", err, sizeof(err)) != 0);
+	assert(cfg_validate_kv("esb", "ESB_BAND_MODE", "wide;id", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "126", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "10-5", err, sizeof(err)) != 0);
 	assert(cfg_validate_kv("esb", "ESB_CHANNELS", "1-2-3", err, sizeof(err)) != 0);

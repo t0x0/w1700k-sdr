@@ -192,7 +192,19 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ## 7. nRF24 / ESB / XN297 Sniffer (`services/esb/`)
 
-`w1700k-esbd` monitors all **126 nRF24 channels** (`2400–2525 MHz`, 1 MHz spacing — ISM 0–83 plus above-ISM 84–125) simultaneously at **160 Msps** (`LO = 2462.5 MHz`, `320 MHz` analog filter). It demodulates GFSK at **2 Mbps, 1 Mbps, and 250 kbps**, serving PCAP-over-IP on `TCP@10.77.0.1:57014`, a local zero-TCP-overhead Unix socket at `/tmp/esb.sock`, and a live Web SPA on `http://10.77.0.1:57015/`.
+`w1700k-esbd` monitors all **126 nRF24 channels** (`2400–2525 MHz`, 1 MHz spacing — ISM 0–83 plus above-ISM 84–125) simultaneously at **160 Msps** (`ESB_BAND_MODE=wide`, `LO = 2462.5 MHz`, `ESB_FILTER=320` MHz analog filter default). It demodulates GFSK at **2 Mbps, 1 Mbps, and 250 kbps**, serving PCAP-over-IP on `TCP@10.77.0.1:57014`, a local zero-TCP-overhead Unix socket at `/tmp/esb.sock`, and a live Web SPA on `http://10.77.0.1:57015/`.
+
+### OOB-Safe Adaptive Filter & `ESB_BAND_MODE` (`esb_band.c`)
+
+- **Wide `320 MHz` Always-On Default (`ESB_BAND_MODE=wide`, `ESB_FILTER=320`):** Preserves the flat `320 MHz` MT7976 analog passband (`-0.8 dB` at `±80 MHz`) during unclipped wideband discovery so out-of-band ESB/ESB-Video cameras (`ch 84..125` at `2484–2525 MHz` and `<2400 MHz`) suffer zero skirt roll-off.
+- **Clip-Triggered Adaptive `320 → 160 MHz`:** Compares time-domain ADC clips (`>= 7800`) against in-band `2400–2525 MHz` FFT energy. When clipping is proven out-of-band while in-band bins are unsaturated, steps `RF_FILTER` from `320 → 160 MHz` *before* stepping down LNA (`+14 dB` alias / `+10–16 dB` OOB rejection with LNA preserved at `(4,9)`), automatically recovering to `320 MHz` after `>= 8 s` sustained quiet at max gain (with exponential anti-flap backoff up to `60 s`, resetting after `15 s` clean at `320 MHz`).
+- **Adaptive `--follow` In-Band Narrowing:** When `--follow` is locked onto confirmed channels whose maximum offset `max(|f_ch - LO|) <= 40 MHz` (`ch 23..102` at `LO = 2462.5 MHz`, `<-0.7 dB` ripple), temporarily narrows `RF_FILTER` to `160 MHz` and immediately reverts to `320 MHz` during full-band discovery windows (or whenever any tracked channel sits `> 40 MHz` from LO).
+- **Opt-In Band Profiles (`--band-mode` / `ESB_BAND_MODE` / UI & Hub Config Drawer):**
+  - `wide` *(default)*: `LO = 2462.5 MHz`, `RF_FILTER = 320 MHz`, full `ch 0..125`.
+  - `ism`: `LO = 2442.5 MHz`, `RF_FILTER = 160 MHz`, ISM `ch 0..83` (`2400–2483 MHz`).
+  - `oob`: `LO = 2505.0 MHz`, `RF_FILTER = 80 MHz`, above-ISM `ch 84..125` (`2484–2525 MHz`, pushing 2.4 GHz Wi-Fi/BLE into the analog stopband).
+  - `sweep160`: 2-dwell `160 MHz`-filtered sweep alternating Dwell A (`LO = 2425.0 MHz`, `ch 0..70`) and Dwell B (`LO = 2495.0 MHz`, `ch 50..125`) via mid-stream `RF_TUNE` (default `350 ms` dwell, `--sweep-dwell-ms 100..2000`), holding on the target half-band whenever `--follow` locks onto one half-band.
+- **Full `20..320 MHz` Analog Filter Control:** Both `--filter`, `POST /api/control`, Hub Config Drawer, and the ESB SPA expose all five MT7976 analog filter widths (`20`, `40`, `80`, `160`, `320 MHz`) plus an `Adaptive 320→160` toggle.
 
 ### Real-Time ARM64 NEON DSP Pipeline
 
@@ -218,9 +230,9 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 | Endpoint | Description |
 | --- | --- |
-| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, confirmed device table, live toggles (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `Gain`, `Filter`), pipeline counters |
+| `http://10.77.0.1:57015/` | Web SPA: 126-channel heatmap, confirmed device table, live controls (`Payloads`, `XN297`, `Legacy`, `CRC-8`, `Gain`, `Band`, `Filter 20–320 MHz`, `Adaptive 320→160`), pipeline & OOB-clip counters |
 | `TCP@10.77.0.1:57014` & `unix:///tmp/esb.sock` | Classic PCAP stream (`DLT_USER0 = 147`) with 18-byte ESB pseudo-header (`version`, `channel`, `addr_len`, `flags`, `pid`, `rssi`, `noise`, `rate_code`, `crc`, `payload_len`, `addr[5]`, `ext9`) + payload |
-| `GET /api/status`, `GET /api/devices`, `POST /api/control`, `GET /events` | JSON status, device list, live runtime toggles, and SSE packet stream (API endpoint) |
+| `GET /api/status`, `GET /api/devices`, `POST /api/control`, `GET /events` | JSON status, device list, live runtime controls (`band_mode`, `filter_mhz`, `adaptive_filter`, `gain`, protocol flags), and SSE packet stream (API endpoint) |
 
 Load the bundled Wireshark dissector [`services/esb/tools/esb.lua`](../services/esb/tools/esb.lua):
 
@@ -228,7 +240,7 @@ Load the bundled Wireshark dissector [`services/esb/tools/esb.lua`](../services/
 wireshark -X lua_script:services/esb/tools/esb.lua -k -i TCP@10.77.0.1:57014
 ```
 
-Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/esb.sock`, `ESB_HTTP_PORT=57015`, `ESB_RATE=160`, `ESB_LO=2462.5e6`, `ESB_FILTER=320`, `ESB_CHANNELS=all`, `ESB_RATES=all`, `ESB_GAIN=auto`, `ESB_NOISE_DBM=-95`, `ESB_WORKERS=3`, `ESB_PUMP_CPU=1`, `ESB_DUAL_RX=1`, `ESB_FOLLOW=1`, `ESB_PAYLOADS=1`, `ESB_XN297=0`, `ESB_LEGACY=1`, `ESB_CRC8=0`, `ESB_GPS=1`, `ESB_GPS_BAUD=921600`, `ESB_GPS_CLOCK=1`.
+Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/esb.sock`, `ESB_HTTP_PORT=57015`, `ESB_RATE=160`, `ESB_BAND_MODE=wide`, `ESB_LO=2462.5e6`, `ESB_FILTER=320`, `ESB_CHANNELS=all`, `ESB_RATES=all`, `ESB_GAIN=auto`, `ESB_NOISE_DBM=-95`, `ESB_WORKERS=3`, `ESB_PUMP_CPU=1`, `ESB_DUAL_RX=1`, `ESB_FOLLOW=1`, `ESB_PAYLOADS=1`, `ESB_XN297=0`, `ESB_LEGACY=1`, `ESB_CRC8=0`, `ESB_GPS=1`, `ESB_GPS_BAUD=921600`, `ESB_GPS_CLOCK=1` (plus optional `ESB_ADAPTIVE_FILTER=1`, `ESB_SWEEP_DWELL_MS=350`).
 
 ---
 

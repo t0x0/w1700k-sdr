@@ -152,6 +152,7 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 struct esb_burst {
 	int channel;			/* 0..125 */
 	int64_t first, last;		/* capture sample indices */
+	double lo_hz;			/* LO active when burst was detected (for mid-stream retune/sweep160) */
 	float power, floor;		/* linear power & channel floor in ADC^2 units */
 	float p0, p1;			/* mean active-look power on path 0 / path 1 (dual-RX) */
 	float min_p0, min_p1;		/* minimum active-look power on path 0 / path 1 (dual-RX) */
@@ -162,6 +163,8 @@ struct esb_detect_cfg {
 	float open_db, strong_db;
 	double max_us;			/* default 1600 us (covers full 32B 250 kbps packet = 1316 us) */
 	int dual_rx;			/* 1 = 2-path interleaved beats (paths 0 & 1 combined in detector) */
+	int band_ch_min, band_ch_max;	/* band profile channel window (0,0 = full 0..125) */
+	int band_ch_strict;		/* 1 = intersect band window even with explicit chan_mask (sweep160) */
 	uint8_t chan_mask[16];		/* 126-bit mask of enabled channels (all 0 = all 0..125) */
 };
 
@@ -173,12 +176,15 @@ void esb_detect_free(struct esb_detect *d);
 int esb_detect_stride(const struct esb_detect *d);
 void esb_detect_slice(struct esb_detect *d, uint64_t seq, const uint32_t *words);
 void esb_detect_reset(struct esb_detect *d);
+/* Re-map channel FFT bins & usable channel set after a live LO retune or band-mode switch. */
+void esb_detect_set_lo(struct esb_detect *d, double lo_hz, int ch_min, int ch_max, int ch_strict);
 /* Restrict burst detection to a subset of channels (126-bit mask); lo==0 && hi==0 scans all usable. */
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
 void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
 int esb_detect_take_clips(struct esb_detect *d);
+int esb_detect_take_oob_clips(struct esb_detect *d);
 int esb_detect_take_hots(struct esb_detect *d);
 float esb_detect_floor(const struct esb_detect *d, int ch);
 uint64_t esb_detect_images(const struct esb_detect *d);
@@ -194,6 +200,7 @@ struct esb_ddc;
 
 struct esb_ddc *esb_ddc_new(const struct esb_ring_view *v, double fs, double lo_hz);
 void esb_ddc_free(struct esb_ddc *d);
+void esb_ddc_set_lo(struct esb_ddc *d, double lo_hz);
 /* Extract channel [first, last] into `out` at exact 8.0 Msps.
  * When ring view has dual_rx enabled, extracts both paths and applies coherent MRC combining.
  * Returns number of output samples written (<= max_out). */
@@ -320,6 +327,8 @@ struct esb_pipe_cfg {
 	double max_burst_us;
 	double drop_s;
 	int verbose;
+	int band_ch_min, band_ch_max;
+	int band_ch_strict;
 	uint8_t chan_mask[16];
 };
 
@@ -350,7 +359,10 @@ void esb_pipe_drain(struct esb_pipe *p, uint64_t upto_seq);
 void esb_pipe_stats(struct esb_pipe *p, struct esb_pipe_stats *out);
 int esb_pipe_take_peak(struct esb_pipe *p);
 int esb_pipe_take_clips(struct esb_pipe *p);
+int esb_pipe_take_oob_clips(struct esb_pipe *p);
 int esb_pipe_take_hots(struct esb_pipe *p);
+void esb_pipe_follow_state(struct esb_pipe *p, int *tracking, uint64_t *lo, uint64_t *hi);
+void esb_pipe_set_lo(struct esb_pipe *p, double lo_hz, int ch_min, int ch_max, int ch_strict, uint64_t after_seq);
 int esb_pipe_fix(struct esb_pipe *p, int64_t at, const struct gps_fix *fix);
 int64_t esb_pipe_newest(struct esb_pipe *p);
 void esb_pipe_gain(struct esb_pipe *p, int64_t at, float less_db);
@@ -383,6 +395,123 @@ void esb_http_emit(struct esb_http *h, const char *json, size_t len);
 int esb_http_has_clients(const struct esb_http *h);
 void esb_http_stats(struct esb_http *h, struct esb_http_stats *out);
 int esb_http_port(struct esb_http *h);
+
+/* ---- Band mode, OOB-safe adaptive 320->160 MHz filter & sweep160 scheduler (esb_band.c) ------- */
+
+enum esb_band_mode {
+	ESB_BAND_WIDE = 0,		/* default: LO=2462.5 MHz, RF_FILTER=320 MHz (full 126-ch 2400..2525 MHz + OOB) */
+	ESB_BAND_ISM = 1,		/* LO=2442.5 MHz, RF_FILTER=160 MHz (ISM ch 0..83, +-41 MHz) */
+	ESB_BAND_OOB = 2,		/* LO=2505.0 MHz, RF_FILTER=80 MHz (above-ISM ch 84..125, Wi-Fi/BLE in stopband) */
+	ESB_BAND_SWEEP160 = 3,		/* 2-dwell RF_FILTER=160 MHz sweep: Dwell A 2425 MHz / Dwell B 2495 MHz */
+};
+
+enum esb_filter_reason {
+	ESB_FILTER_STATIC = 0,		/* user/mode fixed filter (or unclipped 320 MHz wide) */
+	ESB_FILTER_CLIP = 1,		/* clip-triggered OOB adaptive 320->160 MHz */
+	ESB_FILTER_FOLLOW = 2,		/* --follow in-band adaptive 320->160 MHz (max |f_ch - LO| <= 40 MHz) */
+	ESB_FILTER_SWEEP160 = 3,	/* sweep160 2-dwell 160 MHz filtered sweep */
+};
+
+#define ESB_LO_WIDE_HZ     2462500000.0
+#define ESB_LO_ISM_HZ      2442500000.0
+#define ESB_LO_OOB_HZ      2505000000.0
+#define ESB_LO_SWEEP_A_HZ  2425000000.0	/* <1.0 dB flat across 2380..2470 MHz (ch 0..70) */
+#define ESB_LO_SWEEP_B_HZ  2495000000.0	/* <1.0 dB flat across 2450..2540 MHz (ch 50..125) */
+#define ESB_SWEEP_A_CH_MIN 0
+#define ESB_SWEEP_A_CH_MAX 70
+#define ESB_SWEEP_B_CH_MIN 50
+#define ESB_SWEEP_B_CH_MAX 125
+#define ESB_ISM_CH_MIN     0
+#define ESB_ISM_CH_MAX     83
+#define ESB_OOB_CH_MIN     84
+#define ESB_OOB_CH_MAX     125
+
+#define ESB_FOLLOW_NARROW_MAX_OFF_HZ 40000000.0
+#define ESB_SWEEP_DWELL_DEFAULT_MS   350
+#define ESB_SWEEP_DWELL_MIN_MS       100
+#define ESB_SWEEP_DWELL_MAX_MS       2000
+
+#define ESB_ADAPT_CLIP_LEVEL         7800
+#define ESB_ADAPT_CLIP_LOOKS_STEP    1000
+#define ESB_ADAPT_CLIP_LOOKS_UP      20
+#define ESB_ADAPT_HOT_LOOKS_UP       400
+#define ESB_ADAPT_RECOVER_MIN_MS     8000
+#define ESB_ADAPT_RECOVER_MAX_MS     60000
+#define ESB_ADAPT_FLAP_WINDOW_MS     5000
+#define ESB_ADAPT_CLEAN_RESET_MS     15000
+
+struct esb_band_profile {
+	enum esb_band_mode mode;
+	double lo_hz;
+	int filter_mhz;
+	int ch_min, ch_max;
+	int ch_strict;
+};
+
+struct esb_band_ctrl {
+	enum esb_band_mode mode;
+	int base_filter_mhz;
+	double base_lo_hz;
+	int adaptive_enabled;
+	int sweep_dwell_ms;
+
+	int active_filter_mhz;
+	double active_lo_hz;
+	int active_ch_min, active_ch_max;
+	int active_ch_strict;
+	enum esb_filter_reason filter_reason;
+
+	int clip_narrowed;
+	int clip_quiet_ms;
+	int recover_hold_ms;
+	int wide_clean_ms;
+	int reverted_recently_ms;
+	uint64_t clip_steps;
+	uint64_t follow_steps;
+	uint64_t sweep_steps;
+
+	int follow_narrowed;
+
+	int sweep_dwell;		/* 0 = Dwell A (2425 MHz), 1 = Dwell B (2495 MHz), -1 = not sweep */
+	int sweep_elapsed_ms;
+};
+
+struct esb_band_sample {
+	int dt_ms;
+	int clip_window_ms;		/* > 0 on 1-second clip evaluation windows, 0 on fast ticks */
+	int peak;
+	int clips;
+	int oob_clips;
+	int hots;
+	int rung;
+	int follow_tracking;
+	uint64_t follow_lo, follow_hi;
+};
+
+struct esb_band_action {
+	int set_filter;
+	int filter_mhz;
+	int set_lo;
+	double lo_hz;
+	int ch_min, ch_max;
+	int ch_strict;
+	int hold_gain;			/* 1 -> adaptive 320->160 just fired; hold LNA rung for 1 window */
+};
+
+int esb_band_mode_parse(const char *s, enum esb_band_mode *out);
+const char *esb_band_mode_name(enum esb_band_mode m);
+const char *esb_filter_reason_name(enum esb_filter_reason r);
+void esb_band_profile_for(enum esb_band_mode m, int dwell, struct esb_band_profile *out);
+double esb_mask_max_offset_hz(uint64_t lo, uint64_t hi, double lo_hz);
+int esb_mask_fits_range(uint64_t lo, uint64_t hi, int ch_min, int ch_max);
+void esb_band_ctrl_init(struct esb_band_ctrl *c, enum esb_band_mode mode, double lo_hz,
+			int filter_mhz, int adaptive_enabled, int sweep_dwell_ms);
+void esb_band_ctrl_set_mode(struct esb_band_ctrl *c, enum esb_band_mode mode,
+			    int filter_mhz_override, struct esb_band_action *act);
+void esb_band_ctrl_set_filter(struct esb_band_ctrl *c, int filter_mhz, struct esb_band_action *act);
+void esb_band_ctrl_set_adaptive(struct esb_band_ctrl *c, int enabled, struct esb_band_action *act);
+void esb_band_ctrl_step(struct esb_band_ctrl *c, const struct esb_band_sample *s,
+			struct esb_band_action *act);
 
 /* Embedded SPA (generated by esb/build.py from esb/web/index.html). */
 extern const unsigned char esb_web_index_html[];

@@ -390,6 +390,36 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('OK', run.stdout)
 
+    def test_band_mode_adaptive_filter_and_sweep_under_asan(self):
+        cc = shutil.which('gcc') or shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('no C compiler found')
+        with tempfile.TemporaryDirectory(prefix='w1700k-esb-band-') as tmp:
+            exe = Path(tmp) / 'esb_band_check'
+            cmd = [
+                cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined',
+                f'-I{ESB_SRC}',
+                f'-I{ROOT / "services/common/src"}',
+                f'-I{ROOT / "services/common/third_party/minmea"}',
+                f'-I{ROOT / "include"}',
+                f'-I{ROOT / "include/uapi"}',
+                f'-I{ROOT / "firmware"}',
+                str(ROOT / 'tests/esb_band_check.c'),
+                str(ESB_SRC / 'esb_band.c'),
+                str(ESB_SRC / 'esb_detect.c'),
+                str(ESB_SRC / 'esb_ddc.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0 and 'libasan' in comp.stderr:
+                cmd = [x for x in cmd if not x.startswith('-fsanitize=')]
+                comp = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ALL PASS', run.stdout)
+
 
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
@@ -900,6 +930,45 @@ class WidebandReplayTest(unittest.TestCase):
         da = json.loads(ajpath.read_text())['devices'][0]
         self.assertLess(da['noise_dbm'], -93.0, f'front-end attenuated noise falsely inflated: {da}')
 
+    def test_band_mode_oob_and_ism_replay(self):
+        """--band-mode oob decodes above-ISM ch 95 at LO=2505 MHz (skipping ISM ch 40);
+        --band-mode ism decodes ISM ch 40 at LO=2442.5 MHz (skipping above-ISM ch 95)."""
+        fs = 160e6
+        addr_oob = bytes.fromhex('a1b2c3d401')
+        addr_ism = bytes.fromhex('a1b2c3d402')
+
+        # Scene centered at OOB LO=2505.0 MHz containing ch 95 (2495 MHz) & ch 40 (2440 MHz)
+        sc_oob = self.make_scene(dur_s=0.02, fs=fs, noise_amp=0.004, seed=91)
+        for i in range(3):
+            mix_into_scene(sc_oob, gfsk_modulate(esb_frame_bits(addr_oob, b'oob-cam', pid=i), fs, 2_000_000),
+                           0.003 + i * 0.004, fs, 95, 2505.0e6, 0.16)
+            mix_into_scene(sc_oob, gfsk_modulate(esb_frame_bits(addr_ism, b'ism-dev', pid=i), fs, 2_000_000),
+                           0.004 + i * 0.004, fs, 40, 2505.0e6, 0.16)
+        p_oob = self.tmp / 'oob.iq'
+        j_oob = self.tmp / 'oob.json'
+        p_oob.write_bytes(pack_raw14(sc_oob))
+        res_oob = run_esb('--replay', str(p_oob), '--band-mode', 'oob', '--write-json', str(j_oob))
+        self.assertEqual(res_oob.returncode, 0, res_oob.stderr)
+        devs_oob = json.loads(j_oob.read_text())['devices']
+        self.assertEqual([d['addr'] for d in devs_oob], [addr_oob.hex()])
+        self.assertEqual(devs_oob[0]['channels'], [95])
+
+        # Scene centered at ISM LO=2442.5 MHz containing ch 40 (2440 MHz) & ch 95 (2495 MHz)
+        sc_ism = self.make_scene(dur_s=0.02, fs=fs, noise_amp=0.004, seed=92)
+        for i in range(3):
+            mix_into_scene(sc_ism, gfsk_modulate(esb_frame_bits(addr_ism, b'ism-dev', pid=i), fs, 2_000_000),
+                           0.003 + i * 0.004, fs, 40, 2442.5e6, 0.16)
+            mix_into_scene(sc_ism, gfsk_modulate(esb_frame_bits(addr_oob, b'oob-cam', pid=i), fs, 2_000_000),
+                           0.004 + i * 0.004, fs, 95, 2442.5e6, 0.16)
+        p_ism = self.tmp / 'ism.iq'
+        j_ism = self.tmp / 'ism.json'
+        p_ism.write_bytes(pack_raw14(sc_ism))
+        res_ism = run_esb('--replay', str(p_ism), '--band-mode', 'ism', '--write-json', str(j_ism))
+        self.assertEqual(res_ism.returncode, 0, res_ism.stderr)
+        devs_ism = json.loads(j_ism.read_text())['devices']
+        self.assertEqual([d['addr'] for d in devs_ism], [addr_ism.hex()])
+        self.assertEqual(devs_ism[0]['channels'], [40])
+
 
 # ---- 3. Live Dual-Endpoint Server Tests (PCAP-over-IP 57014 + HTTP/SSE 57015) ---------------
 
@@ -951,6 +1020,11 @@ class LiveServerTest(unittest.TestCase):
             self.assertIn(b'w1700k-esbd', html)
             self.assertNotIn(b'Live Packet Stream', html)
             self.assertNotIn(b"EventSource('/events')", html)
+            for marker in (b'id="c-band"', b'id="c-filter"', b'id="c-adapt"',
+                           b'value="wide"', b'value="ism"', b'value="oob"', b'value="sweep160"',
+                           b'value="20"', b'value="40"', b'value="80"', b'value="160"', b'value="320"',
+                           b"'./api/control'", b"'./api/status'"):
+                self.assertIn(marker, html)
 
             # Test /api/status, /api/devices, /api/control (GET, POST 200, POST 400, POST 413)
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
@@ -959,6 +1033,12 @@ class LiveServerTest(unittest.TestCase):
             st = json.loads(r.read())
             self.assertEqual(r.status, 200)
             self.assertIn('pcap_listen', st)
+            self.assertEqual(st['band_mode'], 'wide')
+            self.assertEqual(st['filter_mhz'], 320)
+            self.assertEqual(st['active_filter_mhz'], 320)
+            self.assertEqual(st['filter_reason'], 'static')
+            self.assertTrue(st['adaptive_filter'])
+            self.assertAlmostEqual(st['lo_hz'], 2462.5e6, delta=1.0)
             c.close()
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
@@ -969,21 +1049,52 @@ class LiveServerTest(unittest.TestCase):
             self.assertIn('devices', dv)
             c.close()
 
+            # Test band_mode & 20..320 MHz filter control switching, then restore wide/320
+            for bm, exp_lo, exp_f in (
+                ('ism', 2442.5e6, 160),
+                ('oob', 2505.0e6, 80),
+                ('sweep160', 2425.0e6, 160),
+                ('wide', 2462.5e6, 320),
+            ):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control', body=json.dumps({'band_mode': bm}),
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                ctrl = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertEqual(ctrl['band_mode'], bm)
+                self.assertAlmostEqual(ctrl['lo_hz'], exp_lo, delta=1.0)
+                self.assertEqual(ctrl['filter_mhz'], exp_f)
+                c.close()
+
+            for fm in (20, 40, 80, 160, 320):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control', body=json.dumps({'filter_mhz': fm}),
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                ctrl = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertEqual(ctrl['filter_mhz'], fm)
+                self.assertEqual(ctrl['active_filter_mhz'], fm)
+                c.close()
+
+            for bad_ctrl in ('{"band_mode":"invalid"}', '{"filter_mhz":100}', '{"gain":"invalid"}'):
+                c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+                c.request('POST', '/api/control', body=bad_ctrl,
+                          headers={'Content-Type': 'application/json'})
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 400, bad_ctrl)
+                c.close()
+
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-            c.request('POST', '/api/control', body='{"xn297":true,"payloads":true}',
+            c.request('POST', '/api/control', body='{"xn297":true,"payloads":true,"adaptive_filter":false}',
                       headers={'Content-Type': 'application/json'})
             r = c.getresponse()
             ctrl = json.loads(r.read())
             self.assertEqual(r.status, 200)
             self.assertTrue(ctrl['xn297'] and ctrl['payloads'])
-            c.close()
-
-            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-            c.request('POST', '/api/control', body='{"gain":"invalid"}',
-                      headers={'Content-Type': 'application/json'})
-            r = c.getresponse()
-            r.read()
-            self.assertEqual(r.status, 400)
+            self.assertFalse(ctrl['adaptive_filter'])
             c.close()
 
             c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
@@ -1084,6 +1195,9 @@ class SourceAndCliTest(unittest.TestCase):
             ['--xn297-crc-init', 'zzzz'],
             ['--gain', '5,0'],
             ['--filter', '100'],
+            ['--band-mode', 'invalid'],
+            ['--sweep-dwell-ms', '50'],
+            ['--sweep-dwell-ms', '5000'],
             ['--gps-baud', '9600'],
             ['--workers', '0'],
             ['--listen', 'not-an-ip'],
@@ -1093,6 +1207,11 @@ class SourceAndCliTest(unittest.TestCase):
             with self.subTest(args=args):
                 res = run_esb(*args)
                 self.assertEqual(res.returncode, 2, f'{args}: got rc={res.returncode}, stderr={res.stderr}')
+
+        # Invalid ESB_BAND_MODE environment variable is rejected cleanly
+        env_bad = dict(os.environ, ESB_BAND_MODE='bogus_mode')
+        res_env = subprocess.run([str(ESB_BIN), '--rate', '160'], capture_output=True, text=True, env=env_bad)
+        self.assertEqual(res_env.returncode, 2, res_env.stderr)
 
     @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
     def test_disk_full_write_error_returns_nonzero(self):
@@ -1154,6 +1273,38 @@ class UnitCoexistenceTest(unittest.TestCase):
         lines2 = res2.stdout.splitlines()
         self.assertIn('--dual-rx', lines2)
         self.assertIn('--follow', lines2)
+        self.assertIn('--band-mode', lines2)
+        self.assertEqual(lines2[lines2.index('--band-mode') + 1], 'wide')
+        self.assertEqual(lines2[lines2.index('--filter') + 1], '320')
+
+        # Hub Config Drawer override of ESB_BAND_MODE=oob must NOT pass stock wide --lo/--filter
+        run_dir = self.tmp / 'run-esb-bm'
+        run_dir.mkdir()
+        conf.write_text('ESB_BAND_MODE=wide\nESB_LO=2462.5e6\nESB_FILTER=320\n')
+        (run_dir / 'override.conf').write_text('ESB_BAND_MODE=oob\n')
+        res3 = self._run_sh(ESB_SCRIPT, 'args', env_extra={
+            'W1700K_ESB_CONF': str(conf),
+            'W1700K_ESB_RUN': str(run_dir),
+            'W1700K_NETWORK_CONF': str(net),
+        })
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        lines3 = res3.stdout.splitlines()
+        self.assertEqual(lines3[lines3.index('--band-mode') + 1], 'oob')
+        self.assertNotIn('--lo', lines3)
+        self.assertNotIn('--filter', lines3)
+
+        # Explicit ESB_FILTER=40 in override.conf alongside ESB_BAND_MODE=oob IS passed through
+        (run_dir / 'override.conf').write_text('ESB_BAND_MODE=oob\nESB_FILTER=40\n')
+        res4 = self._run_sh(ESB_SCRIPT, 'args', env_extra={
+            'W1700K_ESB_CONF': str(conf),
+            'W1700K_ESB_RUN': str(run_dir),
+            'W1700K_NETWORK_CONF': str(net),
+        })
+        self.assertEqual(res4.returncode, 0, res4.stderr)
+        lines4 = res4.stdout.splitlines()
+        self.assertEqual(lines4[lines4.index('--band-mode') + 1], 'oob')
+        self.assertEqual(lines4[lines4.index('--filter') + 1], '40')
+        self.assertNotIn('--lo', lines4)
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""

@@ -34,7 +34,13 @@ die() { say "$*"; exit 1; }
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
-	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
+	ov_lo=
+	ov_filter=
+	if [ -r "$OVERRIDE" ]; then
+		. "$OVERRIDE"
+		grep -q '^ESB_LO=' "$OVERRIDE" 2>/dev/null && ov_lo=1
+		grep -q '^ESB_FILTER=' "$OVERRIDE" 2>/dev/null && ov_filter=1
+	fi
 	listen=${ESB_LISTEN:-}
 	[ -n "$listen" ] || listen=${EXPORT_ADDRESS:-10.77.0.1/24}
 	listen=${listen%/*}
@@ -47,10 +53,19 @@ gps_port() {
 
 arguments() {
 	settings
+	band_mode=${ESB_BAND_MODE:-wide}
 	printf '%s\n' --device "$DEV" --listen "$listen" \
 		--port "${ESB_PORT:-57014}" --http-port "${ESB_HTTP_PORT:-57015}" \
-		--rate "${ESB_RATE:-160}" --lo "${ESB_LO:-2462.5e6}" \
-		--filter "${ESB_FILTER:-320}" \
+		--rate "${ESB_RATE:-160}" --band-mode "$band_mode"
+	if [ "$band_mode" = wide ] || [ -n "$ov_lo" ] || { [ -n "${ESB_LO:-}" ] && [ "$ESB_LO" != "2462.5e6" ]; }; then
+		printf '%s\n' --lo "${ESB_LO:-2462.5e6}"
+	fi
+	if [ "$band_mode" = wide ] || [ -n "$ov_filter" ] || { [ -n "${ESB_FILTER:-}" ] && [ "$ESB_FILTER" != "320" ]; }; then
+		printf '%s\n' --filter "${ESB_FILTER:-320}"
+	fi
+	[ -z "${ESB_SWEEP_DWELL_MS:-}" ] || printf '%s\n' --sweep-dwell-ms "$ESB_SWEEP_DWELL_MS"
+	[ "${ESB_ADAPTIVE_FILTER:-1}" = 0 ] && printf '%s\n' --no-adaptive-filter
+	printf '%s\n' \
 		--channels "${ESB_CHANNELS:-all}" --rates "${ESB_RATES:-all}" \
 		--gain "${ESB_GAIN:-auto}" --noise-dbm "${ESB_NOISE_DBM:--95}" \
 		--workers "${ESB_WORKERS:-2}" --pump-cpu "${ESB_PUMP_CPU:-1}" \

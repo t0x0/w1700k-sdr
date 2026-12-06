@@ -67,6 +67,7 @@ static const struct cfg_field_spec ELRS_FIELDS[] = {
 
 static const struct cfg_field_spec ESB_FIELDS[] = {
 	{ "ESB_RATE", "Rate (Msps)", CFG_ENUM, "40|80|160", 0, 0, 0, "160" },
+	{ "ESB_BAND_MODE", "Band Mode", CFG_ENUM, "wide|ism|oob|sweep160", 0, 0, 0, "wide" },
 	{ "ESB_FILTER", "RF Filter (MHz)", CFG_ENUM, "20|40|80|160|320", 0, 0, 0, "320" },
 	{ "ESB_GAIN", "Gain", CFG_GAIN, NULL, 0, 0, 0, "auto" },
 	{ "ESB_CHANNELS", "Channels (all or 0-125)", CFG_ESB_CHANNELS, NULL, 0, 0, 0, "all" },

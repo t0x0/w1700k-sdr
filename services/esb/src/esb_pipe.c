@@ -141,6 +141,12 @@ struct esb_pipe {
 	int n_gains;
 	int top_floor_ready;
 	float top_floor[ESB_NCHAN];	/* per-channel noise floor power at top gain (less_db == 0) */
+	int pub_tracking;
+	uint64_t pub_follow_lo, pub_follow_hi;
+	_Atomic uint32_t lo_gen;
+	double pending_lo_hz;
+	int pending_ch_min, pending_ch_max, pending_ch_strict;
+	uint64_t pending_after_seq;
 
 	/* Counters. */
 	_Atomic uint64_t slices, slices_lost;
@@ -741,6 +747,8 @@ static void process_job(struct worker *w, const struct job *j)
 		atomic_fetch_add_explicit(&p->ddc_mrc, 1, memory_order_relaxed);
 	else
 		atomic_fetch_add_explicit(&p->ddc_fast, 1, memory_order_relaxed);
+	if (j->b.lo_hz > 0.0)
+		esb_ddc_set_lo(w->ddc, j->b.lo_hz);
 	int nsamp = esb_ddc_extract_dual(w->ddc, j->b.channel, first, last,
 					 mode,
 					 j->dc_i, j->dc_q, j->dc1_i, j->dc1_q,
@@ -767,6 +775,8 @@ static void process_job_pair(struct worker *w, const struct job *j0, const struc
 	atomic_fetch_add_explicit(&p->ddc_batched, 2, memory_order_relaxed);
 	atomic_fetch_add_explicit(m0 == ESB_DDC_MRC ? &p->ddc_mrc : &p->ddc_fast, 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(m1 == ESB_DDC_MRC ? &p->ddc_mrc : &p->ddc_fast, 1, memory_order_relaxed);
+	if (j0->b.lo_hz > 0.0)
+		esb_ddc_set_lo(w->ddc, j0->b.lo_hz);
 	esb_ddc_extract2_dual(w->ddc,
 			      j0->b.channel, f0, l0, m0, w->iq, WORKER_MAX_OUT, &os0, &n0,
 			      j1->b.channel, f1, l1, m1, w->iq2, WORKER_MAX_OUT, &os1, &n1,
@@ -855,7 +865,7 @@ static void *worker_main(void *arg)
 					const struct job *cand = &p->q_hi[idx];
 					int64_t len1 = cand->b.last - cand->b.first;
 
-					if (cand->b.channel == j.b.channel || len1 < batch_min_len)
+					if (cand->b.channel == j.b.channel || cand->b.lo_hz != j.b.lo_hz || len1 < batch_min_len)
 						continue;
 					int64_t ov_f = j.b.first > cand->b.first ? j.b.first : cand->b.first;
 					int64_t ov_l = j.b.last < cand->b.last ? j.b.last : cand->b.last;
@@ -1178,6 +1188,7 @@ static void *detector_main(void *arg)
 	uint64_t stride = (uint64_t)esb_detect_stride(p->det);
 	uint64_t seq = p->start_seq;
 	uint64_t last_expire = 0;
+	uint32_t seen_lo_gen = atomic_load_explicit(&p->lo_gen, memory_order_acquire);
 
 	if (stride < 1)
 		stride = 1;
@@ -1189,6 +1200,21 @@ static void *detector_main(void *arg)
 	for (;;) {
 		if (atomic_load_explicit(&p->quit, memory_order_relaxed))
 			break;
+		uint32_t cur_lo_gen = atomic_load_explicit(&p->lo_gen, memory_order_acquire);
+
+		if (cur_lo_gen != seen_lo_gen) {
+			pthread_mutex_lock(&p->meta_lock);
+			double new_lo = p->pending_lo_hz;
+			int cmin = p->pending_ch_min, cmax = p->pending_ch_max, cstr = p->pending_ch_strict;
+			uint64_t after_seq = p->pending_after_seq;
+			pthread_mutex_unlock(&p->meta_lock);
+			seen_lo_gen = cur_lo_gen;
+			esb_detect_set_lo(p->det, new_lo, cmin, cmax, cstr);
+			if (stride > 1 && (after_seq % stride) != 0)
+				after_seq += stride - (after_seq % stride);
+			if (after_seq > seq)
+				seq = after_seq;
+		}
 		uint64_t upto = atomic_load_explicit(&p->drain_upto, memory_order_acquire);
 
 		if (upto && seq >= upto)
@@ -1207,6 +1233,8 @@ static void *detector_main(void *arg)
 		uint64_t batch_end = done - seq > 16 * stride ? seq + 16 * stride : done;
 
 		while (seq < batch_end && !atomic_load_explicit(&p->quit, memory_order_relaxed)) {
+			if (atomic_load_explicit(&p->lo_gen, memory_order_acquire) != seen_lo_gen)
+				break;
 			if (seq + stride < batch_end && n_slices > 0) {
 				const uint8_t *nxt = p->view.slices +
 						     ((seq + stride) % n_slices) * (uint64_t)ESB_SLICE_BYTES;
@@ -1246,6 +1274,9 @@ static void *detector_main(void *arg)
 			if ((!p->top_floor_ready && (seq & 63u) < stride) || (seq & 1023u) < stride) {
 				follow_tick(p, newest);
 				pthread_mutex_lock(&p->meta_lock);
+				p->pub_tracking = atomic_load_explicit(&p->tracking, memory_order_relaxed);
+				p->pub_follow_lo = p->follow_lo;
+				p->pub_follow_hi = p->follow_hi;
 				if (gain_at_locked(p, newest) == 0.0f) {
 					int got_any = 0;
 
@@ -1337,6 +1368,9 @@ struct esb_pipe *esb_pipe_new(const struct esb_pipe_cfg *cfg, const struct esb_r
 		.strong_db = cfg->strong_db > 0.0f ? cfg->strong_db : 14.0f,
 		.max_us = cfg->max_burst_us > 0.0 ? cfg->max_burst_us : 3200.0,
 		.dual_rx = view->dual_rx ? 1 : 0,
+		.band_ch_min = cfg->band_ch_min,
+		.band_ch_max = cfg->band_ch_max,
+		.band_ch_strict = cfg->band_ch_strict,
 	};
 
 	pthread_mutex_init(&p->q_lock, NULL);
@@ -1452,6 +1486,9 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	p->clock_set = 0;
 	p->clock = (struct gps_clock){ 0 };
 	p->top_floor_ready = 0;
+	p->pub_tracking = 0;
+	p->pub_follow_lo = 0;
+	p->pub_follow_hi = 0;
 	p->epoch_ns = epoch_ns;
 	p->epoch_sample = (int64_t)(from_seq * (uint64_t)esb_ring_slice_samples(&p->view));
 	pthread_mutex_unlock(&p->meta_lock);
@@ -1568,9 +1605,49 @@ int esb_pipe_take_clips(struct esb_pipe *p)
 	return p && p->det ? esb_detect_take_clips(p->det) : 0;
 }
 
+int esb_pipe_take_oob_clips(struct esb_pipe *p)
+{
+	return p && p->det ? esb_detect_take_oob_clips(p->det) : 0;
+}
+
 int esb_pipe_take_hots(struct esb_pipe *p)
 {
 	return p && p->det ? esb_detect_take_hots(p->det) : 0;
+}
+
+void esb_pipe_follow_state(struct esb_pipe *p, int *tracking, uint64_t *lo, uint64_t *hi)
+{
+	if (!p) {
+		if (tracking)
+			*tracking = 0;
+		if (lo)
+			*lo = 0;
+		if (hi)
+			*hi = 0;
+		return;
+	}
+	pthread_mutex_lock(&p->meta_lock);
+	if (tracking)
+		*tracking = p->pub_tracking;
+	if (lo)
+		*lo = p->pub_follow_lo;
+	if (hi)
+		*hi = p->pub_follow_hi;
+	pthread_mutex_unlock(&p->meta_lock);
+}
+
+void esb_pipe_set_lo(struct esb_pipe *p, double lo_hz, int ch_min, int ch_max, int ch_strict, uint64_t after_seq)
+{
+	if (!p || lo_hz <= 0.0)
+		return;
+	pthread_mutex_lock(&p->meta_lock);
+	p->pending_lo_hz = lo_hz;
+	p->pending_ch_min = ch_min;
+	p->pending_ch_max = ch_max;
+	p->pending_ch_strict = ch_strict;
+	p->pending_after_seq = after_seq;
+	pthread_mutex_unlock(&p->meta_lock);
+	atomic_fetch_add_explicit(&p->lo_gen, 1, memory_order_release);
 }
 
 int esb_pipe_fix(struct esb_pipe *p, int64_t at, const struct gps_fix *fix)

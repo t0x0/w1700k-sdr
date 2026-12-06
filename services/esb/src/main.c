@@ -77,6 +77,8 @@ struct options {
 	const char *status, *state, *gps, *gain_steps;
 	int pcap_port, http_port;
 	enum replay_fmt fmt;
+	enum esb_band_mode band_mode;
+	int band_mode_set, lo_set, filter_set, adaptive_filter, sweep_dwell_ms;
 	int gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, drop_given;
 	int dual_rx_set, follow_set;
 	int set_clock, gps_only;
@@ -129,13 +131,18 @@ struct app_ctx {
 	struct device *dev;
 	pthread_mutex_t lock;
 	struct esb_pipe *pipe;
+	struct esb_band_ctrl band;
 	char state[32];
 	char error[256];
 	int rung;
+	uint64_t oob_clips_total;
 	int pending_gain_change;
 	int req_gain_mode, req_lna, req_lpf;
 	int pending_filter;
 	int req_filter_mhz;
+	int pending_lo;
+	double req_lo_hz;
+	int req_ch_min, req_ch_max, req_ch_strict;
 };
 
 static volatile sig_atomic_t stopping;
@@ -250,8 +257,10 @@ static int usage(void)
 {
 	fprintf(stderr,
 		"usage: w1700k-esbd [--device DEV] [--listen ADDRESS] [--port N] [--http-port N]\n"
-		"       [--rate 40|80|160] [--lo HZ] [--filter MHZ] [--channels LIST] [--rates 2M,1M,250K|all]\n"
-		"       [--gain auto|agc|LNA,LPF] [--workers N] [--dual-rx|--single-rx] [--follow|--no-follow]\n"
+		"       [--rate 40|80|160] [--band-mode wide|ism|oob|sweep160] [--sweep-dwell-ms MS]\n"
+		"       [--lo HZ] [--filter 20|40|80|160|320] [--adaptive-filter|--no-adaptive-filter]\n"
+		"       [--channels LIST] [--rates 2M,1M,250K|all] [--gain auto|agc|LNA,LPF] [--workers N]\n"
+		"       [--dual-rx|--single-rx] [--follow|--no-follow]\n"
 		"       [--payloads|--no-payloads] [--xn297] [--xn297-crc-init HEX] [--xn297-xorout HEX]\n"
 		"       [--legacy] [--crc8] [--no-preamble-check]\n"
 		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--max-burst-us US] [--drop-ms MS]\n"
@@ -420,6 +429,10 @@ static int parse(int argc, char **argv, struct options *o)
 		} else if (!strcmp(a, "--no-follow")) {
 			o->pipe.follow = 0;
 			o->follow_set = 1;
+		} else if (!strcmp(a, "--adaptive-filter")) {
+			o->adaptive_filter = 1;
+		} else if (!strcmp(a, "--no-adaptive-filter")) {
+			o->adaptive_filter = 0;
 		} else if (!strcmp(a, "--payloads")) {
 			o->pipe.include_payload = 1;
 		} else if (!strcmp(a, "--no-payloads")) {
@@ -510,16 +523,27 @@ static int parse(int argc, char **argv, struct options *o)
 			if (parse_double(a, v, 40.0, 160.0, &dv))
 				return -1;
 			o->pipe.fs = dv * 1e6, i++;
+		} else if (!strcmp(a, "--band-mode")) {
+			if (esb_band_mode_parse(v, &o->band_mode)) {
+				say("--band-mode: wide, ism, oob or sweep160");
+				return -1;
+			}
+			o->band_mode_set = 1;
+			i++;
+		} else if (!strcmp(a, "--sweep-dwell-ms")) {
+			if (parse_long(a, v, ESB_SWEEP_DWELL_MIN_MS, ESB_SWEEP_DWELL_MAX_MS, &lv))
+				return -1;
+			o->sweep_dwell_ms = (int)lv, i++;
 		} else if (!strcmp(a, "--lo")) {
 			if (parse_double(a, v, 2.08e9, 2.74e9, &dv))
 				return -1;
-			o->pipe.lo_hz = dv, i++;
+			o->pipe.lo_hz = dv, o->lo_set = 1, i++;
 		} else if (!strcmp(a, "--filter")) {
 			if (parse_long(a, v, 20, 320, &lv) || !valid_filter_mhz(lv)) {
 				say("--filter: 20, 40, 80, 160 or 320 (MHz)");
 				return -1;
 			}
-			o->filter_mhz = (int)lv, i++;
+			o->filter_mhz = (int)lv, o->filter_set = 1, i++;
 		} else if (!strcmp(a, "--gain")) {
 			if (!strcmp(v, "auto"))
 				o->gain_mode = GAIN_AUTO;
@@ -579,6 +603,29 @@ static int parse(int argc, char **argv, struct options *o)
 			return -1;
 		}
 	}
+	if (!o->band_mode_set) {
+		const char *env_bm = getenv("ESB_BAND_MODE");
+
+		if (env_bm && *env_bm) {
+			if (esb_band_mode_parse(env_bm, &o->band_mode)) {
+				say("ESB_BAND_MODE: wide, ism, oob or sweep160");
+				return -1;
+			}
+			o->band_mode_set = 1;
+		}
+	}
+	{
+		struct esb_band_profile prof;
+
+		esb_band_profile_for(o->band_mode, 0, &prof);
+		if (!o->lo_set)
+			o->pipe.lo_hz = prof.lo_hz;
+		if (!o->filter_set)
+			o->filter_mhz = prof.filter_mhz;
+		o->pipe.band_ch_min = prof.ch_min;
+		o->pipe.band_ch_max = prof.ch_max;
+		o->pipe.band_ch_strict = prof.ch_strict;
+	}
 	if (o->pipe.fs != 40e6 && o->pipe.fs != 80e6 && o->pipe.fs != 160e6) {
 		say("--rate: 40, 80 or 160 (Msps)");
 		return -1;
@@ -603,8 +650,6 @@ static int parse(int argc, char **argv, struct options *o)
 		say("--port and --http-port must differ");
 		return -1;
 	}
-	if (!o->filter_mhz)
-		o->filter_mhz = (int)(o->pipe.fs / 1e6);
 	if (!o->dual_rx_set)
 		o->pipe.dual_rx = o->replay ? 0 : 1;
 	if (!o->follow_set)
@@ -780,8 +825,12 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	struct server_stats ps = { 0 };
 	char *devs = malloc(65536);
 	char gps_buf[384] = "{}";
-	int rung, gain_mode, lna, lpf, filter_mhz, file_err = 0;
-	int inc_pay, try_xn, try_leg, crc8;
+	int rung, gain_mode, lna, lpf, filter_mhz, active_filter_mhz, file_err = 0;
+	int inc_pay, try_xn, try_leg, crc8, adaptive_filter, sweep_dwell, sweep_dwell_ms;
+	enum esb_band_mode band_mode;
+	enum esb_filter_reason filter_reason;
+	double active_lo_hz;
+	uint64_t oob_clips, clip_steps, follow_steps, sweep_steps;
 	char state[32], error[256], pcap_listen[64], http_listen[64];
 	struct esb_sb sb;
 
@@ -794,7 +843,18 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	gain_mode = app->o->gain_mode;
 	lna = app->o->lna;
 	lpf = app->o->lpf;
-	filter_mhz = app->o->filter_mhz;
+	band_mode = app->band.mode;
+	active_lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
+	filter_mhz = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
+	active_filter_mhz = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : filter_mhz;
+	filter_reason = app->band.filter_reason;
+	adaptive_filter = app->band.adaptive_enabled;
+	sweep_dwell = app->band.sweep_dwell;
+	sweep_dwell_ms = app->band.sweep_dwell_ms;
+	oob_clips = app->oob_clips_total;
+	clip_steps = app->band.clip_steps;
+	follow_steps = app->band.follow_steps;
+	sweep_steps = app->band.sweep_steps;
 	inc_pay = app->o->pipe.include_payload;
 	try_xn = app->o->pipe.scan.try_xn297;
 	try_leg = app->o->pipe.scan.try_legacy;
@@ -843,7 +903,10 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 	esb_sb_printf(&sb,
 		      ",\"pcap_listening\":%s,\"pcap_clients\":%d,\"pcap_bytes\":%llu,"
 		      "\"http_listening\":%s,\"sse_clients\":%d,\"http_requests\":%llu,\"http_bytes\":%llu,"
-		      "\"rate_msps\":%d,\"dual_rx\":%s,\"follow\":%s,\"tracking\":%s,\"tracked_channels\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
+		      "\"rate_msps\":%d,\"dual_rx\":%s,\"follow\":%s,\"tracking\":%s,\"tracked_channels\":%d,"
+		      "\"band_mode\":\"%s\",\"lo_hz\":%.0f,\"filter_mhz\":%d,\"active_filter_mhz\":%d,"
+		      "\"filter_reason\":\"%s\",\"adaptive_filter\":%s,\"sweep_dwell\":%d,\"sweep_dwell_ms\":%d,"
+		      "\"oob_clips\":%llu,\"adaptive_clip_steps\":%llu,\"adaptive_follow_steps\":%llu,\"sweep_steps\":%llu,"
 		      "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
 		      "\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s,"
 		      "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_dropped\":%llu,"
@@ -856,7 +919,11 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		      (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
 		      (int)(app->o->pipe.fs / 1e6), app->o->pipe.dual_rx ? "true" : "false",
 		      app->o->pipe.follow ? "true" : "false", st.tracking ? "true" : "false", st.tracked_channels,
-		      app->o->pipe.lo_hz, filter_mhz,
+		      esb_band_mode_name(band_mode), active_lo_hz, filter_mhz, active_filter_mhz,
+		      esb_filter_reason_name(filter_reason), adaptive_filter ? "true" : "false",
+		      sweep_dwell, sweep_dwell_ms,
+		      (unsigned long long)oob_clips, (unsigned long long)clip_steps,
+		      (unsigned long long)follow_steps, (unsigned long long)sweep_steps,
 		      gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
 		      eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
 		      inc_pay ? "true" : "false", try_xn ? "true" : "false",
@@ -992,18 +1059,60 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (!strcmp(method, "GET")) {
 		pthread_mutex_lock(&app->lock);
 		int gm = app->o->gain_mode;
-		int f = app->o->filter_mhz;
+		enum esb_band_mode bm = app->band.mode;
+		double lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
+		int f = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
+		int af = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : f;
+		enum esb_filter_reason fr = app->band.filter_reason;
+		int adapt = app->band.adaptive_enabled;
 		int inc_pay = app->o->pipe.include_payload;
 		int xn = app->o->pipe.scan.try_xn297;
 		int leg = app->o->pipe.scan.try_legacy;
 		int crc8 = app->o->pipe.scan.crc8;
 		pthread_mutex_unlock(&app->lock);
 		snprintf(resp, resp_cap,
-			 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
-			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
+			 "{\"ok\":true,\"gain\":\"%s\",\"band_mode\":\"%s\",\"lo_hz\":%.0f,"
+			 "\"filter_mhz\":%d,\"active_filter_mhz\":%d,\"filter_reason\":\"%s\","
+			 "\"adaptive_filter\":%s,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
+			 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed",
+			 esb_band_mode_name(bm), lo_hz, f, af, esb_filter_reason_name(fr),
+			 adapt ? "true" : "false",
 			 inc_pay ? "true" : "false", xn ? "true" : "false",
 			 leg ? "true" : "false", crc8 ? "true" : "false");
 		return 200;
+	}
+
+	/* Validate RF control fields before mutating any state. */
+	int have_bm = 0, have_filter = 0, have_gain = 0;
+	enum esb_band_mode req_bm = ESB_BAND_WIDE;
+	int req_gm = GAIN_AUTO, req_lna = 0, req_lpf = 0;
+
+	if (json_get_str(body, "gain", val, sizeof(val))) {
+		if (!strcmp(val, "auto")) {
+			req_gm = GAIN_AUTO;
+		} else if (!strcmp(val, "agc")) {
+			req_gm = GAIN_AGC;
+		} else if (parse_gain_pair(val, &req_lna, &req_lpf) == 0) {
+			req_gm = GAIN_FIXED;
+		} else {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
+			return 400;
+		}
+		have_gain = 1;
+	}
+	if (json_get_str(body, "band_mode", val, sizeof(val))) {
+		if (esb_band_mode_parse(val, &req_bm) != 0) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"band_mode must be wide, ism, oob or sweep160\"}\n");
+			return 400;
+		}
+		have_bm = 1;
+	}
+	if (json_get_int(body, "filter_mhz", &num)) {
+		if (!valid_filter_mhz(num)) {
+			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
+			return 400;
+		}
+		have_filter = 1;
 	}
 
 	pthread_mutex_lock(&app->lock);
@@ -1028,40 +1137,53 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	if (app->pipe && (f_pay >= 0 || f_xn >= 0 || f_leg >= 0 || f_crc8 >= 0))
 		esb_pipe_set_flags(app->pipe, f_pay, f_xn, f_leg, f_crc8);
 
-	if (json_get_str(body, "gain", val, sizeof(val))) {
-		int lna = 0, lpf = 0;
+	if (have_gain) {
+		app->o->gain_mode = req_gm;
+		app->req_gain_mode = req_gm;
+		if (req_gm == GAIN_FIXED) {
+			app->o->lna = req_lna;
+			app->o->lpf = req_lpf;
+			app->req_lna = req_lna;
+			app->req_lpf = req_lpf;
+		}
+		app->pending_gain_change = 1;
+	}
+	if (json_get_bool(body, "adaptive_filter", &bv)) {
+		struct esb_band_action act;
 
-		if (!strcmp(val, "auto")) {
-			app->o->gain_mode = GAIN_AUTO;
-			app->req_gain_mode = GAIN_AUTO;
-			app->pending_gain_change = 1;
-		} else if (!strcmp(val, "agc")) {
-			app->o->gain_mode = GAIN_AGC;
-			app->req_gain_mode = GAIN_AGC;
-			app->pending_gain_change = 1;
-		} else if (parse_gain_pair(val, &lna, &lpf) == 0) {
-			app->o->gain_mode = GAIN_FIXED;
-			app->o->lna = lna;
-			app->o->lpf = lpf;
-			app->req_gain_mode = GAIN_FIXED;
-			app->req_lna = lna;
-			app->req_lpf = lpf;
-			app->pending_gain_change = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"gain must be auto, agc, or LNA,LPF\"}\n");
-			return 400;
+		app->o->adaptive_filter = bv;
+		esb_band_ctrl_set_adaptive(&app->band, bv, &act);
+		if (act.set_filter) {
+			app->req_filter_mhz = act.filter_mhz;
+			app->pending_filter = 1;
 		}
 	}
-	if (json_get_int(body, "filter_mhz", &num)) {
-		if (valid_filter_mhz(num)) {
-			app->o->filter_mhz = (int)num;
-			app->req_filter_mhz = (int)num;
+	if (have_bm) {
+		struct esb_band_action act;
+
+		app->o->band_mode = req_bm;
+		esb_band_ctrl_set_mode(&app->band, req_bm, have_filter ? (int)num : 0, &act);
+		app->o->filter_mhz = app->band.base_filter_mhz;
+		app->o->pipe.lo_hz = app->band.active_lo_hz;
+		if (act.set_filter) {
+			app->req_filter_mhz = act.filter_mhz;
 			app->pending_filter = 1;
-		} else {
-			pthread_mutex_unlock(&app->lock);
-			snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"filter_mhz must be 20, 40, 80, 160 or 320\"}\n");
-			return 400;
+		}
+		if (act.set_lo) {
+			app->req_lo_hz = act.lo_hz;
+			app->req_ch_min = act.ch_min;
+			app->req_ch_max = act.ch_max;
+			app->req_ch_strict = act.ch_strict;
+			app->pending_lo = 1;
+		}
+	} else if (have_filter) {
+		struct esb_band_action act;
+
+		app->o->filter_mhz = (int)num;
+		esb_band_ctrl_set_filter(&app->band, (int)num, &act);
+		if (act.set_filter) {
+			app->req_filter_mhz = act.filter_mhz;
+			app->pending_filter = 1;
 		}
 	}
 	if (json_get_bool(body, "clear_devices", &bv) && bv) {
@@ -1069,7 +1191,12 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 			esb_pipe_clear_devices(app->pipe);
 	}
 	int gm = app->o->gain_mode;
-	int f = app->o->filter_mhz;
+	enum esb_band_mode bm = app->band.mode;
+	double lo_hz = app->band.active_lo_hz > 0.0 ? app->band.active_lo_hz : app->o->pipe.lo_hz;
+	int f = app->band.base_filter_mhz > 0 ? app->band.base_filter_mhz : app->o->filter_mhz;
+	int af = app->band.active_filter_mhz > 0 ? app->band.active_filter_mhz : f;
+	enum esb_filter_reason fr = app->band.filter_reason;
+	int adapt = app->band.adaptive_enabled;
 	int inc_pay = app->o->pipe.include_payload;
 	int xn = app->o->pipe.scan.try_xn297;
 	int leg = app->o->pipe.scan.try_legacy;
@@ -1077,8 +1204,12 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 	pthread_mutex_unlock(&app->lock);
 
 	snprintf(resp, resp_cap,
-		 "{\"ok\":true,\"gain\":\"%s\",\"filter_mhz\":%d,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
-		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed", f,
+		 "{\"ok\":true,\"gain\":\"%s\",\"band_mode\":\"%s\",\"lo_hz\":%.0f,"
+		 "\"filter_mhz\":%d,\"active_filter_mhz\":%d,\"filter_reason\":\"%s\","
+		 "\"adaptive_filter\":%s,\"payloads\":%s,\"xn297\":%s,\"legacy\":%s,\"crc8\":%s}\n",
+		 gm == GAIN_AGC ? "agc" : gm == GAIN_AUTO ? "auto" : "fixed",
+		 esb_band_mode_name(bm), lo_hz, f, af, esb_filter_reason_name(fr),
+		 adapt ? "true" : "false",
 		 inc_pay ? "true" : "false", xn ? "true" : "false",
 		 leg ? "true" : "false", crc8 ? "true" : "false");
 	return 200;
@@ -1562,7 +1693,7 @@ static void write_status(struct app_ctx *app)
 	free(buf);
 }
 
-static void publish_state(const struct options *o, int up)
+static void publish_state(const struct options *o, double lo_hz, int filter_mhz, int up)
 {
 	char text[1536], boot[64] = "";
 	struct timespec t;
@@ -1594,26 +1725,36 @@ static void publish_state(const struct options *o, int up)
 		 "\"synth_locked\": [true, true, true], \"session\": \"esb\", "
 		 "\"busy\": \"sniffing nRF24/ESB on the unit (w1700k-esb stop frees the radio)\", "
 		 "\"busy_since\": %.2f}",
-		 boot, o->pipe.lo_hz, o->pipe.fs, o->pipe.fs, o->pipe.lo_hz,
-		 o->gain_mode == GAIN_AGC ? "true" : "false", o->filter_mhz,
+		 boot, lo_hz, o->pipe.fs, o->pipe.fs, lo_hz,
+		 o->gain_mode == GAIN_AGC ? "true" : "false", filter_mhz,
 		 (double)t.tv_sec + (double)t.tv_nsec / 1e9);
 	write_file(o->state, text);
 }
 
 static int read_eeprom(const char *path, uint8_t *image)
 {
-	uint8_t file[16384];
-	FILE *f = fopen(path, "rb");
-	size_t n = f ? fread(file, 1, sizeof(file), f) : 0;
+	uint8_t *file = malloc(16384);
+	FILE *f;
+	size_t n;
 
+	if (!file)
+		return -1;
+	f = fopen(path, "rb");
+	n = f ? fread(file, 1, 16384, f) : 0;
 	if (f)
 		fclose(f);
-	if ((n != sizeof(file) && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79)
+	if ((n != 16384 && n != RADIO_EEPROM_BYTES) || file[0] != 0x90 || file[1] != 0x79) {
+		free(file);
 		return -1;
-	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++)
-		if (file[i] != 0x00 && file[i] != 0xff)
+	}
+	for (size_t i = RADIO_EEPROM_BYTES; i < n; i++) {
+		if (file[i] != 0x00 && file[i] != 0xff) {
+			free(file);
 			return -1;
+		}
+	}
 	memcpy(image, file, RADIO_EEPROM_BYTES);
+	free(file);
 	return 0;
 }
 
@@ -1632,44 +1773,66 @@ static int session(struct app_ctx *app)
 	const struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = d };
 	struct radio_err err = { "" };
 	struct esb_pipe *p = NULL;
-	uint8_t eeprom[RADIO_EEPROM_BYTES];
+	uint8_t *eeprom = malloc(RADIO_EEPROM_BYTES);
 	uint32_t req = 0;
 	int rung = 0, quiet = 0, streaming = 0, again = 1;
 
+	if (!eeprom) {
+		set_error(app, "out of memory for EEPROM buffer");
+		return 1;
+	}
+
 	pthread_mutex_lock(&app->lock);
+	esb_band_ctrl_init(&app->band, o->band_mode, o->pipe.lo_hz, o->filter_mhz,
+			   o->adaptive_filter, o->sweep_dwell_ms);
+	double cur_lo_hz = app->band.active_lo_hz;
+	int cur_filter_mhz = app->band.active_filter_mhz;
 	struct radio_plan plan = {
-		.lo_hz = (uint64_t)o->pipe.lo_hz,
+		.lo_hz = (uint64_t)llround(cur_lo_hz),
 		.bw = o->pipe.fs == 160e6 ? 2 : o->pipe.fs == 80e6 ? 1 : 0,
-		.filter_mhz = (uint32_t)o->filter_mhz,
+		.filter_mhz = (uint32_t)cur_filter_mhz,
 		.lna = o->gain_mode == GAIN_AGC ? -1 : o->gain_mode == GAIN_AUTO ? ladder[0][0] : o->lna,
 		.lpf = o->gain_mode == GAIN_AUTO ? ladder[0][1] : o->lpf,
 	};
 	int init_gm = o->gain_mode, init_lna = o->lna, init_lpf = o->lpf;
 	struct esb_pipe_cfg cfg = o->pipe;
 
+	cfg.lo_hz = cur_lo_hz;
+	cfg.band_ch_min = app->band.active_ch_min;
+	cfg.band_ch_max = app->band.active_ch_max;
+	cfg.band_ch_strict = app->band.active_ch_strict;
+
 	snprintf(app->state, sizeof(app->state), "loading");
 	app->error[0] = '\0';
 	app->rung = rung;
+	app->pending_filter = 0;
+	app->pending_lo = 0;
 	pthread_mutex_unlock(&app->lock);
 	write_status(app);
 
 	dev_unmap(d);
 	if (system(o->load)) {
 		set_error(app, "firmware load failed (%s)", o->load);
+		free(eeprom);
 		return 1;
 	}
 	if (read_eeprom(o->eeprom, eeprom)) {
 		set_error(app, "%s is not a valid calibration EEPROM", o->eeprom);
+		free(eeprom);
 		return 1;
 	}
 	if (ioctl(d->fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0 && errno != EBUSY) {
 		set_error(app, "host ownership: %s", strerror(errno));
+		free(eeprom);
 		return 1;
 	}
 	if (radio_bring_up(&io, &plan, eeprom, &err) || dev_map(d)) {
 		set_error(app, "%s", err.text[0] ? err.text : "cannot map ring");
+		free(eeprom);
 		return 1;
 	}
+	free(eeprom);
+	eeprom = NULL;
 	d->view.dual_rx = cfg.dual_rx ? 1 : 0;
 
 	if (d->view.n_slices > d->view.slots + 64) {
@@ -1693,6 +1856,8 @@ static int session(struct app_ctx *app)
 	app->pipe = p;
 	pthread_mutex_unlock(&app->lock);
 
+	const uint64_t settle_slices = (uint64_t)ceil(0.0015 * cfg.fs / (double)esb_ring_slice_samples(&d->view));
+
 	while (!stopping) {
 		uint64_t from = esb_ring_completed(&d->view);
 
@@ -1711,32 +1876,109 @@ static int session(struct app_ctx *app)
 			}
 		}
 		locator_stream(p);
-		publish_state(o, 1);
+		publish_state(o, cur_lo_hz, cur_filter_mhz, 1);
 		pthread_mutex_lock(&app->lock);
 		snprintf(app->state, sizeof(app->state), "sniffing");
 		app->error[0] = '\0';
 		pthread_mutex_unlock(&app->lock);
 		esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
 
+		uint64_t last_tick_ns = mono_ns();
+		int win_ms = 0, win_peak = 0, win_clips = 0, win_oob_clips = 0, win_hots = 0;
+
 		while (!stopping && !atomic_load(&d->done)) {
-			sleep(1);
+			usleep(50000);
+			uint64_t now = mono_ns();
+			int dt_ms = (int)((now - last_tick_ns) / 1000000ull);
+
+			if (dt_ms < 1)
+				dt_ms = 50;
+			else if (dt_ms > 1000)
+				dt_ms = 1000;
+			last_tick_ns = now;
+			win_ms += dt_ms;
+
 			esb_pipe_set_emit_events(p, esb_http_has_clients(app->sink->http));
-			int peak = esb_pipe_take_peak(p);
-			int clips = esb_pipe_take_clips(p);
-			int hots = esb_pipe_take_hots(p);
+			int t_peak = esb_pipe_take_peak(p);
+			int t_clips = esb_pipe_take_clips(p);
+			int t_oob = esb_pipe_take_oob_clips(p);
+			int t_hots = esb_pipe_take_hots(p);
+
+			if (t_peak > win_peak)
+				win_peak = t_peak;
+			win_clips += t_clips;
+			win_oob_clips += t_oob;
+			win_hots += t_hots;
+
+			int is_clip_win = (win_ms >= 1000);
+			int f_trk = 0;
+			uint64_t f_lo = 0, f_hi = 0;
+
+			esb_pipe_follow_state(p, &f_trk, &f_lo, &f_hi);
+
+			struct esb_band_sample bsamp = {
+				.dt_ms = dt_ms,
+				.clip_window_ms = is_clip_win ? win_ms : 0,
+				.peak = win_peak,
+				.clips = win_clips,
+				.oob_clips = win_oob_clips,
+				.hots = win_hots,
+				.rung = rung,
+				.follow_tracking = f_trk,
+				.follow_lo = f_lo,
+				.follow_hi = f_hi,
+			};
+			struct esb_band_action bact = { 0 };
 
 			pthread_mutex_lock(&app->lock);
+			if (t_oob > 0)
+				app->oob_clips_total += (uint64_t)t_oob;
 			int do_gain = app->pending_gain_change;
 			int cur_gm = app->o->gain_mode;
 			int gm = app->req_gain_mode, rlna = app->req_lna, rlpf = app->req_lpf;
 			int do_filter = app->pending_filter, rf_mhz = app->req_filter_mhz;
+			int do_lo = app->pending_lo;
+			double new_lo = app->req_lo_hz;
+			int new_cmin = app->req_ch_min, new_cmax = app->req_ch_max, new_cstr = app->req_ch_strict;
 			app->pending_gain_change = 0;
 			app->pending_filter = 0;
+			app->pending_lo = 0;
+
+			esb_band_ctrl_step(&app->band, &bsamp, &bact);
+			if (bact.set_filter) {
+				do_filter = 1;
+				rf_mhz = bact.filter_mhz;
+			}
+			if (bact.set_lo) {
+				do_lo = 1;
+				new_lo = bact.lo_hz;
+				new_cmin = bact.ch_min;
+				new_cmax = bact.ch_max;
+				new_cstr = bact.ch_strict;
+			}
 			pthread_mutex_unlock(&app->lock);
 
 			if (do_filter) {
 				if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 0, (uint32_t)rf_mhz, 0, NULL, &err) < 0)
 					say("filter %d MHz failed: %s", rf_mhz, err.text);
+				else
+					cur_filter_mhz = rf_mhz;
+			}
+			if (do_lo) {
+				uint64_t lo_u64 = (uint64_t)llround(new_lo);
+				int trc = radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, 0,
+						   (uint32_t)lo_u64, (uint32_t)(lo_u64 >> 32), NULL, &err);
+
+				if (trc < 0) {
+					say("retune %.1f MHz failed: %s", new_lo * 1e-6, err.text);
+				} else if (trc > 0) {
+					say("retune %.1f MHz synth not in lock (%#x)", new_lo * 1e-6, (unsigned)trc);
+				} else {
+					uint64_t after_seq = esb_ring_completed(&d->view) + settle_slices;
+
+					esb_pipe_set_lo(p, new_lo, new_cmin, new_cmax, new_cstr, after_seq);
+					cur_lo_hz = new_lo;
+				}
 			}
 			if (do_gain) {
 				if (gm == GAIN_AGC) {
@@ -1758,11 +2000,11 @@ static int session(struct app_ctx *app)
 						say("gain auto failed: %s", err.text);
 					}
 				}
-			} else if (cur_gm == GAIN_AUTO) {
+			} else if (cur_gm == GAIN_AUTO && is_clip_win && !bact.hold_gain) {
 				int to = rung;
 
-				quiet = (clips < CLIP_LOOKS_UP && hots < HOT_LOOKS_UP) ? quiet + 1 : 0;
-				if (peak >= CLIP && clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
+				quiet = (win_clips < CLIP_LOOKS_UP && win_hots < HOT_LOOKS_UP) ? quiet + 1 : 0;
+				if (win_peak >= CLIP && win_clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
 					to = rung + 1;
 				else if (quiet >= QUIET_SECONDS && rung > 0)
 					to = rung - 1;
@@ -1776,12 +2018,20 @@ static int session(struct app_ctx *app)
 					}
 				}
 			}
+			if (is_clip_win) {
+				win_ms = 0;
+				win_peak = 0;
+				win_clips = 0;
+				win_oob_clips = 0;
+				win_hots = 0;
+			}
 			pthread_mutex_lock(&app->lock);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			write_status(app);
-			if (do_filter || do_gain)
-				publish_state(o, 1);
+			if (is_clip_win || do_filter || do_lo || do_gain)
+				write_status(app);
+			if (do_filter || do_lo || do_gain)
+				publish_state(o, cur_lo_hz, cur_filter_mhz, 1);
 		}
 		locator_stream(NULL);
 		esb_pipe_stop(p);
@@ -1809,7 +2059,7 @@ static int session(struct app_ctx *app)
 	app->pipe = NULL;
 	pthread_mutex_unlock(&app->lock);
 	esb_pipe_free(p);
-	publish_state(o, 0);
+	publish_state(o, cur_lo_hz, cur_filter_mhz, 0);
 	dev_unmap(d);
 	return again;
 }
@@ -1856,6 +2106,9 @@ int main(int argc, char **argv)
 		.listen = "10.77.0.1",
 		.pcap_port = ESB_DEFAULT_PCAP_PORT,
 		.http_port = ESB_DEFAULT_HTTP_PORT,
+		.band_mode = ESB_BAND_WIDE,
+		.adaptive_filter = 1,
+		.sweep_dwell_ms = ESB_SWEEP_DWELL_DEFAULT_MS,
 		.load = "/usr/sbin/w1700k-sniffer load",
 		.eeprom = "/run/w1700k-sniffer/eeprom.bin",
 		.pump_cpu = -1,
@@ -1888,6 +2141,8 @@ int main(int argc, char **argv)
 
 	if (parse(argc, argv, &o))
 		return usage();
+	esb_band_ctrl_init(&app.band, o.band_mode, o.pipe.lo_hz, o.filter_mhz,
+			   o.adaptive_filter, o.sweep_dwell_ms);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);

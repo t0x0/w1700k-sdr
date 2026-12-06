@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esb.h"
@@ -793,7 +794,19 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 	int found = 0;
 	int amin = (cfg->addr_min >= ESB_ADDR_MIN && cfg->addr_min <= ESB_ADDR_MAX) ? cfg->addr_min : ESB_ADDR_MIN;
 	int amax = (cfg->addr_max >= amin && cfg->addr_max <= ESB_ADDR_MAX) ? cfg->addr_max : ESB_ADDR_MAX;
-	uint8_t pbytes_buf[8][PACK_MAX_BITS / 8 + 1];
+	struct scan_hit {
+		struct esb_packet p;
+		struct esb_packet alt_leg;
+		int is_ambig;
+	};
+	struct scan_scratch {
+		uint8_t pbytes_buf[8][PACK_MAX_BITS / 8 + 1];
+		struct scan_hit hits[64];
+	};
+	struct scan_scratch *sc = malloc(sizeof(*sc));
+
+	if (!sc)
+		return 0;
 	const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1] = NULL;
 
 	if ((cfg->try_legacy || cfg->try_enhanced) && nbits <= PACK_MAX_BITS) {
@@ -805,20 +818,16 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 			if (i >= 7) {
 				int o = i - 7;
 
-				pbytes_buf[o & 7][o >> 3] = (uint8_t)sr;
+				sc->pbytes_buf[o & 7][o >> 3] = (uint8_t)sr;
 			}
 		}
-		pbytes = pbytes_buf;
+		pbytes = sc->pbytes_buf;
 	}
 
 	/* Buffer hits within the burst so ambiguous 256-bit Legacy vs 257-bit Ext9 CRC-16
 	 * collisions (which occur 50% of the time when bit 0 == 1 and next_bit == 0) are
 	 * resolved cleanly by the burst's unambiguous packets. */
-	struct scan_hit {
-		struct esb_packet p;
-		struct esb_packet alt_leg;
-		int is_ambig;
-	} hits[64];
+	struct scan_hit *hits = sc->hits;
 	int n_hits = 0, n_ext9_only = 0, n_leg32_only = 0, n_5b_hits = 0;
 	int last_ext9_end = -1;
 	uint8_t last_ext9_pfx[4] = { 0 };
@@ -996,5 +1005,6 @@ int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb
 		}
 		found++;
 	}
+	free(sc);
 	return found;
 }

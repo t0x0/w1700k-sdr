@@ -42,6 +42,7 @@
 #define WIDE_OPEN_RATIO 4.0f		/* keep already-open narrowband burst alive if >= +6.0 dB above Wi-Fi */
 #define CLIP_LEVEL 7800.0f		/* near full-scale (8191) threshold for sustained clip counter */
 #define HOT_LEVEL 3800.0f		/* 1 rung (+5.8 dB = 1.95x) maps 3800 -> 7410 < CLIP_LEVEL */
+#define FULL_SCALE_PWR_F (8192.0f * 8192.0f)
 
 struct esb_open {
 	int open, n_active, strong;
@@ -75,6 +76,7 @@ struct esb_detect {
 	int usable[ESB_NCHAN];
 	int usable_ch[ESB_NCHAN];	/* compact list of active usable channels */
 	int n_usable;
+	int esb_bin_lo, esb_bin_hi;	/* shifted FFT bin range covering ESB 2400..2525 MHz (+-1.25 MHz) */
 	_Atomic uint64_t focus_lo, focus_hi;	/* 126-bit dynamic track mask (0,0 = all usable) */
 	uint64_t cur_focus_lo, cur_focus_hi;
 	int focused;
@@ -93,6 +95,7 @@ struct esb_detect {
 	float dc1_i, dc1_q;
 	_Atomic int peak;
 	_Atomic int clip_looks;
+	_Atomic int oob_clip_looks;
 	_Atomic int hot_looks;
 	_Atomic uint64_t images;
 	int primed;
@@ -637,6 +640,62 @@ static inline void open_remove(struct esb_detect *d, int ch)
 	}
 }
 
+static void setup_channel_bins(struct esb_detect *d, double lo_hz, int ch_min, int ch_max, int ch_strict)
+{
+	double bin_hz = d->cfg.fs / (double)d->n;
+	int use_mask = mask_any(d->cfg.chan_mask);
+	int bmin = (ch_min == 0 && ch_max == 0) ? 0 : ch_min;
+	int bmax = (ch_min == 0 && ch_max == 0) ? (ESB_NCHAN - 1) : ch_max;
+
+	if (bmin < 0)
+		bmin = 0;
+	if (bmax >= ESB_NCHAN)
+		bmax = ESB_NCHAN - 1;
+	d->cfg.lo_hz = lo_hz;
+	d->cfg.band_ch_min = bmin;
+	d->cfg.band_ch_max = bmax;
+	d->cfg.band_ch_strict = ch_strict ? 1 : 0;
+
+	/* Shifted FFT bin span covering ESB 2400..2525 MHz (+-2 guard bins for ch 0 / ch 125 mainlobes). */
+	int blo = d->n / 2 + (int)lrint((ESB_CH0_HZ - lo_hz) / bin_hz) - 2;
+	int bhi = d->n / 2 + (int)lrint((esb_channel_hz(ESB_NCHAN - 1) - lo_hz) / bin_hz) + 2;
+
+	if (bhi < 0 || blo >= d->n) {
+		d->esb_bin_lo = 1;
+		d->esb_bin_hi = 0;
+	} else {
+		d->esb_bin_lo = blo < 0 ? 0 : blo;
+		d->esb_bin_hi = bhi >= d->n ? (d->n - 1) : bhi;
+	}
+
+	d->n_usable = 0;
+	for (int ch = 0; ch < ESB_NCHAN; ch++) {
+		double off = esb_channel_hz(ch) - lo_hz;
+		double pos = (double)(d->n / 2) + off / bin_hz;
+		int c = d->n / 2 + (int)lrint(off / bin_hz);
+		int lo = (int)floor(pos);
+		float frac = (float)(pos - (double)lo);
+		int user_ok = !use_mask || ((d->cfg.chan_mask[ch >> 3] >> (ch & 7)) & 1u);
+		int band_ok = (ch >= bmin && ch <= bmax);
+		int allowed = d->cfg.band_ch_strict ? (user_ok && band_ok) : (use_mask ? user_ok : band_ok);
+
+		d->centre[ch] = c;
+		d->bin_lo[ch] = lo;
+		d->bin_w0[ch] = 1.0f - frac;
+		d->bin_w1[ch] = frac;
+		/* Keep channel and its ±1 neighbor bins safely inside Nyquist (±0.45 * fs). */
+		d->usable[ch] = allowed && fabs(off) <= 0.45 * d->cfg.fs &&
+				c - HALF_BINS >= 1 && c + HALF_BINS < d->n - 1 &&
+				lo >= 1 && lo + 1 < d->n - 1;
+		if (d->usable[ch])
+			d->usable_ch[d->n_usable++] = ch;
+		else
+			atomic_store_explicit(&d->ch_floor[ch], 0.0f, memory_order_relaxed);
+	}
+	memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
+	d->n_scan = d->n_usable;
+}
+
 struct esb_detect *esb_detect_new(const struct esb_detect_cfg *cfg, esb_burst_fn cb, void *ctx)
 {
 	struct esb_detect *d = calloc(1, sizeof(*d));
@@ -737,32 +796,9 @@ struct esb_detect *esb_detect_new(const struct esb_detect_cfg *cfg, esb_burst_fn
 	}
 	d->scale = 1.0f / (sum * (float)d->n);
 
-	double bin_hz = cfg->fs / (double)d->n;
-	int use_mask = mask_any(cfg->chan_mask);
-
-	d->n_usable = 0;
-	for (int ch = 0; ch < ESB_NCHAN; ch++) {
+	for (int ch = 0; ch < ESB_NCHAN; ch++)
 		d->open_pos[ch] = -1;
-		double off = esb_channel_hz(ch) - cfg->lo_hz;
-		double pos = (double)(d->n / 2) + off / bin_hz;
-		int c = d->n / 2 + (int)lrint(off / bin_hz);
-		int lo = (int)floor(pos);
-		float frac = (float)(pos - (double)lo);
-		int allowed = !use_mask || ((cfg->chan_mask[ch >> 3] >> (ch & 7)) & 1u);
-
-		d->centre[ch] = c;
-		d->bin_lo[ch] = lo;
-		d->bin_w0[ch] = 1.0f - frac;
-		d->bin_w1[ch] = frac;
-		/* Keep channel and its ±1 neighbor bins safely inside Nyquist (±0.45 * fs). */
-		d->usable[ch] = allowed && fabs(off) <= 0.45 * cfg->fs &&
-				c - HALF_BINS >= 1 && c + HALF_BINS < d->n - 1 &&
-				lo >= 1 && lo + 1 < d->n - 1;
-		if (d->usable[ch])
-			d->usable_ch[d->n_usable++] = ch;
-	}
-	memcpy(d->scan_ch, d->usable_ch, (size_t)d->n_usable * sizeof(d->scan_ch[0]));
-	d->n_scan = d->n_usable;
+	setup_channel_bins(d, cfg->lo_hz, cfg->band_ch_min, cfg->band_ch_max, cfg->band_ch_strict);
 	return d;
 }
 
@@ -792,6 +828,21 @@ void esb_detect_reset(struct esb_detect *d)
 		d->had_wide = 0;
 	}
 	d->n_open = 0;
+}
+
+void esb_detect_set_lo(struct esb_detect *d, double lo_hz, int ch_min, int ch_max, int ch_strict)
+{
+	if (!d || lo_hz <= 0.0)
+		return;
+	esb_detect_reset(d);
+	d->primed = 0;
+	d->dc_i = 0.0f;
+	d->dc_q = 0.0f;
+	d->dc1_i = 0.0f;
+	d->dc1_q = 0.0f;
+	setup_channel_bins(d, lo_hz, ch_min, ch_max, ch_strict);
+	d->cur_focus_lo = ~0ull;
+	d->cur_focus_hi = ~0ull;
 }
 
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi)
@@ -872,6 +923,11 @@ int esb_detect_take_clips(struct esb_detect *d)
 	return atomic_exchange_explicit(&d->clip_looks, 0, memory_order_relaxed);
 }
 
+int esb_detect_take_oob_clips(struct esb_detect *d)
+{
+	return atomic_exchange_explicit(&d->oob_clip_looks, 0, memory_order_relaxed);
+}
+
 int esb_detect_take_hots(struct esb_detect *d)
 {
 	return atomic_exchange_explicit(&d->hot_looks, 0, memory_order_relaxed);
@@ -921,6 +977,7 @@ static void close_burst(struct esb_detect *d, int ch)
 	/* Pad 1 look before and 1 look after the last active look (plus DDC_PAD_US in pipeline). */
 	b.first = (int64_t)(o->first > 0 ? o->first - 1 : 0) * d->look_samples;
 	b.last = (int64_t)(o->last + 1) * d->look_samples;
+	b.lo_hz = d->cfg.lo_hz;
 	double denom = (double)(o->n_active > 0 ? o->n_active : 1);
 
 	b.power = (float)(o->power / denom) * d->scale;
@@ -1149,6 +1206,29 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 			p[b + half] = r1 * r1 + i1 * i1;
 		}
 #endif
+	}
+	if (top >= CLIP_LEVEL) {
+		float inband_sum = 0.0f, inband_max = 0.0f, total_sum = 0.0f;
+
+		for (int b = 0; b < n; b++) {
+			float pb = p[b];
+
+			total_sum += pb;
+			if (b >= d->esb_bin_lo && b <= d->esb_bin_hi) {
+				inband_sum += pb;
+				if (pb > inband_max)
+					inband_max = pb;
+			}
+		}
+		float inband_pwr = inband_sum * d->scale;
+		float inband_max_pwr = inband_max * d->scale;
+		float total_pwr = total_sum * d->scale;
+		int inband_sat = (total_pwr > 0.0f && inband_pwr >= 0.50f * total_pwr &&
+				  (inband_pwr >= 0.03f * FULL_SCALE_PWR_F ||
+				   inband_max_pwr >= 0.06f * FULL_SCALE_PWR_F));
+
+		if (!inband_sat)
+			atomic_fetch_add_explicit(&d->oob_clip_looks, 1, memory_order_relaxed);
 	}
 	if (d->primed < PRIME_LOOKS) {
 		for (int b = 0; b < n; b++)

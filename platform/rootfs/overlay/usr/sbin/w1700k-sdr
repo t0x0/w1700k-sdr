@@ -63,6 +63,12 @@ running() { pidof "$DAEMON" > /dev/null 2>&1 || pidof mt7996-stream > /dev/null 
 radio_busy_other() {
 	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-txd mt7996-download mt7996-stream > /dev/null 2>&1 && return 0
 	if [ -r "$STATE" ]; then
+		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"esb"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"droneid"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"tx"' "$STATE" 2>/dev/null && return 0
 	fi
 	return 1

@@ -1528,7 +1528,7 @@ int main(int argc, char **argv)
 						char tmp[64];
 						ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
 
-						if (n <= 0) {
+						if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
 							close_http_client(c);
 							continue;
 						}
@@ -1536,7 +1536,8 @@ int main(int argc, char **argv)
 						ssize_t n = recv(c->fd, c->req + c->req_len,
 								 sizeof(c->req) - 1 - c->req_len, 0);
 						if (n <= 0) {
-							close_http_client(c);
+							if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+								close_http_client(c);
 							continue;
 						}
 						c->req_len += (size_t)n;

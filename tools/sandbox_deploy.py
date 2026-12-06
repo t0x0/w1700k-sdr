@@ -54,7 +54,14 @@ DEFAULT_SCRATCH = Path(
     os.environ.get('W1700K_SANDBOX_SCRATCH')
     or (Path(tempfile.gettempdir()) / 'w1700k-sandbox-scratch')
 )
-DEFAULT_KEY = Path(os.environ.get('W1700K_SSH_KEY') or (ROOT / '.ssh/id_ed25519'))
+DEFAULT_KEY = Path(
+    os.environ.get('W1700K_SSH_KEY')
+    or (
+        ROOT / '.ssh/id_ed25519'
+        if (ROOT / '.ssh/id_ed25519').is_file()
+        else (ROOT.parent / '.ssh/id_ed25519' if (ROOT.parent / '.ssh/id_ed25519').is_file() else ROOT / '.ssh/id_ed25519')
+    )
+)
 
 RX_SERVICES = {
     'sniffer':   ('services/sniffer/build.py',   ['services/sniffer/build/unit/w1700k-sniffd']),
@@ -402,11 +409,12 @@ def ssh_connect(ip, key_path, timeout=5):
 
 
 def ssh_run(c, cmd):
-    _, o, e = c.exec_command(cmd)
-    out = o.read().decode('utf-8', errors='replace')
-    err = e.read().decode('utf-8', errors='replace')
-    rc = o.channel.recv_exit_status()
-    return rc, out, err
+    ch = c.get_transport().open_session()
+    try:
+        ch.exec_command(cmd)
+        return _drain_channel(ch)
+    finally:
+        ch.close()
 
 
 def _drain_channel(ch):

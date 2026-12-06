@@ -19,7 +19,7 @@ This document consolidates the technical internals of the W1700K/W1700K2/XR1710G
 | `images` | `platform/images.py` | `w1700k-system.itb`, `w1700k-recovery.itb`, `rootfs.squashfs`, `durable-*.ubifs`, `w1700k-update.tar` |
 | `dumper` / `restorer` | `platform/{dumper,restorer}/build.py` | Write-free NAND dumper and stock restorer FIT images |
 | `host` | `host/build.py` | `w1700k-stream`, `w1700k-spectrum`, `sdr-recv`, `libw1700kSupport.so` |
-| `sniffer`, `elrs`, `esb`, `esb-video`, `droneid`, `hub`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
+| `sniffer`, `sigwatch`, `gps`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `hub`, `tx` | `services/*/build.py host` | Host binaries for offline replay, benchmarks, and testing (`tx` is built in `all` only with `--with-tx`) |
 | `check` / `sweep` / `bench` | `tools/{check_hw_names,test_report,unit_sweep,host_bench}.py` | Full unit test suite (`tests/build/report.html`), live unit sweep, and host stream benchmark |
 
 **Two build paths (`--without-tx` vs `--with-tx`):**

@@ -33,6 +33,11 @@ LOGIN_KEY = 'login-key'         # in the unit directory: the fingerprint of the 
 KNOWN_HOSTS = 'known_hosts'
 NETWORK = 'network.conf'
 SNIFFER = 'sniffer.conf'
+UNIT_CONFIGS = (
+    NETWORK, SNIFFER, 'hub.conf', 'sdr.conf', 'sigwatch.conf', 'gpsview.conf',
+    'elrs.conf', 'esb.conf', 'esb-video.conf', 'droneid.conf', 'spectrum.conf',
+    'radar.conf', 'tx.conf',
+)
 IMAGE = 'rootfs.squashfs'
 # The options Buildroot uses for the generic image (128 KiB blocks, zstd).
 MKSQUASHFS_OPTIONS = ['-noappend', '-processors', '1', '-b', '128K', '-comp', 'zstd',
@@ -202,12 +207,10 @@ def private_files(unit_directory, public_key, dropbear_key):
     }
     if public_key is not None:              # None: no login key in the root (--no-login-key)
         files['root/.ssh/authorized_keys'] = (public_key, 0o600)
-    network = Path(unit_directory) / NETWORK
-    if network.is_file():
-        files['etc/w1700k/network.conf'] = (network.read_bytes(), 0o644)
-    sniffer = Path(unit_directory) / SNIFFER
-    if sniffer.is_file():
-        files['etc/w1700k/sniffer.conf'] = (sniffer.read_bytes(), 0o644)
+    for conf_name in UNIT_CONFIGS:
+        conf_path = Path(unit_directory) / conf_name
+        if conf_path.is_file():
+            files[f'etc/w1700k/{conf_name}'] = (conf_path.read_bytes(), 0o644)
     return files
 
 

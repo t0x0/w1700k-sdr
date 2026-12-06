@@ -468,8 +468,12 @@ class ManifestTest(unittest.TestCase):
         key = struct.pack('>I', 11) + b'ssh-ed25519' + struct.pack('>I', 64) + bytes(range(64))
         self.assertNotIn('etc/w1700k/sniffer.conf', provision.private_files(unit, None, key))
         (unit / 'sniffer.conf').write_text('SNIFFER_ENABLE=0\n')
+        (unit / 'radar.conf').write_text('RADAR_BAND=5g\n')
+        (unit / 'esb.conf').write_text('ESB_DUAL_RX=1\n')
         files = provision.private_files(unit, None, key)
         self.assertEqual(files['etc/w1700k/sniffer.conf'], (b'SNIFFER_ENABLE=0\n', 0o644))
+        self.assertEqual(files['etc/w1700k/radar.conf'], (b'RADAR_BAND=5g\n', 0o644))
+        self.assertEqual(files['etc/w1700k/esb.conf'], (b'ESB_DUAL_RX=1\n', 0o644))
 
 
 @unittest.skipUnless(DHCP.is_file(), 'w1700k-dhcp is not in this branch')

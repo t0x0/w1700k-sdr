@@ -338,7 +338,14 @@ class TftpForward(unittest.TestCase):
         tool = shutil.which('systemd-analyze')
         if not tool:
             self.skipTest('systemd-analyze is unavailable')
-        for name in ('w1700k-tftp-forward.service', 'w1700k-tftp-forward-iptables.service'):
+        units = [
+            ('w1700k-tftp-forward.service', '/usr/sbin/nft'),
+            ('w1700k-tftp-forward-iptables.service', '/usr/sbin/iptables-restore'),
+        ]
+        available = [(name, exe) for name, exe in units if os.access(exe, os.X_OK)]
+        if not available:
+            self.skipTest('neither /usr/sbin/nft nor /usr/sbin/iptables-restore is installed')
+        for name, _ in available:
             with self.subTest(name):
                 result = subprocess.run([tool, 'verify', str(HOST / name)],
                                         capture_output=True, text=True)

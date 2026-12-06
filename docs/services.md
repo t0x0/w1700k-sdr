@@ -14,6 +14,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | **ESB Video Monitor** | [`services/esb-video/`](../services/esb-video/) | `w1700k-esb-videod` | `w1700k-esb-video` / `esb-video.conf` | `http://10.77.0.1:57017/` | On-demand (companion to `esb`) |
 | **DJI OcuSync DroneID** | [`services/droneid/`](../services/droneid/) | `w1700k-droneidd` | `w1700k-droneid` / `droneid.conf` | `http://10.77.0.1:57016/` | On-demand |
 | **RF Spectrum Analyzer** | [`services/spectrum/`](../services/spectrum/) | `w1700k-specd` | `w1700k-spectrum` / `spectrum.conf` | `http://10.77.0.1:57022/` | On-demand |
+| **Wi-Fi / OFDM Micro-Doppler Radar** | [`services/radar/`](../services/radar/) | `w1700k-radard` | `w1700k-radar` / `radar.conf` | `http://10.77.0.1:57023/` | On-demand |
 | **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `TCP/UDP :7701` (IQ), `TCP :7702` (JSON) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
 
 ---
@@ -32,7 +33,7 @@ To eliminate cross-service coupling, every shared C module and vendored library 
 
 ### Radio Ownership & Mutual Exclusion
 
-Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
+Because the MT7996 has one capture ring, only one radio-owning service (`sniffer`, `elrs`, `esb`, `droneid`, `spectrum`, `radar`, `sdr`, opt-in `--with-tx` `tx`, or a host `w1700k load` session) runs at a time:
 
 - **`w1700k-hubd`** never opens `/dev/w1700k-sdr` and stays running permanently.
 - Starting any radio service via the Control Hub or `w1700k-<svc> start` stops the other radio services before taking `/dev/w1700k-sdr` and writes its ownership record to `/tmp/w1700k-state.json`.
@@ -54,7 +55,7 @@ Single-threaded `poll()` HTTP/1.1 portal listening on `http://10.77.0.1/` (confi
 - **5-second System CPU Meter:** Samples `/proc/stat` (aggregate + per-core active ticks) and `/proc/loadavg` every 5 seconds (with an initial 1-second warm-up sample) and exposes `system: {cpu_pct, ncpus, cores, load1, sample_s}` in `/api/services`, rendered as a live bar + per-core chips on the Hub dashboard.
 - **HTTP API:**
   - `GET /` — Embedded Control Hub SPA.
-  - `GET /api/services` (alias `GET /api/status`) — Live JSON status of all managed services (`sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `sdr`, plus opt-in `tx`), active radio owner, GPS & EFR32 BLE hardware/port state, and `system` CPU telemetry.
+  - `GET /api/services` (alias `GET /api/status`) — Live JSON status of all managed services (`sniffer`, `sigwatch`, `gpsview`, `spectrum`, `radar`, `elrs`, `esb`, `esb-video`, `droneid`, `sdr`, plus opt-in `tx`), active radio owner, GPS & EFR32 BLE hardware/port state, and `system` CPU telemetry.
   - `POST /api/action` — JSON control endpoint supporting service `start` / `stop` (with optional SDR/TX runtime overrides), `{"service":"all","action":"stop"}` (stops every service and releases `/dev/w1700k-sdr`), and `gps` / `efr32` hardware power & `--keep` boot switch toggling.
 
 ### Wideband SDR Launcher (`w1700k-sdrd`)
@@ -113,7 +114,7 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 
 ## 4. Counter-Surveillance — SigWatch (`services/sigwatch/`)
 
-`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090EC00`, polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
+`w1700k-sigwatchd` is a lightweight companion service (`SIGWATCH_ENABLE=0` at boot, toggled from the Control Hub or `w1700k-sigwatch start`) that fuses live tri-band 802.11 management frames from `w1700k-sniffd` (`TCP :57012`, including embedded PPI/Kismet GPS coordinates), strictly passive BLE advertisement scanning on the onboard **EFR32MG21** (`/dev/ttyS1`, Silicon Labs BGAPI at 115200 baud, zero `SCAN_REQ` / zero RF transmit), and **Band-0 WF4 background DFS / RDD radar pulse monitoring** (Die 0 MT7976GN `k=4` independent TTG PLL -> `CONN_AFE0` 5th ADC -> Band-0 `BGRX`/`RDD1` -> PHY AHB bridge -> SYSRAM `0x0041F400` -> lock-free WM patch-SRAM ring at `0x0090b580` / ring `0x0090b5c0`, polled via `W1700K_SDR_CTL` without disturbing Band 0 ICAP0 streaming or Band 1/2 MAC monitoring). It serves a live counter-surveillance SPA on `http://10.77.0.1:57018/`.
 
 ### Detection Categories & Scoring
 
@@ -192,7 +193,9 @@ Key settings: `SNIFFER_ENABLE=1`, `SNIFFER_PORT=57012`, `SNIFFER_FORMAT=pcapng`,
 - **Wideband Burst Detector (`esb_detect.c`, `nice -10`):**
   - 256-pt radix-4/2 ARM64 NEON FFT (`625 kHz` bins, 4-term Blackman-Harris window, hoisted `len=8/16` twiddles) strided every 3 slices (`38.4 µs`/look, 26,042 looks/s) to sustain `slices_lost = 0` on one Cortex-A53 core.
   - Branchless NEON lower-quartile noise floor (`vrecpeq` reciprocal ratios), conjugate spectral coherence IQ mirror rejection, `n_active >= 3` reciprocal-mixing floor-lift compensation, Wi-Fi broadband suppression (keeping active narrowband bursts alive at `+6 dB` above Wi-Fi), and `3.0×` shoulder hysteresis collapsing spectral regrowth to the fractional-bin peak.
-- **Multi-Worker DDC, Demod & Protocol Scanner (`esb_pipe.c`, `esb_ddc.c`, `esb_demod.c`, `esb_proto.c`, default `ESB_WORKERS=3` at `nice 0`):**
+- **Multi-Worker DDC, Dual-RX MRC, Adaptive Hop-Follow & Protocol Scanner (`esb_pipe.c`, `esb_ddc.c`, `esb_demod.c`, `esb_proto.c`, default `ESB_WORKERS=3` at `nice 0`):**
+  - **Dual-RX MRC & 2-Channel Batching:** Defaults to coherent 2-path RX (`ESB_DUAL_RX=1`, `--dual-rx`; use `--single-rx` / `ESB_DUAL_RX=0` for 1-path mode), extracting overlapping 160 Msps channels in 2-channel batched passes with coherent Maximum Ratio Combining (`ESB_DDC_MRC`) and automatic single-path fast-path fallback on strong channels.
+  - **Adaptive Hop-Follow:** Enabled by default (`ESB_FOLLOW=1`, `--follow`; disable with `--no-follow` / `ESB_FOLLOW=0`) to focus wideband burst detection onto confirmed FHSS hop tables while preserving discovery scans.
   - **DDC:** Cached per-channel Q15 (`int16x8_t`) NEON fused 14-bit unpack + NCO mix + CIC-2 (`/10`) to 16.0 Msps, followed by a 32-tap symmetric Kaiser channel filter (`1.30 MHz`, `/2`) to exact **8.0 Msps** (exact `4 / 8 / 32` samples/symbol across 160, 80, and 40 Msps).
   - **Demodulator:** Single-pass NEON rational `atan2f` quadrature discriminator, spike-immune outlier-trimmed 2-means FSK rail-midpoint CFO estimator, and Gardner zero-crossing timing recovery (`gain 0.24`, `nbits < 32` guard) maintaining lock across crystal ppm drift and continuous multi-packet bursts.
   - **Protocol Scanner:** Pre-packed 8-phase byte-table CRC-16/CCITT (`0x1021`, init `0xFFFF`) and CRC-8 (`0x07`, init `0xFF`) supporting:
@@ -219,7 +222,7 @@ Load the bundled Wireshark dissector [`services/esb/tools/esb.lua`](../services/
 wireshark -X lua_script:services/esb/tools/esb.lua -k -i TCP@10.77.0.1:57014
 ```
 
-Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/esb.sock`, `ESB_HTTP_PORT=57015`, `ESB_RATE=160`, `ESB_LO=2462.5e6`, `ESB_FILTER=320`, `ESB_CHANNELS=all`, `ESB_RATES=all`, `ESB_GAIN=auto`, `ESB_NOISE_DBM=-95`, `ESB_WORKERS=3`, `ESB_PUMP_CPU=1`, `ESB_PAYLOADS=1`, `ESB_XN297=0`, `ESB_LEGACY=1`, `ESB_CRC8=0`, `ESB_GPS=1`, `ESB_GPS_BAUD=921600`, `ESB_GPS_CLOCK=1`.
+Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/esb.sock`, `ESB_HTTP_PORT=57015`, `ESB_RATE=160`, `ESB_LO=2462.5e6`, `ESB_FILTER=320`, `ESB_CHANNELS=all`, `ESB_RATES=all`, `ESB_GAIN=auto`, `ESB_NOISE_DBM=-95`, `ESB_WORKERS=3`, `ESB_PUMP_CPU=1`, `ESB_DUAL_RX=1`, `ESB_FOLLOW=1`, `ESB_PAYLOADS=1`, `ESB_XN297=0`, `ESB_LEGACY=1`, `ESB_CRC8=0`, `ESB_GPS=1`, `ESB_GPS_BAUD=921600`, `ESB_GPS_CLOCK=1`.
 
 ---
 
@@ -293,7 +296,25 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 ---
 
-## 11. Full-Duplex 3-Band TX SDR (`services/tx/`, Opt-In `--with-tx`)
+## 11. Wi-Fi / OFDM Micro-Doppler Radar & PC1 Vitals (`services/radar/`)
+
+`w1700k-radard` is an on-unit passive Wi-Fi/OFDM micro-Doppler motion sensing and quiet-room vitals daemon (`RADAR_ENABLE=0` at boot, launched from the Control Hub or `w1700k-radar start`) serving a live Web SPA and 10 Hz SSE stream on `http://10.77.0.1:57023/`.
+
+### Coherent Dual-RX CSI & Signal Processing
+
+- **40 Msps Dual-RX Capture & 802.11 L-LTF CSI Extraction (`radar_csi.c`):** Captures coherent 2-path (`RX0`/`RX1`) 40 Msps IQ on any 2.4 GHz (ch 1–14), 5 GHz (ch 32–177), or 6 GHz (ch 1–233) Wi-Fi channel, decimates to 20 Msps via a NEON 15-tap half-band FIR, runs Schmidl-Cox L-STF detection + matched-filter L-LTF extraction across all 52 subcarriers (`k = -26..-1, +1..+26`), decodes L-SIG + legacy MAC transmitter addresses (TA), and separates fixed-steering Beacons from data/MU-MIMO frames.
+- **Coherent CSI Ratio, Irregular-Time NUFFT & Hampel Filtering (`radar_doppler.c`):** Cancels common TX/RX LO phase and timing jitter via `H1 * conj(H0) / (|H0|^2 + reg)`, runs a direct irregular-time complex DFT (NUFFT) over exact packet timestamps with Hampel outlier rejection and SNR-aware adaptive floor tracking to classify `STILL`, `MICRO`, `MOTION`, and `ACTIVE` states with signed radial Doppler velocity (`Hz` and `m/s`).
+- **Quiet-Room PC1 Vitals:** Extracts the 1st principal component across all 104 real+imag CSI dimensions over a 16 s window to estimate resting respiration (`5.4–34.8 BPM` with a 5 s breath-hold gate) and resting heart rate (`48–118 BPM` high-pass `>0.75 Hz` PC1 under clean `STILL` high-SNR lock).
+
+### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/radar.conf`)
+
+- `GET /` — Embedded signed Micro-Doppler Spectrogram, waterfall, motion timeline, 52-subcarrier CSI plot, vitals cards, and clickable illuminator table SPA.
+- `GET /api/status`, `GET /events` (10 Hz SSE), `POST /api/control` (live `band`, `channel`, `doppler_span_hz`, `csi_mode`, `sensitivity`, `target_source_id`, `gain_auto`/`lna`/`lpf`, `reset`).
+- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN=""`, `RADAR_PORT=57023`, `RADAR_BAND=5g`, `RADAR_CHANNEL=36`, `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA=""`.
+
+---
+
+## 12. Full-Duplex 3-Band TX SDR (`services/tx/`, Opt-In `--with-tx`)
 
 Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`); completely omitted from the default receive-only image. Even when installed, `TX_ENABLE=0` keeps the daemon stopped on boot and `TX_MODE=loopback` keeps all external PAs/FEMs strictly OFF.
 
@@ -304,13 +325,13 @@ Included in unit images **only** when built with `--with-tx` (or `W1700K_TX=1`);
 
 ---
 
-## 12. Building & Offline Replay on Host
+## 13. Building & Offline Replay on Host
 
 Every service builds natively on the host for offline IQ/PCAP replay and testing:
 
 ```sh
 # Build host binaries for RX services (add `tx` or `--with-tx` for w1700k-txd):
-uv run build.py sniffer sigwatch gps spectrum elrs esb esb-video droneid hub
+uv run build.py sniffer sigwatch gps spectrum radar elrs esb esb-video droneid hub
 uv run build.py tx
 
 # Replay raw MT7996 14-bit (default), --ci16 (sdr-recv), or --cf32 captures:
@@ -319,6 +340,7 @@ services/elrs/build/host/w1700k-elrsd --replay capture.ci16 --ci16 --rate 160 --
 services/esb/build/host/w1700k-esbd --replay capture.ci16 --ci16 --rate 160 --lo 2462.5e6 --legacy --write out.pcap
 services/esb-video/build/host/w1700k-esb-videod -pcap-file out.pcap -listen :57017
 services/droneid/build/host/w1700k-droneidd --replay capture.ci16 --ci16 --rate 160 --lo 2442e6
+services/radar/build/host/w1700k-radard --band 5g --channel 36 --replay capture.cf32 --replay-dual
 ```
 
 To build static ARM64 unit binaries and pack them into `rootfs.squashfs`:

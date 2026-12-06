@@ -29,7 +29,8 @@ sys.path.insert(0, str(ROOT / 'host'))
 from w1700k import radio, rf  # noqa: E402
 
 CC = shutil.which('cc')
-SOURCES = sorted(p for p in RADIO.glob('*.c') if p.name != 'hal_wm.c')
+# hal_wm.c and rdd_mon.c are WM-only (direct MMIO + RISC-V adie_spi.h / fence); mocked on host.
+SOURCES = sorted(p for p in RADIO.glob('*.c') if p.name not in ('hal_wm.c', 'rdd_mon.c'))
 
 # radio_cmd.h RADIO_STATE_*
 IDENTIFIED, PATCH_INIT, COMMON, POOL, POST, UP = 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 15, 1 << 16

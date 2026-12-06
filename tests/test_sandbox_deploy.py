@@ -257,11 +257,26 @@ class SandboxDeploySafetyGatesTest(unittest.TestCase):
             def recv_exit_status(self):
                 return self._rc
 
+            def exec_command(self, cmd):
+                self.cmd = cmd
+
+            def close(self):
+                self.closed = True
+
         ch = FakeChannel([sha[:20].encode(), sha[20:].encode(), b'  /work/system-update.squashfs\n'])
         rc, out, err = sd._drain_channel(ch)
         self.assertEqual(rc, 0)
         self.assertEqual(out.strip().split()[0], sha)
         self.assertEqual(err, '')
+
+        # ssh_run must also drain via _drain_channel to avoid stdout/stderr deadlock
+        ch2 = FakeChannel([b'hello\n'], rc=0)
+        fake_client = mock.Mock()
+        fake_client.get_transport.return_value.open_session.return_value = ch2
+        rc2, out2, err2 = sd.ssh_run(fake_client, 'echo hello')
+        self.assertEqual((rc2, out2, err2), (0, 'hello\n', ''))
+        self.assertEqual(ch2.cmd, 'echo hello')
+        self.assertTrue(ch2.closed)
 
     def test_cmd_push_re_verifies_provisioned_gate_before_ssh(self):
         img = self.prov / 'rootfs-10.77.0.1.squashfs'

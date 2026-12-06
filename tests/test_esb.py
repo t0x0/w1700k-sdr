@@ -1127,7 +1127,8 @@ class UnitCoexistenceTest(unittest.TestCase):
         conf = self.tmp / 'esb.conf'
         net = self.tmp / 'network.conf'
         net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
-        conf.write_text('ESB_PAYLOADS=0\nESB_FILTER=320\nESB_XN297=1\nESB_XN297_CRC_INIT=0xB5D2\nESB_GPS=0\n')
+        conf.write_text('ESB_PAYLOADS=0\nESB_FILTER=320\nESB_XN297=1\nESB_XN297_CRC_INIT=0xB5D2\n'
+                        'ESB_GPS=0\nESB_DUAL_RX=0\nESB_FOLLOW=0\n')
         res = self._run_sh(ESB_SCRIPT, 'args', env_extra={
             'W1700K_ESB_CONF': str(conf),
             'W1700K_NETWORK_CONF': str(net),
@@ -1142,6 +1143,17 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('--no-payloads', lines)
         self.assertIn('--xn297', lines)
         self.assertIn('--xn297-crc-init', lines)
+        self.assertIn('--single-rx', lines)
+        self.assertIn('--no-follow', lines)
+        conf.write_text('ESB_DUAL_RX=1\nESB_FOLLOW=1\n')
+        res2 = self._run_sh(ESB_SCRIPT, 'args', env_extra={
+            'W1700K_ESB_CONF': str(conf),
+            'W1700K_NETWORK_CONF': str(net),
+        })
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        lines2 = res2.stdout.splitlines()
+        self.assertIn('--dual-rx', lines2)
+        self.assertIn('--follow', lines2)
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""
@@ -1180,6 +1192,8 @@ class UnitCoexistenceTest(unittest.TestCase):
         radio_py = (ROOT / 'host/w1700k/radio.py').read_text()
         self.assertIn("ESB = '/usr/sbin/w1700k-esb'", radio_py)
         self.assertIn('if [ -x {ESB} ]; then {ESB} stop; fi', radio_py)
+        self.assertIn("RADAR = '/usr/sbin/w1700k-radar'", radio_py)
+        self.assertIn('if [ -x {RADAR} ]; then {RADAR} stop; fi', radio_py)
         rootfs_py = (ROOT / 'platform/rootfs/build.py').read_text()
         self.assertIn("ESB = ROOT / 'services/esb/build/unit/w1700k-esbd'", rootfs_py)
 

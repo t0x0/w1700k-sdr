@@ -5,12 +5,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -96,17 +98,22 @@ static void write_status_file(struct sw_engine *e, const struct sw_http_cfg *cfg
 	sw_sb_init(&sb, buf, cap);
 	sw_json_status(e, &sb, listen_s, cfg->wifi_src, cfg->ble_dev, cfg->dfs_dev, sse_clients);
 
-	char tmp[300];
+	char tmp[PATH_MAX];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->status_path);
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->status_path);
+	if (tn < 0 || (size_t)tn >= sizeof(tmp))
+		return;
 	FILE *f = fopen(tmp, "w");
 
 	if (!f)
 		return;
-	fwrite(sb.buf, 1, sb.len, f);
-	fputc('\n', f);
-	fclose(f);
-	rename(tmp, cfg->status_path);
+	int werr = (fwrite(sb.buf, 1, sb.len, f) != sb.len) || (fputc('\n', f) == EOF) || ferror(f);
+	int cerr = fclose(f);
+
+	if (!werr && cerr == 0)
+		rename(tmp, cfg->status_path);
+	else
+		unlink(tmp);
 }
 
 /* Simple flat JSON field extractor for POST /api/rules & /api/allow */
@@ -562,8 +569,9 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 				if ((pfds[k].revents & POLLIN) && !c->resp_ptr) {
 					if (c->is_sse) {
 						char tmp[64];
+						ssize_t g = recv(c->fd, tmp, sizeof(tmp), 0);
 
-						if (recv(c->fd, tmp, sizeof(tmp), 0) <= 0)
+						if (g == 0 || (g < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
 							client_close(c);
 						continue;
 					}
@@ -571,7 +579,8 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 							 sizeof(c->req) - 1 - c->req_len, 0);
 
 					if (g <= 0) {
-						client_close(c);
+						if (g == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+							client_close(c);
 						continue;
 					}
 					c->req_len += (size_t)g;
@@ -581,19 +590,28 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 					if (hdr_end) {
 						size_t hdr_sz = (size_t)(hdr_end + 4 - c->req);
 						size_t clen = 0;
-						const char *cl = strstr(c->req, "Content-Length:");
+						const char *hp = c->req;
 
-						if (!cl)
-							cl = strstr(c->req, "content-length:");
-						if (cl && cl < hdr_end) {
-							errno = 0;
-							unsigned long v = strtoul(cl + 15, NULL, 10);
-							if (errno == ERANGE || v > sizeof(c->req) - 1 - hdr_sz) {
-								send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
-								continue;
+						while (hp < hdr_end) {
+							const char *eol = strstr(hp, "\r\n");
+
+							if (!eol || eol > hdr_end)
+								break;
+							if (strncasecmp(hp, "Content-Length:", 15) == 0) {
+								errno = 0;
+								unsigned long v = strtoul(hp + 15, NULL, 10);
+								if (errno == ERANGE || v > sizeof(c->req) - 1 - hdr_sz) {
+									send_resp(c, 413, "Payload Too Large", "text/plain", "too large\n", 10, 1);
+									clen = (size_t)-1;
+								} else {
+									clen = (size_t)v;
+								}
+								break;
 							}
-							clen = (size_t)v;
+							hp = eol + 2;
 						}
+						if (clen == (size_t)-1)
+							continue;
 						if (c->req_len >= hdr_sz + clen)
 							handle_request(e, cfg, c, work_buf, RESP_BUF_SZ, sse_cnt);
 					} else if (c->req_len >= sizeof(c->req) - 1) {

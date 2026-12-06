@@ -113,7 +113,7 @@ void rdd_mon_init(void)
 	R32(MT7996_PROBE_RDD_AHB_DONE) = RDD_AHB_START;
 	R32(MT7996_PROBE_RDD_STEP_FN) = (uint32_t)(uintptr_t)rdd_mon_step;
 	R32(MT7996_PROBE_RDD_SETTLE_FN) = (uint32_t)(uintptr_t)rdd_mon_settle;
-	asm volatile("fence w, w" ::: "memory");
+	__asm__ volatile("fence w, w" ::: "memory");
 	R32(MT7996_PROBE_RDD_MAGIC) = MT7996_PROBE_RDD_MAGIC_VAL;
 }
 
@@ -353,7 +353,7 @@ static void rdd_drain_pulses(struct rdd_mon_state *r)
 		R32(dst + 4u) = w1;
 		R32(dst + 8u) = meta;
 		R32(dst + 12u) = r->seq;
-		asm volatile("fence w, w" ::: "memory");
+		__asm__ volatile("fence w, w" ::: "memory");
 		r->wr_idx = next_wr;
 		R32(MT7996_PROBE_RDD_WR_IDX) = r->wr_idx;
 		R32(MT7996_PROBE_RDD_PULSES) = r->seq;

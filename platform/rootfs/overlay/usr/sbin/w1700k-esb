@@ -55,6 +55,16 @@ arguments() {
 		--load "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \
 		--status "$RUN/status.json" --state "$STATE"
 	[ -n "${ESB_PCAP_UNIX-/tmp/esb.sock}" ] && printf '%s\n' --pcap-unix "${ESB_PCAP_UNIX-/tmp/esb.sock}"
+	if [ "${ESB_DUAL_RX:-1}" = 0 ]; then
+		printf '%s\n' --single-rx
+	else
+		printf '%s\n' --dual-rx
+	fi
+	if [ "${ESB_FOLLOW:-1}" = 0 ]; then
+		printf '%s\n' --no-follow
+	else
+		printf '%s\n' --follow
+	fi
 	[ "${ESB_PAYLOADS:-1}" = 0 ] && printf '%s\n' --no-payloads
 	[ "${ESB_XN297:-0}" = 1 ] && printf '%s\n' --xn297
 	[ -z "${ESB_XN297_CRC_INIT:-}" ] || printf '%s\n' --xn297-crc-init "$ESB_XN297_CRC_INIT"

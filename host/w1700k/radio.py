@@ -22,6 +22,7 @@ ELRS = '/usr/sbin/w1700k-elrs'         # the unit's ExpressLRS sniffer, mutually
 ESB = '/usr/sbin/w1700k-esb'           # the unit's nRF24/ESB sniffer, mutually exclusive with sniffer
 DRONEID = '/usr/sbin/w1700k-droneid'   # the unit's DJI DroneID tracker, mutually exclusive with sniffer
 SPECTRUM = '/usr/sbin/w1700k-spectrum' # the unit's on-unit spectrum analyzer, if active
+RADAR = '/usr/sbin/w1700k-radar'       # the unit's Wi-Fi/OFDM micro-Doppler radar, if active
 SDR = '/usr/sbin/w1700k-sdr'           # the unit's hub-launched wideband SDR stream, if active
 TX = '/usr/sbin/w1700k-tx'             # the unit's opt-in TX SDR daemon, if active
 
@@ -207,6 +208,7 @@ class Radio:
                   f'if [ -x {ESB} ]; then {ESB} stop; fi\n'
                   f'if [ -x {DRONEID} ]; then {DRONEID} stop; fi\n'
                   f'if [ -x {SPECTRUM} ]; then {SPECTRUM} stop; fi\n'
+                  f'if [ -x {RADAR} ]; then {RADAR} stop; fi\n'
                   f'if [ -x {SDR} ]; then {SDR} stop; fi\n'
                   f'if [ -x {TX} ]; then {TX} stop; fi\n'
                   f'n=0\n'

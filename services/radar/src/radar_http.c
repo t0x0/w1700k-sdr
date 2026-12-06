@@ -28,7 +28,8 @@ extern const size_t radar_web_index_html_len;
 #define HTTP_SSE_BUF_CAP   65536
 #define HTTP_FRAME_MSG_CAP 16384
 #define HTTP_JSON_BUF_CAP  24576
-#define HTTP_PING_MS       15000
+#define HTTP_PING_MS        15000
+#define HTTP_REQ_TIMEOUT_MS 5000
 
 struct http_client {
 	int fd;
@@ -42,6 +43,7 @@ struct http_client {
 	char *sse_buf;
 	size_t sse_len;
 	uint64_t last_tx_ms;
+	uint64_t req_start_ms;
 };
 
 struct radar_http {
@@ -114,15 +116,18 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 {
 	if (!f || !buf || cap < 512)
 		return 0;
-	char lbl_esc[48];
+	char lbl_esc[48], zone_esc[80];
 
 	json_escape_str(f->source_label, lbl_esc, sizeof(lbl_esc));
+	json_escape_str(f->zone_label, zone_esc, sizeof(zone_esc));
 	int n = snprintf(buf, cap,
 			 "{\"seq\":%llu,\"t_ms\":%llu,\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
-			 "\"dual_rx\":%s,\"csi_mode\":\"%s\",\"doppler_span_hz\":%.1f,\"max_vel_ms\":%.3f,"
+			 "\"dual_rx\":%s,\"csi_mode\":\"%s\",\"sense_mode\":\"%s\","
+			 "\"doppler_span_hz\":%.1f,\"max_vel_ms\":%.3f,"
 			 "\"locked_source_id\":%d,\"active_source_id\":%d,\"source_label\":\"%s\","
 			 "\"source_fps\":%.1f,\"source_snr_db\":%.1f,\"source_rssi_dbfs\":%.1f,"
 			 "\"motion_score\":%.1f,\"motion_raw\":%.4f,\"state\":\"%s\","
+			 "\"monitored_count\":%d,\"monitored_active\":%d,\"zone_label\":\"%s\","
 			 "\"peak_doppler_hz\":%.2f,\"peak_vel_ms\":%.3f,"
 			 "\"breath_bpm\":%.1f,\"breath_conf\":%.2f,"
 			 "\"heart_bpm\":%.1f,\"heart_conf\":%.2f,"
@@ -131,10 +136,12 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			 f->band, f->channel, safe_f(f->freq_mhz),
 			 f->dual_rx ? "true" : "false",
 			 f->csi_mode == RADAR_CSI_RATIO ? "ratio" : "amp",
+			 f->sense_mode == RADAR_MODE_RANGE ? "range" : "detail",
 			 safe_f((double)f->doppler_span_hz), safe_f((double)f->max_vel_ms),
 			 f->locked_source_id, f->active_source_id, lbl_esc,
 			 safe_f((double)f->source_fps), safe_f((double)f->source_snr_db), safe_f((double)f->source_rssi_dbfs),
 			 safe_f((double)f->motion_score), safe_f((double)f->motion_raw), state_name(f->state),
+			 f->monitored_count, f->monitored_active, zone_esc,
 			 safe_f((double)f->peak_doppler_hz), safe_f((double)f->peak_vel_ms),
 			 safe_f((double)f->breath_bpm), safe_f((double)f->breath_conf),
 			 safe_f((double)f->heart_bpm), safe_f((double)f->heart_conf),
@@ -209,12 +216,14 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			     "%s{\"id\":%d,\"label\":\"%s\",\"have_ta\":%s,\"frames\":%llu,"
 			     "\"fps\":%.1f,\"snr_db\":%.1f,\"rssi_dbfs\":%.1f,\"cfo_hz\":%.0f,"
 			     "\"motion_score\":%.1f,\"state\":\"%s\",\"peak_doppler_hz\":%.1f,"
-			     "\"breath_bpm\":%.1f,\"phase_deg\":%.0f,\"coherence\":%.2f,\"age_s\":%.1f}",
+			     "\"breath_bpm\":%.1f,\"phase_deg\":%.0f,\"coherence\":%.2f,\"age_s\":%.1f,"
+			     "\"monitored\":%s}",
 			     i ? "," : "", s->id, slbl, s->have_ta ? "true" : "false",
 			     (unsigned long long)s->frames, safe_f((double)s->fps), safe_f((double)s->snr_db),
 			     safe_f((double)s->rssi_dbfs), safe_f((double)s->cfo_hz), safe_f((double)s->motion_score),
 			     state_name(s->state), safe_f((double)s->peak_doppler_hz), safe_f((double)s->breath_bpm),
-			     safe_f((double)s->phase_deg), safe_f((double)s->coherence), safe_f(s->age_s));
+			     safe_f((double)s->phase_deg), safe_f((double)s->coherence), safe_f(s->age_s),
+			     s->monitored ? "true" : "false");
 		if (a < 0 || (size_t)a >= rem - 4) {
 			buf[n] = '\0';
 			break;
@@ -572,6 +581,10 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 
 		if (c->fd < 0)
 			continue;
+		if (!c->is_sse && c->req_start_ms && now - c->req_start_ms >= HTTP_REQ_TIMEOUT_MS) {
+			close_client_locked(h, i);
+			continue;
+		}
 		if (c->is_sse && c->sse_len == 0 && now - c->last_tx_ms >= HTTP_PING_MS)
 			sse_append_locked(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
@@ -624,6 +637,7 @@ void radar_http_poll_once(struct radar_http *h, int timeout_ms)
 				setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 				set_nonblock(cfd);
 				h->cli[slot].fd = cfd;
+				h->cli[slot].req_start_ms = mono_ms();
 			}
 			continue;
 		}

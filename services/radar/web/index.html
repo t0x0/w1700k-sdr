@@ -46,7 +46,14 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1d2738}
 th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase}
 tr.src-row{cursor:pointer}
 tr.src-row:hover{background:#182334}
+tr.src-row.monitored{background:#0c1e2e}
 tr.src-row.active{background:#0f2942}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:7px;overflow:hidden;background:var(--panel2)}
+.seg button{border:0;border-radius:0;padding:4px 10px;background:transparent;color:var(--muted);font-size:12px}
+.seg button.on{background:#0c4a6e;color:#e0f2fe}
+.seg button.on.range{background:#14532d;color:#dcfce7}
+.card.dim{opacity:.48}
+.mon-tag{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700;background:#14532d;color:#86efac;margin-right:4px}
 .st-badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;font-weight:700}
 .st-STILL{background:#14281d;color:#86efac}
 .st-MICRO{background:#172554;color:#93c5fd}
@@ -63,6 +70,10 @@ tr.src-row.active{background:#0f2942}
     <span id="rxPill" class="pill mono">--</span>
   </div>
   <div class="controls">
+    <div class="seg" title="Detail: close micro-motion, breathing &amp; heart rate on best local AP. Range: broad-area multi-AP spatial monitoring.">
+      <button id="btnDetail" class="on">Detail (Vitals)</button>
+      <button id="btnRange">Range (Multi-AP)</button>
+    </div>
     <label>Band
       <select id="bandSel">
         <option value="0">2.4 GHz</option>
@@ -99,27 +110,27 @@ tr.src-row.active{background:#0f2942}
     <div class="lbl">Motion Status</div>
     <div class="val"><span id="stBadge" class="st-badge st-STILL">STILL</span> <span id="motScore" class="mono">0.0</span></div>
     <div class="bar"><i id="motBar"></i></div>
-    <div class="sub mono" id="motRaw">mod=0.000</div>
+    <div class="sub mono" id="motRaw">DETAIL · mod=0.000</div>
   </div>
   <div class="card">
     <div class="lbl">Peak Doppler Velocity</div>
     <div class="val mono" id="peakVel">0.00 m/s</div>
     <div class="sub mono" id="peakHz">+0.0 Hz (signed)</div>
   </div>
-  <div class="card">
+  <div class="card" id="cardBreath">
     <div class="lbl">Respiration (PC1)</div>
     <div class="val mono" id="breathBpm">-- BPM</div>
     <div class="bar"><i id="breathBar" style="background:var(--accent)"></i></div>
     <div class="sub mono" id="breathConf">quiet-band 5–35 BPM</div>
   </div>
-  <div class="card">
+  <div class="card" id="cardHeart">
     <div class="lbl">Heart Rate (Quiet)</div>
     <div class="val mono" id="heartBpm">-- BPM</div>
     <div class="bar"><i id="heartBar" style="background:var(--hot)"></i></div>
     <div class="sub mono" id="heartConf">high-pass 48–118 BPM</div>
   </div>
-  <div class="card">
-    <div class="lbl">RX1 / RX0 Coherence</div>
+  <div class="card" id="cardCov">
+    <div class="lbl" id="covLbl">RX1 / RX0 Coherence</div>
     <div class="val mono" id="phaseDeg">0°</div>
     <div class="bar"><i id="cohBar" style="background:var(--purple)"></i></div>
     <div class="sub mono" id="cohTxt">coherence 0%</div>
@@ -142,7 +153,7 @@ tr.src-row.active{background:#0f2942}
   </div>
   <div class="pane">
     <div class="pane-hd">
-      <h2>Motion Timeline &amp; 52-Subcarrier CSI</h2>
+      <h2 id="rightPaneTitle">Motion Timeline &amp; 52-Subcarrier CSI</h2>
       <span id="csiTag" class="mono">ratio</span>
     </div>
     <canvas id="histCv" width="420" height="150"></canvas>
@@ -170,10 +181,6 @@ tr.src-row.active{background:#0f2942}
 
 <script>
 document.getElementById('hub-link').href = location.protocol + '//' + location.hostname + '/';
-function esc(s){
-  return String(s == null ? '' : s)
-    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
 let lastDrawnSeq = -1;
 const CHANS = {
   0: [1,2,3,4,5,6,7,8,9,10,11,12,13],
@@ -186,6 +193,13 @@ const spanSel = document.getElementById('spanSel');
 const modeSel = document.getElementById('modeSel');
 const sensRng = document.getElementById('sensRng');
 const sensVal = document.getElementById('sensVal');
+const btnDetail = document.getElementById('btnDetail');
+const btnRange = document.getElementById('btnRange');
+
+function setModeButtons(isRange){
+  btnDetail.className = isRange ? '' : 'on';
+  btnRange.className = isRange ? 'on range' : '';
+}
 
 function fillChannels(band, curCh){
   const list = CHANS[band] || CHANS[1];
@@ -214,6 +228,8 @@ sensRng.oninput = ()=>{ sensVal.textContent = (+sensRng.value).toFixed(2)+'×'; 
 sensRng.onchange = ()=> sendControl({sensitivity:+sensRng.value});
 document.getElementById('btnAutoSrc').onclick = ()=> sendControl({target_source_id:-1});
 document.getElementById('btnReset').onclick = ()=> sendControl({reset:1});
+btnDetail.onclick = ()=>{ setModeButtons(false); sendControl({sense_mode:0}); };
+btnRange.onclick = ()=>{ setModeButtons(true); sendControl({sense_mode:1}); };
 
 // Color LUT for waterfall (-60..0 dB)
 const LUT = new Uint8Array(256*3);
@@ -323,11 +339,76 @@ function drawCSI(amp, ph){
   csiCtx.fillText('Coherent ∠H1·H0* (±180°)', 6, mid + 13);
 }
 
+function drawSpatialRadar(sources, zoneLabel){
+  const W = csiCv.width, H = csiCv.height;
+  csiCtx.fillStyle = '#06090e'; csiCtx.fillRect(0,0,W,H);
+  const cx = W * 0.5, cy = H * 0.53, R = Math.min(W, H) * 0.41;
+  // Concentric SNR/range rings & crosshairs
+  csiCtx.strokeStyle = '#1b2536'; csiCtx.lineWidth = 1;
+  for(const frac of [0.33, 0.66, 1.0]){
+    csiCtx.beginPath(); csiCtx.arc(cx, cy, R*frac, 0, Math.PI*2); csiCtx.stroke();
+  }
+  csiCtx.beginPath();
+  csiCtx.moveTo(cx - R, cy); csiCtx.lineTo(cx + R, cy);
+  csiCtx.moveTo(cx, cy - R); csiCtx.lineTo(cx, cy + R);
+  csiCtx.stroke();
+
+  const mons = (sources || []).filter(s => s.monitored);
+  // Draw Fresnel corridor wedges & AP nodes positioned by differential phase angle & SNR radius
+  for(let i = 0; i < mons.length; i++){
+    const s = mons[i];
+    const ang = ((s.phase_deg || 0) - 90) * Math.PI / 180;
+    const snrNorm = Math.max(0, Math.min(1, (42 - (s.snr_db || 15)) / 30));
+    const rad = R * (0.28 + 0.66 * snrNorm);
+    const x = cx + Math.cos(ang) * rad;
+    const y = cy + Math.sin(ang) * rad;
+    const st = s.state || 'STILL';
+    const col = st==='ACTIVE'?'#ef4444':st==='MOTION'?'#f59e0b':st==='MICRO'?'#38bdf8':'#22c55e';
+    const alpha = st==='STILL' ? 0.10 : (0.18 + Math.min(0.40, (s.motion_score||0)/200));
+
+    csiCtx.beginPath();
+    csiCtx.moveTo(cx, cy);
+    csiCtx.arc(cx, cy, rad, ang - 0.24, ang + 0.24);
+    csiCtx.closePath();
+    csiCtx.fillStyle = st==='ACTIVE'?`rgba(239,68,68,${alpha})`:st==='MOTION'?`rgba(245,158,11,${alpha})`:st==='MICRO'?`rgba(56,189,248,${alpha})`:`rgba(34,197,94,${alpha})`;
+    csiCtx.fill();
+
+    csiCtx.strokeStyle = col; csiCtx.lineWidth = st==='STILL' ? 1.2 : 2.2;
+    csiCtx.beginPath(); csiCtx.moveTo(cx, cy); csiCtx.lineTo(x, y); csiCtx.stroke();
+
+    csiCtx.beginPath(); csiCtx.arc(x, y, st==='STILL' ? 5 : 7, 0, Math.PI*2);
+    csiCtx.fillStyle = col; csiCtx.fill();
+    csiCtx.strokeStyle = '#06090e'; csiCtx.lineWidth = 1.5; csiCtx.stroke();
+
+    csiCtx.fillStyle = '#e6edf7'; csiCtx.font = '10px monospace';
+    const tx = x + (Math.cos(ang) >= 0 ? 9 : -62);
+    const ty = y + (Math.sin(ang) >= 0 ? 11 : -5);
+    csiCtx.fillText(`AP${i+1} ${s.motion_score.toFixed(0)}`, Math.max(4, Math.min(W-58, tx)), Math.max(22, Math.min(H-14, ty)));
+    csiCtx.fillStyle = '#8b9bb4'; csiCtx.font = '9px monospace';
+    csiCtx.fillText(`${s.snr_db.toFixed(0)}dB ${s.phase_deg.toFixed(0)}°`, Math.max(4, Math.min(W-68, tx)), Math.max(32, Math.min(H-4, ty+10)));
+  }
+  csiCtx.beginPath(); csiCtx.arc(cx, cy, 6, 0, Math.PI*2);
+  csiCtx.fillStyle = '#38bdf8'; csiCtx.fill();
+  csiCtx.strokeStyle = '#e0f2fe'; csiCtx.lineWidth = 1.5; csiCtx.stroke();
+
+  csiCtx.fillStyle = '#8b9bb4'; csiCtx.font = '10px monospace';
+  csiCtx.fillText(`Spatial Phase Map (${mons.length} diverse APs)`, 6, 12);
+  csiCtx.fillStyle = '#e6edf7';
+  csiCtx.fillText(zoneLabel || 'QUIET', W - 130, 12);
+  csiCtx.fillStyle = '#64748b'; csiCtx.font = '9px monospace';
+  csiCtx.fillText('Angle = ∠H1·H0* · Radius = 1/SNR', 6, H - 5);
+}
+
 function applyFrame(f){
   if(!f || !f.doppler_db) return;
+  const isRange = (f.sense_mode === 'range');
+  setModeButtons(isRange);
   document.getElementById('rxPill').textContent =
-    `${f.freq_mhz.toFixed(0)} MHz (ch ${f.channel}) • ${f.dual_rx?'Dual-RX MRC':'Single-RX'}`;
-  document.getElementById('csiTag').textContent = f.csi_mode === 'ratio' ? 'Coherent RX1/RX0 Ratio' : 'Amplitude Only';
+    `${f.freq_mhz.toFixed(0)} MHz (ch ${f.channel}) • ${f.dual_rx?'Dual-RX':'1-RX'} • ${isRange?'Range':'Detail'}`;
+  document.getElementById('rightPaneTitle').textContent =
+    isRange ? 'Motion Timeline & Multi-AP Spatial Map' : 'Motion Timeline & 52-Subcarrier CSI';
+  document.getElementById('csiTag').textContent =
+    isRange ? `${f.monitored_active||0}/${f.monitored_count||0} APs active` : (f.csi_mode === 'ratio' ? 'Coherent RX1/RX0 Ratio' : 'Amplitude Only');
   const st = f.state || 'STILL';
   const sb = document.getElementById('stBadge');
   sb.textContent = st; sb.className = 'st-badge st-' + st;
@@ -335,24 +416,37 @@ function applyFrame(f){
   const mb = document.getElementById('motBar');
   mb.style.width = Math.min(100, f.motion_score) + '%';
   mb.style.background = st==='ACTIVE'?'var(--hot)':st==='MOTION'?'var(--warn)':st==='MICRO'?'var(--accent)':'var(--good)';
-  document.getElementById('motRaw').textContent = `mod=${f.motion_raw.toFixed(4)}`;
+  document.getElementById('motRaw').textContent = `${f.zone_label || (isRange?'RANGE':'DETAIL')} · mod=${f.motion_raw.toFixed(3)}`;
 
   const sgn = f.peak_vel_ms > 0.005 ? '+' : '';
   document.getElementById('peakVel').textContent = `${sgn}${f.peak_vel_ms.toFixed(2)} m/s`;
   document.getElementById('peakVel').style.color = f.peak_doppler_hz > 0.5 ? '#86efac' : f.peak_doppler_hz < -0.5 ? '#fdba74' : 'var(--fg)';
   document.getElementById('peakHz').textContent = `${f.peak_doppler_hz>=0?'+':''}${f.peak_doppler_hz.toFixed(1)} Hz`;
 
-  document.getElementById('breathBpm').textContent = f.breath_bpm > 0 ? `${f.breath_bpm.toFixed(1)} BPM` : '-- BPM';
-  document.getElementById('breathBar').style.width = Math.round((f.breath_conf||0)*100) + '%';
-  document.getElementById('breathConf').textContent = f.breath_bpm > 0 ? `conf ${Math.round(f.breath_conf*100)}% (PC1 5–35 BPM)` : 'quiet-band 5–35 BPM';
+  document.getElementById('cardBreath').className = isRange ? 'card dim' : 'card';
+  document.getElementById('cardHeart').className = isRange ? 'card dim' : 'card';
+  document.getElementById('breathBpm').textContent = (!isRange && f.breath_bpm > 0) ? `${f.breath_bpm.toFixed(1)} BPM` : '-- BPM';
+  document.getElementById('breathBar').style.width = isRange ? '0%' : Math.round((f.breath_conf||0)*100) + '%';
+  document.getElementById('breathConf').textContent = isRange ? 'switch to Detail for vitals' : (f.breath_bpm > 0 ? `conf ${Math.round(f.breath_conf*100)}% (PC1 5–35 BPM)` : 'quiet-band 5–35 BPM');
 
-  document.getElementById('heartBpm').textContent = f.heart_bpm > 0 ? `${f.heart_bpm.toFixed(0)} BPM` : '-- BPM';
-  document.getElementById('heartBar').style.width = Math.round((f.heart_conf||0)*100) + '%';
-  document.getElementById('heartConf').textContent = f.heart_bpm > 0 ? `conf ${Math.round(f.heart_conf*100)}% (HP PC1)` : 'requires STILL + close range';
+  document.getElementById('heartBpm').textContent = (!isRange && f.heart_bpm > 0) ? `${f.heart_bpm.toFixed(0)} BPM` : '-- BPM';
+  document.getElementById('heartBar').style.width = isRange ? '0%' : Math.round((f.heart_conf||0)*100) + '%';
+  document.getElementById('heartConf').textContent = isRange ? 'switch to Detail for vitals' : (f.heart_bpm > 0 ? `conf ${Math.round(f.heart_conf*100)}% (HP PC1)` : 'requires STILL + close range');
 
-  document.getElementById('phaseDeg').textContent = `${f.phase_deg.toFixed(0)}°`;
-  document.getElementById('cohBar').style.width = Math.round((f.coherence||0)*100) + '%';
-  document.getElementById('cohTxt').textContent = `coherence ${Math.round((f.coherence||0)*100)}%`;
+  if(isRange){
+    const mc = f.monitored_count || 0, ma = f.monitored_active || 0;
+    document.getElementById('covLbl').textContent = 'Multi-AP Coverage';
+    document.getElementById('phaseDeg').textContent = `${ma} / ${mc} APs`;
+    document.getElementById('cohBar').style.width = mc > 0 ? Math.round((ma / mc) * 100) + '%' : '0%';
+    document.getElementById('cohBar').style.background = ma >= 2 ? 'var(--hot)' : ma === 1 ? 'var(--warn)' : 'var(--good)';
+    document.getElementById('cohTxt').textContent = f.zone_label || 'QUIET';
+  } else {
+    document.getElementById('covLbl').textContent = 'RX1 / RX0 Coherence';
+    document.getElementById('phaseDeg').textContent = `${f.phase_deg.toFixed(0)}°`;
+    document.getElementById('cohBar').style.width = Math.round((f.coherence||0)*100) + '%';
+    document.getElementById('cohBar').style.background = 'var(--purple)';
+    document.getElementById('cohTxt').textContent = `coherence ${Math.round((f.coherence||0)*100)}%`;
+  }
 
   document.getElementById('srcLbl').textContent = f.source_label + (f.locked_source_id >= 0 ? ' 🔒' : '');
   document.getElementById('srcMeta').textContent = `${f.source_fps.toFixed(1)} Hz • SNR ${f.source_snr_db.toFixed(1)} dB • ${f.source_rssi_dbfs.toFixed(1)} dBFS`;
@@ -362,25 +456,54 @@ function applyFrame(f){
     drawSpectrumAndWaterfall(f.doppler_db, f.doppler_span_hz, f.max_vel_ms);
   }
   drawHistory(f.motion_hist);
-  if(f.csi_amp) drawCSI(f.csi_amp, f.csi_phase_deg);
+  if(isRange) drawSpatialRadar(f.sources, f.zone_label);
+  else if(f.csi_amp) drawCSI(f.csi_amp, f.csi_phase_deg);
 
   const tb = document.getElementById('srcBody');
-  tb.innerHTML = '';
+  tb.textContent = '';
   for(const s of (f.sources || [])){
     const tr = document.createElement('tr');
-    tr.className = 'src-row' + (s.id === f.active_source_id ? ' active' : '');
+    tr.className = 'src-row' + (s.id === f.active_source_id ? ' active' : (s.monitored ? ' monitored' : ''));
     tr.onclick = ()=> sendControl({target_source_id: s.id});
-    const stSafe = esc(s.state || 'STILL');
-    tr.innerHTML = `<td class="mono">${esc(s.label)}${s.id===f.locked_source_id?' 🔒':''}</td>`+
-      `<td class="mono">${s.fps.toFixed(1)} Hz</td>`+
-      `<td class="mono">${s.frames}</td>`+
-      `<td class="mono">${s.snr_db.toFixed(1)} dB</td>`+
-      `<td class="mono">${s.rssi_dbfs.toFixed(1)}</td>`+
-      `<td class="mono">${s.cfo_hz>=0?'+':''}${(s.cfo_hz/1000).toFixed(1)} kHz</td>`+
-      `<td class="mono">${s.motion_score.toFixed(1)}</td>`+
-      `<td><span class="st-badge st-${stSafe}">${stSafe}</span></td>`+
-      `<td class="mono">${s.peak_doppler_hz>=0?'+':''}${s.peak_doppler_hz.toFixed(1)} Hz</td>`+
-      `<td class="mono">${s.phase_deg.toFixed(0)}°</td>`;
+    const tdLbl = document.createElement('td');
+    tdLbl.className = 'mono';
+    if(s.monitored){
+      const tag = document.createElement('span');
+      tag.className = 'mon-tag';
+      tag.textContent = isRange ? 'RANGE' : 'ACTIVE';
+      tdLbl.appendChild(tag);
+    }
+    tdLbl.appendChild(document.createTextNode((s.label || '') + (s.id === f.locked_source_id ? ' 🔒' : '')));
+    tr.appendChild(tdLbl);
+    const cells = [
+      `${s.fps.toFixed(1)} Hz`,
+      String(s.frames),
+      `${s.snr_db.toFixed(1)} dB`,
+      s.rssi_dbfs.toFixed(1),
+      `${s.cfo_hz>=0?'+':''}${(s.cfo_hz/1000).toFixed(1)} kHz`,
+      s.motion_score.toFixed(1),
+    ];
+    for(const txt of cells){
+      const td = document.createElement('td');
+      td.className = 'mono';
+      td.textContent = txt;
+      tr.appendChild(td);
+    }
+    const tdSt = document.createElement('td');
+    const stName = (s.state==='ACTIVE'||s.state==='MOTION'||s.state==='MICRO'||s.state==='STILL') ? s.state : 'STILL';
+    const sp = document.createElement('span');
+    sp.className = 'st-badge st-' + stName;
+    sp.textContent = stName;
+    tdSt.appendChild(sp);
+    tr.appendChild(tdSt);
+    const tdDopp = document.createElement('td');
+    tdDopp.className = 'mono';
+    tdDopp.textContent = `${s.peak_doppler_hz>=0?'+':''}${s.peak_doppler_hz.toFixed(1)} Hz`;
+    tr.appendChild(tdDopp);
+    const tdPh = document.createElement('td');
+    tdPh.className = 'mono';
+    tdPh.textContent = `${s.phase_deg.toFixed(0)}°`;
+    tr.appendChild(tdPh);
     tb.appendChild(tr);
   }
 }
@@ -397,6 +520,7 @@ function applyStatus(st){
     }
     if(document.activeElement !== spanSel) spanSel.value = Math.round(st.config.doppler_span_hz);
     if(document.activeElement !== modeSel) modeSel.value = st.config.csi_mode;
+    setModeButtons(st.config.sense_mode === 1);
     if(document.activeElement !== sensRng){
       sensRng.value = st.config.sensitivity;
       sensVal.textContent = st.config.sensitivity.toFixed(2)+'×';

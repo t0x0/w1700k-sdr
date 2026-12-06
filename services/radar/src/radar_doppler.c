@@ -87,7 +87,10 @@ struct radar_doppler {
 	pthread_mutex_t lock;
 	struct radar_config cfg;
 	struct radar_source srcs[SRC_TABLE_CAP];
-	struct radar_source work;	/* Lock-free scratch snapshot for NUFFT */
+	struct radar_source work_set[RADAR_MAX_MONITORED];	/* Lock-free snapshots for NUFFT */
+	float work_dopp[RADAR_MAX_MONITORED][RADAR_DOPPLER_BINS];
+	int last_mon_ids[RADAR_MAX_MONITORED];
+	int last_mon_n;
 	float er[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
 	float ei[NUFFT_MAX_M][RADAR_DOPPLER_BINS];
 	float R[NUFFT_MAX_M][VITALS_DIM];
@@ -417,10 +420,49 @@ static int gather_window(const struct radar_source *s, double t0, double now_s,
 	return max_m;
 }
 
+static float phase_dist_deg(float a, float b)
+{
+	float d = fmodf(a - b, 360.0f);
+
+	if (d > 180.0f)
+		d -= 360.0f;
+	else if (d < -180.0f)
+		d += 360.0f;
+	return fabsf(d);
+}
+
+/* Return 1 if two source tracks come from the same physical AP/radio (same MAC, multi-SSID VAPs
+ * sharing either the upper 5 or lower 5 MAC octets + crystal CFO, or nearly identical CFO + phase + SNR). */
+static int same_physical_radio(const struct radar_source *a, const struct radar_source *b)
+{
+	if (a->have_ta && b->have_ta) {
+		if (memcmp(a->ta, b->ta, 6) == 0)
+			return 1;
+		if ((memcmp(a->ta, b->ta, 5) == 0 || memcmp(a->ta + 1, b->ta + 1, 5) == 0) &&
+		    fabsf(a->cfo_ema - b->cfo_ema) < 3500.0f)
+			return 1;
+	}
+	if (fabsf(a->cfo_ema - b->cfo_ema) < 1800.0f &&
+	    phase_dist_deg(a->phase_deg, b->phase_deg) < 16.0f &&
+	    fabsf(a->snr_ema - b->snr_ema) < 5.0f)
+		return 1;
+	return 0;
+}
+
+static int was_monitored_id(const struct radar_doppler *d, int id)
+{
+	for (int i = 0; i < d->last_mon_n; i++) {
+		if (d->last_mon_ids[i] == id)
+			return 1;
+	}
+	return 0;
+}
+
 /* Direct Irregular-Time Complex DFT (NUFFT) + Hampel outlier rejection + condo-hardened motion detector. */
 static void analyze_source(struct radar_doppler *d, const struct radar_config *cfg,
 			   struct radar_source *s, double now_s,
-			   float dopp_db_out[RADAR_DOPPLER_BINS], int want_spectrum)
+			   float dopp_db_out[RADAR_DOPPLER_BINS], int want_spectrum,
+			   int do_vitals, int coarse_mode)
 {
 	double span_hz = clamp_d((double)cfg->doppler_span_hz, 5.0, 100.0);
 	double fs_slow = 2.0 * span_hz;
@@ -446,6 +488,8 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		s->peak_vel_ms = 0.0f;
 		s->breath_bpm = 0.0f;
 		s->breath_conf = 0.0f;
+		s->heart_bpm = 0.0f;
+		s->heart_conf = 0.0f;
 		if (want_spectrum && dopp_db_out) {
 			for (int b = 0; b < RADAR_DOPPLER_BINS; b++)
 				dopp_db_out[b] = -65.0f;
@@ -466,6 +510,10 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		s->state = RADAR_STATE_STILL;
 		s->peak_doppler_hz = 0.0f;
 		s->peak_vel_ms = 0.0f;
+		s->breath_bpm = 0.0f;
+		s->breath_conf = 0.0f;
+		s->heart_bpm = 0.0f;
+		s->heart_conf = 0.0f;
 		if (want_spectrum && dopp_db_out) {
 			for (int b = 0; b < RADAR_DOPPLER_BINS; b++)
 				dopp_db_out[b] = -65.0f;
@@ -610,8 +658,10 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 	 *    - Measuring both against the source's SNR-aware quiet floor rejects quiet low-SNR condo
 	 *      neighbors (10 dB AWGN) and <2.5 Hz DC/step skirts while scoring real walks 60-99 ACTIVE. */
 	int dc_bin = RADAR_DOPPLER_BINS / 2;
-	int dc_guard = (int)ceil(2.0 / df);	/* Exclude +-2.0 Hz (DC + Hann main lobe + slow drift) */
-	int skirt_guard = (int)ceil(2.5 / df);	/* Upper band [2.5..f_nyq] immune to DC step skirts */
+	double dc_guard_hz = coarse_mode ? 1.8 : 2.0;
+	double skirt_guard_hz = coarse_mode ? 2.2 : 2.5;
+	int dc_guard = (int)ceil(dc_guard_hz / df);
+	int skirt_guard = (int)ceil(skirt_guard_hz / df);
 
 	if (dc_guard < 2)
 		dc_guard = 2;
@@ -667,9 +717,11 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 
 	/* Theoretical AWGN dynamic floor from this AP's measured L-LTF SNR so low-SNR distant
 	 * condo APs (10-15 dB) never false-trigger on white noise, while a high-SNR AP that
-	 * starts with someone already walking can never prime its floor onto the walking signal! */
-	float awgn_floor = (float)pow(10.0, -(double)clamp_f(s->snr_ema, 4.0f, 45.0f) / 20.0) * 1.80f;
-	float floor_cap = clamp_f(fmaxf(awgn_floor * 1.35f, 0.065f), 0.065f, 0.45f);
+	 * starts with someone already walking can never prime its floor onto the walking signal!
+	 * Dual-RX CSI ratio (H1/H0) combines noise from both chains (~sqrt(2) higher RMS). */
+	float awgn_scale = cfg->dual_rx ? 2.35f : 1.80f;
+	float awgn_floor = (float)pow(10.0, -(double)clamp_f(s->snr_ema, 4.0f, 45.0f) / 20.0) * awgn_scale;
+	float floor_cap = clamp_f(fmaxf(awgn_floor * 1.35f, 0.065f), 0.065f, 0.95f);
 
 	if (!s->floor_primed) {
 		s->quiet_floor = fminf(fmaxf(bb_mod, awgn_floor), floor_cap);
@@ -679,20 +731,27 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 	} else if (eff_mod < s->quiet_floor * 1.45f && eff_mod < floor_cap) {
 		s->quiet_floor += (eff_mod - s->quiet_floor) * 0.005f;
 	}
-	float floor_eff = clamp_f(fmaxf(s->quiet_floor, awgn_floor), 0.035f, 0.45f);
-	float excess = fmaxf(eff_mod - floor_eff * 1.60f, 0.0f);
+	/* Mode-specific calibration against live condo walk/desk recordings:
+	 *  - Detail (vitals/micro): responsive to micro-Doppler without pegging ACTIVE on light typing.
+	 *  - Range  (coarse room):  ignores typing/head turns (<0.14 eff_mod) and maps walking to 35-92%. */
+	float floor_min = coarse_mode ? 0.085f : 0.040f;
+	float floor_eff = clamp_f(fmaxf(s->quiet_floor, awgn_floor), floor_min, 0.95f);
+	float excess = fmaxf(eff_mod - floor_eff * 1.65f, 0.0f);
 
 	float sens = clamp_f(cfg->sensitivity, 0.25f, 4.0f);
-	float raw_score = 100.0f * (1.0f - expf(-excess * 5.0f * sens));
+	float gain_k = coarse_mode ? 2.4f : 3.6f;
+	float raw_score = 100.0f * (1.0f - expf(-excess * gain_k * sens));
 
-	/* 3-tick confirmation hysteresis (0.3 s sustained) before leaving STILL. */
+	/* Sustained confirmation hysteresis (0.5 s in Range, 0.3 s in Detail) before leaving STILL. */
+	int hits_req = coarse_mode ? 5 : 3;
+
 	if (raw_score >= 12.0f) {
 		if (s->motion_hits < 10)
 			s->motion_hits++;
 	} else {
 		s->motion_hits = 0;
 	}
-	float gated_score = (s->motion_hits >= 3 || s->state >= RADAR_STATE_MICRO) ? raw_score : (raw_score * 0.25f);
+	float gated_score = (s->motion_hits >= hits_req || s->state >= RADAR_STATE_MICRO) ? raw_score : (raw_score * 0.20f);
 
 	s->motion_raw = eff_mod;
 	if (gated_score > s->motion_score)
@@ -744,10 +803,12 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		}
 	}
 
-	/* 5. Coherent 52-Subcarrier PC1 Vitals Engine:
+	/* 5. Coherent 52-Subcarrier PC1 Vitals Engine (active in Detail mode only):
 	 *    - Respiration (5.4..34.8 BPM, 16 s window, linear-detrended PC1 + 5 s breath-hold gate)
 	 *    - Resting Heart Rate (48..118 BPM, high-pass >0.75 Hz PC1, quiet high-SNR lock only) */
-	if (want_spectrum && s->state <= RADAR_STATE_MICRO && now_s - s->first_s >= 7.0) {
+	int vitals_ran = 0;
+
+	if (do_vitals && s->state <= RADAR_STATE_MICRO && now_s - s->first_s >= 7.0) {
 		int bidx[NUFFT_MAX_M];
 		int bm = gather_window(s, now_s - 16.0, now_s, bidx, NUFFT_MAX_M);
 
@@ -756,6 +817,7 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 			double bspan = bt1 - bt0;
 
 			if (bspan >= 7.0) {
+				vitals_ran = 1;
 				float (*R)[VITALS_DIM] = d->R;
 				float (*Rhp)[VITALS_DIM] = d->Rhp;
 				double ts[NUFFT_MAX_M];
@@ -986,14 +1048,22 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 				}
 			}
 		}
-	} else if (want_spectrum) {
-		s->breath_conf *= 0.70f;
-		if (s->breath_conf < 0.05f) {
+	}
+	if (!vitals_ran) {
+		if (do_vitals) {
+			s->breath_conf *= 0.70f;
+			if (s->breath_conf < 0.05f) {
+				s->breath_bpm = 0.0f;
+				s->breath_conf = 0.0f;
+			}
+			s->heart_conf *= 0.65f;
+			if (s->heart_conf < 0.08f) {
+				s->heart_bpm = 0.0f;
+				s->heart_conf = 0.0f;
+			}
+		} else {
 			s->breath_bpm = 0.0f;
 			s->breath_conf = 0.0f;
-		}
-		s->heart_conf *= 0.65f;
-		if (s->heart_conf < 0.08f) {
 			s->heart_bpm = 0.0f;
 			s->heart_conf = 0.0f;
 		}
@@ -1038,6 +1108,7 @@ void radar_doppler_reset(struct radar_doppler *d)
 	pthread_mutex_lock(&d->lock);
 	memset(d->srcs, 0, sizeof(d->srcs));
 	d->last_auto_id = -1;
+	d->last_mon_n = 0;
 	d->hist_n = 0;
 	memset(d->motion_hist, 0, sizeof(d->motion_hist));
 	pthread_mutex_unlock(&d->lock);
@@ -1090,20 +1161,29 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		out->doppler_db[b] = -65.0f;
 
 	pthread_mutex_lock(&d->lock);
+	struct radar_config cfg = d->cfg;
+
 	out->seq = ++d->frame_seq;
-	out->band = d->cfg.band;
-	out->channel = d->cfg.channel;
-	out->freq_mhz = d->cfg.freq_mhz;
-	out->dual_rx = d->cfg.dual_rx;
-	out->doppler_span_hz = d->cfg.doppler_span_hz;
-	out->max_vel_ms = (float)(0.5 * (double)d->cfg.doppler_span_hz *
-				  (C_LIGHT_MPS / (d->cfg.freq_mhz * 1e6)));
-	out->locked_source_id = d->cfg.target_source_id;
+	out->band = cfg.band;
+	out->channel = cfg.channel;
+	out->freq_mhz = cfg.freq_mhz;
+	out->dual_rx = cfg.dual_rx;
+	out->sense_mode = cfg.sense_mode;
+	double span_hz = clamp_d((double)cfg.doppler_span_hz, 5.0, 100.0);
+
+	out->doppler_span_hz = (float)span_hz;
+	out->max_vel_ms = cfg.freq_mhz > 0.0
+			  ? (float)(0.5 * span_hz * (C_LIGHT_MPS / (cfg.freq_mhz * 1e6)))
+			  : 0.0f;
+	out->locked_source_id = cfg.target_source_id;
 	out->active_source_id = -1;
 	snprintf(out->source_label, sizeof(out->source_label), "Waiting...");
+	snprintf(out->zone_label, sizeof(out->zone_label), "QUIET");
 
-	/* Expire stale sources and pick the best local illuminator (condo-aware: strongly prefer
-	 * pure fixed-steering Beacon APs with high SNR & coherence; penalize multi-STA CFO clusters). */
+	/* Expire stale sources and pick Slot #0 (primary local illuminator). */
+	int mon_idx[RADAR_MAX_MONITORED];
+	int mon_id[RADAR_MAX_MONITORED];
+	int n_mon = 0;
 	int best_idx = -1, best_id = -1;
 	double best_rank = -1e9;
 
@@ -1117,13 +1197,13 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 			continue;
 		}
 		s->last_fps = source_recent_fps(s, now_s, 3.0);
-		if (d->cfg.target_source_id >= 0 && s->id == d->cfg.target_source_id) {
+		if (cfg.target_source_id >= 0 && s->id == cfg.target_source_id) {
 			best_idx = i;
 			best_id = s->id;
 			best_rank = 1e9;
 			continue;
 		}
-		if (d->cfg.target_source_id < 0 && now_s - s->last_s <= 5.0 && s->count >= 6) {
+		if (cfg.target_source_id < 0 && now_s - s->last_s <= 5.0 && s->count >= 6) {
 			double snr_term = clamp_d((double)s->snr_ema - 8.0, 0.0, 18.0) * 3.0;
 			double coh_term = (double)s->coherence * 25.0;
 			double fps_term = fmin((double)s->last_fps, 40.0) * 0.9;
@@ -1139,42 +1219,143 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		}
 	}
 
-	/* Copy ONLY the active source snapshot and config under lock, release lock, and run NUFFT
-	 * lock-free so dsp_thread_main NEVER stalls waiting on radar_doppler_push(). */
-	int have_work = 0;
-	struct radar_config snap_cfg = d->cfg;
-
 	if (best_idx >= 0) {
-		d->work = d->srcs[best_idx];
-		have_work = 1;
+		mon_idx[n_mon] = best_idx;
+		mon_id[n_mon] = best_id;
+		n_mon++;
 	}
+
+	/* In Range mode, greedily auto-select up to RADAR_MAX_MONITORED spatially diverse physical AP
+	 * Beacons (deduplicating co-located multi-SSID VAPs). Strictly Beacon-only so mobile clients,
+	 * dynamic TX beamforming, and undecoded MU-MIMO DATA clusters never inject false motion. */
+	if (cfg.sense_mode == RADAR_MODE_RANGE && n_mon > 0) {
+		while (n_mon < RADAR_MAX_MONITORED) {
+			int pick_i = -1;
+			double pick_rk = -1e9;
+
+			for (int i = 0; i < SRC_TABLE_CAP; i++) {
+				const struct radar_source *s = &d->srcs[i];
+
+				if (!s->used || !s->have_ta || !s->is_beacon ||
+				    now_s - s->last_s > 6.0 || s->count < 6)
+					continue;
+				if (s->last_fps < 1.8f || s->snr_ema < 14.0f || s->coherence < 0.55f)
+					continue;
+				int dup = 0;
+				float min_ang = 180.0f;
+
+				for (int m = 0; m < n_mon; m++) {
+					const struct radar_source *sel = &d->srcs[mon_idx[m]];
+
+					if (mon_idx[m] == i || same_physical_radio(s, sel)) {
+						dup = 1;
+						break;
+					}
+					float ad = phase_dist_deg(s->phase_deg, sel->phase_deg);
+
+					if (ad < min_ang)
+						min_ang = ad;
+				}
+				if (dup)
+					continue;
+
+				double base = clamp_d((double)s->snr_ema - 8.0, 0.0, 20.0) * 2.2 +
+					      (double)s->coherence * 22.0 +
+					      fmin((double)s->last_fps, 12.0) * 1.6;
+				double ang_bonus = ((double)min_ang / 180.0) * 32.0;
+				double hyst = was_monitored_id(d, s->id) ? 14.0 : 0.0;
+				double rk = base + ang_bonus + hyst;
+
+				if (rk > pick_rk) {
+					pick_rk = rk;
+					pick_i = i;
+				}
+			}
+			if (pick_i < 0)
+				break;
+			mon_idx[n_mon] = pick_i;
+			mon_id[n_mon] = d->srcs[pick_i].id;
+			n_mon++;
+		}
+	}
+
+	/* Snapshot monitored source(s) under lock, release lock, and run NUFFT lock-free. */
+	for (int m = 0; m < n_mon; m++)
+		d->work_set[m] = d->srcs[mon_idx[m]];
 	pthread_mutex_unlock(&d->lock);
 
-	if (have_work)
-		analyze_source(d, &snap_cfg, &d->work, now_s, out->doppler_db, 1);
+	int is_range = (cfg.sense_mode == RADAR_MODE_RANGE);
+
+	for (int m = 0; m < n_mon; m++)
+		analyze_source(d, &cfg, &d->work_set[m], now_s,
+			       d->work_dopp[m], 1,
+			       (!is_range && m == 0) ? 1 : 0,
+			       is_range);
 
 	pthread_mutex_lock(&d->lock);
 	struct radar_source *best = NULL;
+	struct radar_source *hottest = NULL;
+	int best_m = -1, hottest_m = -1;
+	int actual_mon = 0, mon_active = 0;
+	int actual_ids[RADAR_MAX_MONITORED];
+	float top1_mot = 0.0f, top2_mot = 0.0f, top1_raw = 0.0f;
 
-	if (have_work && d->srcs[best_idx].used && d->srcs[best_idx].id == best_id) {
-		best = &d->srcs[best_idx];
-		best->motion_score = d->work.motion_score;
-		best->motion_raw = d->work.motion_raw;
-		best->quiet_floor = d->work.quiet_floor;
-		best->floor_primed = d->work.floor_primed;
-		best->motion_hits = d->work.motion_hits;
-		best->state = d->work.state;
-		best->peak_doppler_hz = d->work.peak_doppler_hz;
-		best->peak_vel_ms = d->work.peak_vel_ms;
-		best->breath_bpm = d->work.breath_bpm;
-		best->breath_conf = d->work.breath_conf;
-		best->heart_bpm = d->work.heart_bpm;
-		best->heart_conf = d->work.heart_conf;
-		best->last_fps = d->work.last_fps;
+	for (int m = 0; m < n_mon; m++) {
+		int idx = mon_idx[m];
+
+		if (!d->srcs[idx].used || d->srcs[idx].id != mon_id[m])
+			continue;
+		struct radar_source *dst = &d->srcs[idx];
+		const struct radar_source *w = &d->work_set[m];
+
+		dst->motion_score = w->motion_score;
+		dst->motion_raw = w->motion_raw;
+		dst->quiet_floor = w->quiet_floor;
+		dst->floor_primed = w->floor_primed;
+		dst->motion_hits = w->motion_hits;
+		dst->state = w->state;
+		dst->peak_doppler_hz = w->peak_doppler_hz;
+		dst->peak_vel_ms = w->peak_vel_ms;
+		dst->breath_bpm = w->breath_bpm;
+		dst->breath_conf = w->breath_conf;
+		dst->heart_bpm = w->heart_bpm;
+		dst->heart_conf = w->heart_conf;
+		dst->last_fps = w->last_fps;
+
+		actual_ids[actual_mon++] = dst->id;
+		if (!best) {
+			best = dst;
+			best_m = m;
+			hottest = dst;
+			hottest_m = m;
+			top1_mot = dst->motion_score;
+			top1_raw = dst->motion_raw;
+		} else if (dst->motion_score > top1_mot) {
+			top2_mot = top1_mot;
+			top1_mot = dst->motion_score;
+			top1_raw = dst->motion_raw;
+			hottest = dst;
+			hottest_m = m;
+		} else if (dst->motion_score > top2_mot) {
+			top2_mot = dst->motion_score;
+		}
+		if (dst->motion_score >= 12.0f)
+			mon_active++;
 	}
 
+	d->last_mon_n = actual_mon;
+	for (int m = 0; m < actual_mon; m++)
+		d->last_mon_ids[m] = actual_ids[m];
+
+	out->monitored_count = actual_mon;
+	out->monitored_active = mon_active;
+
 	if (best) {
-		if (d->cfg.target_source_id < 0)
+		int spec_m = (is_range && hottest_m >= 0) ? hottest_m : best_m;
+
+		if (spec_m >= 0)
+			memcpy(out->doppler_db, d->work_dopp[spec_m], sizeof(out->doppler_db));
+		if (cfg.target_source_id < 0)
 			d->last_auto_id = best->id;
 		out->active_source_id = best->id;
 		memcpy(out->source_label, best->label, sizeof(out->source_label));
@@ -1182,15 +1363,6 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		out->source_fps = best->last_fps;
 		out->source_snr_db = best->snr_ema;
 		out->source_rssi_dbfs = best->rssi_ema;
-		out->motion_score = best->motion_score;
-		out->motion_raw = best->motion_raw;
-		out->state = best->state;
-		out->peak_doppler_hz = best->peak_doppler_hz;
-		out->peak_vel_ms = best->peak_vel_ms;
-		out->breath_bpm = best->breath_bpm;
-		out->breath_conf = best->breath_conf;
-		out->heart_bpm = best->heart_bpm;
-		out->heart_conf = best->heart_conf;
 		out->phase_deg = best->phase_deg;
 		out->coherence = best->coherence;
 		if (best->count > 0) {
@@ -1200,6 +1372,60 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		}
 		memcpy(out->csi_amp, best->last_amp, sizeof(out->csi_amp));
 		memcpy(out->csi_phase_deg, best->last_phase, sizeof(out->csi_phase_deg));
+
+		if (!is_range) {
+			out->motion_score = best->motion_score;
+			out->motion_raw = best->motion_raw;
+			out->state = best->state;
+			out->peak_doppler_hz = best->peak_doppler_hz;
+			out->peak_vel_ms = best->peak_vel_ms;
+			out->breath_bpm = best->breath_bpm;
+			out->breath_conf = best->breath_conf;
+			out->heart_bpm = best->heart_bpm;
+			out->heart_conf = best->heart_conf;
+			snprintf(out->zone_label, sizeof(out->zone_label),
+				 best->state == RADAR_STATE_STILL ? "DETAIL · STILL" : "DETAIL · CLOSE");
+		} else {
+			/* Multi-AP Range Fusion:
+			 *  - >=2 distinct APs active => strong coincident LOCAL/BROAD room motion
+			 *  - 1 AP active             => directional SECTOR motion (mildly damped vs neighbor)
+			 *  - 0 APs active            => QUIET across all monitored corridors */
+			float fused = top1_mot;
+
+			if (actual_mon >= 2 && mon_active >= 2) {
+				fused = clamp_f(top1_mot * 0.75f + top2_mot * 0.45f, top1_mot, 100.0f);
+				snprintf(out->zone_label, sizeof(out->zone_label),
+					 "LOCAL (%d/%d APs)", mon_active, actual_mon);
+			} else if (actual_mon >= 2 && mon_active == 1) {
+				fused = top1_mot * 0.85f;
+				snprintf(out->zone_label, sizeof(out->zone_label),
+					 "SECTOR (1/%d APs)", actual_mon);
+			} else if (mon_active >= 1) {
+				snprintf(out->zone_label, sizeof(out->zone_label), "ACTIVE (1/1 AP)");
+			} else {
+				fused = (actual_mon >= 2) ? (top1_mot * 0.65f) : top1_mot;
+				snprintf(out->zone_label, sizeof(out->zone_label),
+					 "QUIET (%d AP%s)", actual_mon, actual_mon == 1 ? "" : "s");
+			}
+			out->motion_score = clamp_f(fused, 0.0f, 100.0f);
+			out->motion_raw = top1_raw;
+			if (out->motion_score >= 65.0f)
+				out->state = RADAR_STATE_ACTIVE;
+			else if (out->motion_score >= 30.0f)
+				out->state = RADAR_STATE_MOTION;
+			else if (out->motion_score >= 12.0f)
+				out->state = RADAR_STATE_MICRO;
+			else
+				out->state = RADAR_STATE_STILL;
+			if (hottest) {
+				out->peak_doppler_hz = hottest->peak_doppler_hz;
+				out->peak_vel_ms = hottest->peak_vel_ms;
+			}
+			out->breath_bpm = 0.0f;
+			out->breath_conf = 0.0f;
+			out->heart_bpm = 0.0f;
+			out->heart_conf = 0.0f;
+		}
 	}
 
 	if (d->hist_n < RADAR_HIST_LEN) {
@@ -1241,18 +1467,21 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		dst->phase_deg = s->phase_deg;
 		dst->coherence = s->coherence;
 		dst->age_s = now_s - s->last_s;
+		dst->monitored = was_monitored_id(d, s->id);
 	}
-	/* Sort descending by condo quality (beacon + SNR + coherence + fps) and export top RADAR_MAX_SOURCES. */
+	/* Sort monitored APs to top, then descending by condo quality (beacon + SNR + coherence + fps). */
 	for (int i = 1; i < ns; i++) {
 		struct radar_source_info tmp = all_srcs[i];
 		int bcn_t = (tmp.have_ta && !strstr(tmp.label, " D"));
-		double rk_t = clamp_d(tmp.snr_db - 8.0, 0, 18) * 3.0 + tmp.coherence * 25.0 +
+		double rk_t = (tmp.monitored ? 500.0 : 0.0) +
+			      clamp_d(tmp.snr_db - 8.0, 0, 18) * 3.0 + tmp.coherence * 25.0 +
 			      fmin(tmp.fps, 40.0) * 0.9 + (bcn_t ? 35.0 : (tmp.have_ta ? 10.0 : -25.0));
 		int j = i - 1;
 
 		while (j >= 0) {
 			int bcn_j = (all_srcs[j].have_ta && !strstr(all_srcs[j].label, " D"));
-			double rk_j = clamp_d(all_srcs[j].snr_db - 8.0, 0, 18) * 3.0 +
+			double rk_j = (all_srcs[j].monitored ? 500.0 : 0.0) +
+				      clamp_d(all_srcs[j].snr_db - 8.0, 0, 18) * 3.0 +
 				      all_srcs[j].coherence * 25.0 + fmin(all_srcs[j].fps, 40.0) * 0.9 +
 				      (bcn_j ? 35.0 : (all_srcs[j].have_ta ? 10.0 : -25.0));
 

@@ -39,7 +39,8 @@ settings() {
 arguments() {
 	settings
 	printf '%s\n' --device "$DEV" --listen "$listen" --port "${RADAR_PORT:-57023}" \
-		--band "${RADAR_BAND:-5g}" --channel "${RADAR_CHANNEL:-36}"
+		--band "${RADAR_BAND:-5g}" --channel "${RADAR_CHANNEL:-36}" \
+		--mode "${RADAR_MODE:-detail}"
 	if [ "${RADAR_DUAL_RX:-1}" = 0 ]; then
 		printf '%s\n' --single-rx
 	else

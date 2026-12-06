@@ -304,13 +304,15 @@ Config keys (`esb.conf`): `ESB_ENABLE=0`, `ESB_PORT=57014`, `ESB_PCAP_UNIX=/tmp/
 
 - **40 Msps Dual-RX Capture & 802.11 L-LTF CSI Extraction (`radar_csi.c`):** Captures coherent 2-path (`RX0`/`RX1`) 40 Msps IQ on any 2.4 GHz (ch 1–14), 5 GHz (ch 32–177), or 6 GHz (ch 1–233) Wi-Fi channel, decimates to 20 Msps via a NEON 15-tap half-band FIR, runs Schmidl-Cox L-STF detection + matched-filter L-LTF extraction across all 52 subcarriers (`k = -26..-1, +1..+26`), decodes L-SIG + legacy MAC transmitter addresses (TA), and separates fixed-steering Beacons from data/MU-MIMO frames.
 - **Coherent CSI Ratio, Irregular-Time NUFFT & Hampel Filtering (`radar_doppler.c`):** Cancels common TX/RX LO phase and timing jitter via `H1 * conj(H0) / (|H0|^2 + reg)`, runs a direct irregular-time complex DFT (NUFFT) over exact packet timestamps with Hampel outlier rejection and SNR-aware adaptive floor tracking to classify `STILL`, `MICRO`, `MOTION`, and `ACTIVE` states with signed radial Doppler velocity (`Hz` and `m/s`).
-- **Quiet-Room PC1 Vitals:** Extracts the 1st principal component across all 104 real+imag CSI dimensions over a 16 s window to estimate resting respiration (`5.4–34.8 BPM` with a 5 s breath-hold gate) and resting heart rate (`48–118 BPM` high-pass `>0.75 Hz` PC1 under clean `STILL` high-SNR lock).
+- **Sensing Modes (`--mode detail|range`, `RADAR_MODE`):**
+  - **Detail (`detail`, default):** Locks onto the best local fixed-steering AP for close micro-motion sensing plus 104-dim PC1 vitals — resting respiration (`5.4–34.8 BPM` over a 16 s window with a 5 s breath-hold gate) and resting heart rate (`48–118 BPM` high-pass `>0.75 Hz` PC1 under clean `STILL` high-SNR lock).
+  - **Range (`range`):** Automatically selects up to 6 spatially diverse physical AP Beacons (deduplicating co-located multi-SSID VAPs), runs coarse broad-area motion tracking with coincidence fusion (`QUIET`, `SECTOR`, `LOCAL (k/N APs)`), aligns the Doppler spectrogram to the hottest active corridor, and renders a live multi-AP spatial phase map in the WebUI (with `Channel / Mode` and `Coverage` metrics on the Hub card).
 
 ### HTTP/SSE Endpoints & Configuration (`/etc/w1700k/radar.conf`)
 
-- `GET /` — Embedded signed Micro-Doppler Spectrogram, waterfall, motion timeline, 52-subcarrier CSI plot, vitals cards, and clickable illuminator table SPA.
-- `GET /api/status`, `GET /events` (10 Hz SSE), `POST /api/control` (live `band`, `channel`, `doppler_span_hz`, `csi_mode`, `sensitivity`, `target_source_id`, `gain_auto`/`lna`/`lpf`, `reset`).
-- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN=""`, `RADAR_PORT=57023`, `RADAR_BAND=5g`, `RADAR_CHANNEL=36`, `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA=""`.
+- `GET /` — Embedded signed Micro-Doppler Spectrogram, waterfall, motion timeline, Detail/Range mode switcher, 52-subcarrier CSI / multi-AP spatial phase map, vitals cards, and clickable illuminator table SPA.
+- `GET /api/status`, `GET /events` (10 Hz SSE), `POST /api/control` (live `band`, `channel`, `sense_mode`, `doppler_span_hz`, `csi_mode`, `sensitivity`, `target_source_id`, `gain_auto`/`lna`/`lpf`, `reset`).
+- Config keys (`radar.conf`): `RADAR_ENABLE=0`, `RADAR_LISTEN=""`, `RADAR_PORT=57023`, `RADAR_BAND=5g`, `RADAR_CHANNEL=36`, `RADAR_MODE=detail`, `RADAR_DUAL_RX=1`, `RADAR_DOPPLER_SPAN=25`, `RADAR_SENSITIVITY=1.0`, `RADAR_GAIN=auto`, `RADAR_EXTRA=""`.
 
 ---
 

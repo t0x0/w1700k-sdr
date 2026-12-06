@@ -487,6 +487,7 @@ static int start_dsp_thread(struct app_ctx *app)
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 1u << 20);
 	atomic_store(&app->dsp_stop, 0);
+	atomic_store_explicit(&app->csi_reset_req, 0, memory_order_relaxed);
 	int rc = pthread_create(&app->dsp_thr, &attr, dsp_thread_main, app);
 
 	pthread_attr_destroy(&attr);
@@ -520,7 +521,9 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	cfg = app->cfg;
 	st = app->stats;
 	memcpy(state_s, app->state_str, sizeof(state_s));
+	state_s[sizeof(state_s) - 1] = '\0';
 	memcpy(err_s, app->error_str, sizeof(err_s));
+	err_s[sizeof(err_s) - 1] = '\0';
 	pthread_mutex_unlock(&app->lock);
 
 	char *fjson = malloc(16384);
@@ -548,7 +551,7 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 	int n = snprintf(buf, cap,
 			 "{\"state\":\"%.31s\",\"error\":\"%s\",\"clients\":%d,"
 			 "\"config\":{\"band\":%d,\"channel\":%d,\"freq_mhz\":%.1f,"
-			 "\"dual_rx\":%s,\"csi_mode\":%d,\"doppler_span_hz\":%.1f,"
+			 "\"dual_rx\":%s,\"csi_mode\":%d,\"sense_mode\":%d,\"doppler_span_hz\":%.1f,"
 			 "\"sensitivity\":%.2f,\"gain_auto\":%s,\"lna\":%d,\"lpf\":%d,"
 			 "\"target_source_id\":%d},"
 			 "\"stats\":{\"slices\":%llu,\"slices_lost\":%llu,\"triggers\":%llu,"
@@ -557,7 +560,7 @@ static int http_on_status(void *ctx, char *buf, size_t cap)
 			 "\"frame\":%s}\n",
 			 state_s, err_esc, radar_http_client_count(app->http),
 			 cfg.band, cfg.channel, cfg.freq_mhz,
-			 cfg.dual_rx ? "true" : "false", cfg.csi_mode,
+			 cfg.dual_rx ? "true" : "false", cfg.csi_mode, cfg.sense_mode,
 			 (double)cfg.doppler_span_hz, (double)cfg.sensitivity,
 			 cfg.gain_auto ? "true" : "false", cfg.lna, cfg.lpf, cfg.target_source_id,
 			 (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
@@ -664,6 +667,8 @@ static int http_on_control(void *ctx, const char *body, char *err, size_t err_ca
 
 	if (json_get_int(body, "csi_mode", &iv) && iv >= 0 && iv <= 2)
 		nc.csi_mode = iv;
+	if (json_get_int(body, "sense_mode", &iv) && (iv == RADAR_MODE_DETAIL || iv == RADAR_MODE_RANGE))
+		nc.sense_mode = iv;
 	if (json_get_double(body, "doppler_span_hz", &dv) && dv >= 5.0 && dv <= 100.0)
 		nc.doppler_span_hz = (float)dv;
 	if (json_get_double(body, "sensitivity", &dv) && dv >= 0.25 && dv <= 4.0)
@@ -760,8 +765,15 @@ static int run_demo(struct app_ctx *app)
 	pthread_mutex_unlock(&app->lock);
 
 	double t0 = mono_s();
-	double next_pkt = 0.0, next_frame = 0.0;
-	uint8_t fake_mac[6] = { 0x02, 0x00, 0x00, 0x17, 0x00, 0x01 };
+	double next_pkt = 0.0, next_aux = 0.0, next_frame = 0.0;
+	const uint8_t fake_mac[6] = { 0x02, 0x00, 0x00, 0x17, 0x00, 0x01 };
+	const uint8_t aux_mac[2][6] = {
+		{ 0x02, 0x00, 0x00, 0x17, 0x00, 0x02 },
+		{ 0x02, 0x00, 0x00, 0x17, 0x00, 0x03 },
+	};
+	const float aux_snr[2] = { 21.0f, 18.0f };
+	const float aux_cfo[2] = { -4200.0f, 6800.0f };
+	const double aux_ph[2] = { 2.1, -1.6 };
 
 	while (!g_stop) {
 		double t = mono_s() - t0;
@@ -773,6 +785,8 @@ static int run_demo(struct app_ctx *app)
 			obs.t_s = next_pkt;
 			memcpy(obs.ta, fake_mac, 6);
 			obs.have_ta = 1;
+			obs.fc_type = 0;
+			obs.fc_subtype = 8;	/* Beacon */
 			obs.snr_db = 24.0f;
 			obs.rssi0_dbfs = -32.0f;
 			obs.rssi1_dbfs = -34.0f;
@@ -810,6 +824,45 @@ static int run_demo(struct app_ctx *app)
 			}
 			radar_doppler_push(app->dopp, &obs);
 			next_pkt += 0.010;	/* 100 Hz synthetic packet stream */
+		}
+		while (next_aux <= t) {
+			double cyc = fmod(next_aux, 18.0);
+
+			for (int a = 0; a < 2; a++) {
+				struct radar_csi_obs obs;
+
+				memset(&obs, 0, sizeof(obs));
+				obs.t_s = next_aux + 0.003 * (double)(a + 1);
+				memcpy(obs.ta, aux_mac[a], 6);
+				obs.have_ta = 1;
+				obs.fc_type = 0;
+				obs.fc_subtype = 8;	/* Beacon */
+				obs.snr_db = aux_snr[a];
+				obs.rssi0_dbfs = -38.0f - 4.0f * (float)a;
+				obs.rssi1_dbfs = -40.0f - 4.0f * (float)a;
+				obs.cfo_hz = aux_cfo[a];
+				obs.dual_rx = 1;
+				double phi_lo = fmod((next_aux + (double)(a + 1)) * 91.3, 6.2831853);
+				radar_cf lo_rot = (float)cos(phi_lo) + I * (float)sin(phi_lo);
+
+				for (int k = 0; k < RADAR_SUBCARRIERS; k++) {
+					double fk = (double)(k - 26) * 0.06;
+					radar_cf h0 = ((float)cos(fk) + I * (float)sin(fk)) * lo_rot;
+					radar_cf dyn = 0;
+
+					if (a == 0 && cyc >= 6.0 && cyc < 12.0) {
+						double ph = 2.0 * M_PI * 3.5 * next_aux + fk * 0.3;
+
+						dyn = 0.35f * ((float)cos(ph) + I * (float)sin(ph));
+					}
+					radar_cf h1 = (0.85f * ((float)cos(fk + aux_ph[a]) + I * (float)sin(fk + aux_ph[a])) + dyn) * lo_rot;
+
+					obs.h0[k] = h0 * 1000.0f;
+					obs.h1[k] = h1 * 1000.0f;
+				}
+				radar_doppler_push(app->dopp, &obs);
+			}
+			next_aux += 0.100;	/* ~10 Hz auxiliary Beacons for Range spatial map */
 		}
 		if (t >= next_frame) {
 			struct radar_frame f;
@@ -1178,7 +1231,10 @@ static int parse_args(int argc, char **argv, struct options *o)
 		} else if (!strcmp(a, "--listen") && v) {
 			o->listen = v; i++;
 		} else if (!strcmp(a, "--port") && v) {
-			o->port = atoi(v); i++;
+			int p = atoi(v);
+
+			if (p < 0 || p > 65535) { say("invalid --port: %s", v); return -1; }
+			o->port = p; i++;
 		} else if (!strcmp(a, "--band") && v) {
 			if (!strcmp(v, "2g4") || !strcmp(v, "0")) o->cfg.band = 0;
 			else if (!strcmp(v, "5g") || !strcmp(v, "1")) o->cfg.band = 1;
@@ -1194,19 +1250,34 @@ static int parse_args(int argc, char **argv, struct options *o)
 		} else if (!strcmp(a, "--single-rx")) {
 			o->cfg.dual_rx = 0;
 		} else if (!strcmp(a, "--doppler-span") && v) {
-			o->cfg.doppler_span_hz = (float)atof(v); i++;
+			double sp = atof(v);
+
+			if (!isfinite(sp) || sp < 5.0 || sp > 100.0) { say("invalid --doppler-span: %s", v); return -1; }
+			o->cfg.doppler_span_hz = (float)sp; i++;
 		} else if (!strcmp(a, "--sensitivity") && v) {
-			o->cfg.sensitivity = (float)atof(v); i++;
+			double sens = atof(v);
+
+			if (!isfinite(sens) || sens < 0.25 || sens > 4.0) { say("invalid --sensitivity: %s", v); return -1; }
+			o->cfg.sensitivity = (float)sens; i++;
+		} else if (!strcmp(a, "--mode") && v) {
+			if (!strcmp(v, "detail") || !strcmp(v, "0")) o->cfg.sense_mode = RADAR_MODE_DETAIL;
+			else if (!strcmp(v, "range") || !strcmp(v, "1")) o->cfg.sense_mode = RADAR_MODE_RANGE;
+			else { say("invalid --mode: %s (expected detail or range)", v); return -1; }
+			i++;
 		} else if (!strcmp(a, "--gain") && v) {
 			if (!strcmp(v, "auto")) {
 				o->cfg.gain_auto = 1;
 			} else {
-				int lna = 3, lpf = 9;
+				int lna = -1, lpf = -1, used = 0;
 
-				if (sscanf(v, "%d,%d", &lna, &lpf) == 2) {
+				if (sscanf(v, "%d,%d%n", &lna, &lpf, &used) == 2 && v[used] == '\0' &&
+				    lna >= 0 && lna <= 4 && lpf >= 0 && lpf <= 9) {
 					o->cfg.gain_auto = 0;
 					o->cfg.lna = lna;
 					o->cfg.lpf = lpf;
+				} else {
+					say("invalid --gain: %s (expected auto or LNA,LPF in 0..4,0..9)", v);
+					return -1;
 				}
 			}
 			i++;
@@ -1227,9 +1298,11 @@ static int parse_args(int argc, char **argv, struct options *o)
 		} else if (!strcmp(a, "--demo")) {
 			o->demo = 1;
 		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-			printf("usage: w1700k-radard [--listen ADDR] [--port 57023] [--band 2g4|5g|6g] "
-			       "[--channel CH] [--dual-rx|--single-rx] [--doppler-span 25] "
-			       "[--gain auto|LNA,LPF] [--pump-cpu 1] [--replay FILE [--replay-dual]] [--demo]\n");
+			printf("usage: w1700k-radard [--device DEV] [--listen ADDR] [--port 57023] "
+			       "[--band 2g4|5g|6g] [--channel CH] [--mode detail|range] "
+			       "[--dual-rx|--single-rx] [--doppler-span 25] [--sensitivity 1.0] "
+			       "[--gain auto|LNA,LPF] [--pump-cpu 1] [--status FILE] [--state FILE] "
+			       "[--replay FILE [--replay-dual]] [--demo]\n");
 			exit(0);
 		} else {
 			say("unknown option: %s", a);

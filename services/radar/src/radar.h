@@ -27,7 +27,13 @@ typedef float complex radar_cf;
 #define RADAR_SUBCARRIERS       52		/* L-LTF active tones: k = -26..-1, +1..+26 */
 #define RADAR_DOPPLER_BINS      128		/* Signed STFT bins: -fs_slow/2 .. +fs_slow/2 */
 #define RADAR_HIST_LEN          120		/* ~12 s motion score history at 10 Hz */
-#define RADAR_MAX_SOURCES       24		/* Tracked APs / transmitters */
+#define RADAR_MAX_SOURCES       24		/* Tracked APs / transmitters exported */
+#define RADAR_MAX_MONITORED     6		/* Max spatially diverse APs tracked simultaneously in Range mode */
+
+enum radar_sense_mode {
+	RADAR_MODE_DETAIL = 0,	/* Single best local AP: micro-motion, breathing & heart rate */
+	RADAR_MODE_RANGE  = 1,	/* Multi-AP spatial diversity: coarse broad-area & coincidence sensing */
+};
 
 enum radar_motion_state {
 	RADAR_STATE_STILL  = 0,
@@ -81,6 +87,7 @@ struct radar_source_info {
 	float phase_deg;
 	float coherence;
 	double age_s;
+	int monitored;			/* 1 if included in auto-selected spatial diversity set */
 };
 
 /* Real-time telemetry frame broadcast over SSE (~10 Hz) and exposed via /api/status. */
@@ -92,6 +99,7 @@ struct radar_frame {
 	double freq_mhz;		/* Center LO frequency in MHz */
 	int dual_rx;
 	int csi_mode;			/* Actual mode used: 1=ratio, 2=amp */
+	int sense_mode;			/* enum radar_sense_mode: 0=Detail, 1=Range */
 	float doppler_span_hz;		/* Half-span (+-Hz, e.g. 25, 50, 100) */
 	float max_vel_ms;		/* Velocity corresponding to +doppler_span_hz */
 
@@ -102,9 +110,12 @@ struct radar_frame {
 	float source_snr_db;
 	float source_rssi_dbfs;
 
-	float motion_score;		/* 0..100 smoothed */
+	float motion_score;		/* 0..100 smoothed (active AP in Detail, fused in Range) */
 	float motion_raw;		/* Unsmoothed dynamic ratio */
 	int state;			/* enum radar_motion_state */
+	int monitored_count;		/* Number of spatially diverse APs monitored (1..6) */
+	int monitored_active;		/* How many monitored APs are currently >= MICRO */
+	char zone_label[40];		/* "QUIET", "SECTOR", "LOCAL (2/4 APs)", etc. */
 	float peak_doppler_hz;		/* Signed dominant Doppler Hz */
 	float peak_vel_ms;		/* Signed radial velocity m/s */
 	float breath_bpm;		/* Estimated breathing rate (5..35 BPM, 0 if none) */
@@ -131,6 +142,7 @@ struct radar_config {
 	double freq_mhz;		/* Derived from (band, channel) */
 	int dual_rx;			/* 1=dual-RX coherent (default), 0=single-RX */
 	int csi_mode;			/* enum radar_csi_mode */
+	int sense_mode;			/* enum radar_sense_mode (0=detail, 1=range) */
 	float doppler_span_hz;		/* 10, 25, 50, or 100 Hz (fs_slow = 2*span) */
 	float sensitivity;		/* Motion sensitivity multiplier (0.25..4.0, default 1.0) */
 	int gain_auto;			/* 1=auto-gain, 0=manual lna/lpf */

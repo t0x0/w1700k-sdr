@@ -362,17 +362,41 @@ class RadarTests(unittest.TestCase):
             with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
                 st3 = json.loads(r.read().decode())
                 self.assertEqual(st3['config']['channel'], 6)
-            # SSE stream delivers framed JSON updates and cleans up client count on disconnect
+            # Oversized POST body must be rejected with HTTP 413 instead of truncating
+            huge = urllib.request.Request(
+                url + '/api/control',
+                data=(b'{"pad":"' + b'x' * 5000 + b'"}'),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx413:
+                urllib.request.urlopen(huge, timeout=2)
+            self.assertEqual(ctx413.exception.code, 413)
+            # Switch to Range mode and verify SSE /events delivers range frames with multi-AP demo
+            req_rng = urllib.request.Request(
+                url + '/api/control',
+                data=json.dumps({'sense_mode': 1}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req_rng, timeout=2) as r:
+                self.assertEqual(json.loads(r.read().decode())['config']['sense_mode'], 1)
+            # SSE stream delivers framed JSON updates in Range mode and cleans up client count on disconnect
             got_frame = None
             with urllib.request.urlopen(url + '/events', timeout=4) as r:
                 deadline = time.monotonic() + 4.0
                 while time.monotonic() < deadline:
                     line = r.readline().decode(errors='replace').strip()
                     if line.startswith('data: '):
-                        got_frame = json.loads(line[6:])
-                        break
-            self.assertIsNotNone(got_frame)
+                        fr = json.loads(line[6:])
+                        if fr.get('sense_mode') == 'range':
+                            got_frame = fr
+                            break
+            self.assertIsNotNone(got_frame, 'no SSE range frame received from /events')
             self.assertIn('seq', got_frame)
+            self.assertEqual(got_frame['breath_bpm'], 0.0)
+            self.assertEqual(got_frame['heart_bpm'], 0.0)
+            self.assertGreaterEqual(got_frame['monitored_count'], 1)
             for _ in range(30):
                 with urllib.request.urlopen(url + '/api/status', timeout=2) as r:
                     st4 = json.loads(r.read().decode())
@@ -385,13 +409,27 @@ class RadarTests(unittest.TestCase):
             rc = proc.wait(timeout=5)
         self.assertEqual(rc, 0)
 
-    def test_cli_rejects_invalid_channel_for_band(self):
+    def test_radar_script_args_and_cli_validation(self):
+        script = ROOT / 'platform' / 'rootfs' / 'overlay' / 'usr' / 'sbin' / 'w1700k-radar'
+        with tempfile.TemporaryDirectory() as td:
+            conf = Path(td) / 'radar.conf'
+            net = Path(td) / 'network.conf'
+            conf.write_text('RADAR_BAND=5g\nRADAR_CHANNEL=36\nRADAR_MODE=range\n')
+            net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
+            env = os.environ.copy()
+            env['W1700K_RADAR_CONF'] = str(conf)
+            env['W1700K_NETWORK_CONF'] = str(net)
+            out = subprocess.check_output(['sh', str(script), 'args'], text=True, env=env).splitlines()
+            self.assertIn('--mode', out)
+            self.assertEqual(out[out.index('--mode') + 1], 'range')
         res = subprocess.run(
             [str(BIN), '--band', '2g4', '--channel', '149', '--demo'],
             capture_output=True, text=True, timeout=5,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('invalid --channel', res.stderr)
+        help_out = subprocess.check_output([str(BIN), '--help'], text=True, timeout=5)
+        self.assertIn('--mode', help_out)
 
 
 if __name__ == '__main__':

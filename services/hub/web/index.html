@@ -272,18 +272,21 @@ function serviceMetrics(s, radio) {
     const cfg = st.config || {};
     const fr = st.frame || {};
     const bandName = cfg.band === 1 ? '5G' : (cfg.band === 2 ? '6G' : '2.4G');
-    const rfStr = bandName + ' Ch ' + (cfg.channel ?? '—') + (cfg.dual_rx ? ' · Dual-RX' : ' · 1-RX');
+    const modeName = (cfg.sense_mode === 1 || fr.sense_mode === 'range') ? 'Range' : 'Detail';
+    const rfStr = bandName + ' Ch ' + (cfg.channel ?? '—') + ' · ' + modeName;
     const motStr = (fr.state || 'STILL') + ' (' + ((fr.motion_score ?? 0).toFixed(0)) + ')';
-    const tgtStr = (fr.source_fps ? fr.source_fps.toFixed(1) + ' fps' : '0 fps') +
-      (fr.source_snr_db ? ' · ' + fr.source_snr_db.toFixed(0) + ' dB' : '') +
-      (fr.coherence ? ' · coh ' + fr.coherence.toFixed(2) : '');
+    const tgtStr = modeName === 'Range'
+      ? ((fr.monitored_active ?? 0) + '/' + (fr.monitored_count ?? 0) + ' APs · ' + (fr.zone_label || 'QUIET'))
+      : ((fr.source_fps ? fr.source_fps.toFixed(1) + ' fps' : '0 fps') +
+         (fr.source_snr_db ? ' · ' + fr.source_snr_db.toFixed(0) + ' dB' : '') +
+         (fr.breath_bpm > 0 ? ' · ' + fr.breath_bpm.toFixed(0) + ' BPM' : ''));
     const velStr = fr.peak_vel_ms && Math.abs(fr.peak_vel_ms) > 0.02
       ? (fr.peak_vel_ms > 0 ? '+' : '') + fr.peak_vel_ms.toFixed(2) + ' m/s'
       : '0.00 m/s';
     return [
-      ['Channel / RX', rfStr],
+      ['Channel / Mode', rfStr],
       ['Motion', motStr],
-      ['Illuminator', tgtStr],
+      [modeName === 'Range' ? 'Coverage' : 'Illuminator', tgtStr],
       ['Peak / Clients', velStr + ' · ' + (st.clients ?? 0)],
     ];
   }

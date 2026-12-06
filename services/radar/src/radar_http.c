@@ -129,7 +129,7 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			 "\"motion_score\":%.1f,\"motion_raw\":%.4f,\"state\":\"%s\","
 			 "\"monitored_count\":%d,\"monitored_active\":%d,\"zone_label\":\"%s\","
 			 "\"peak_doppler_hz\":%.2f,\"peak_vel_ms\":%.3f,"
-			 "\"breath_bpm\":%.1f,\"breath_conf\":%.2f,"
+			 "\"breath_bpm\":%.1f,\"breath_conf\":%.2f,\"breath_wave\":%.3f,"
 			 "\"heart_bpm\":%.1f,\"heart_conf\":%.2f,"
 			 "\"phase_deg\":%.1f,\"coherence\":%.3f,\"doppler_db\":[",
 			 (unsigned long long)f->seq, (unsigned long long)f->wall_ms,
@@ -144,6 +144,7 @@ int radar_format_frame_json(const struct radar_frame *f, char *buf, size_t cap)
 			 f->monitored_count, f->monitored_active, zone_esc,
 			 safe_f((double)f->peak_doppler_hz), safe_f((double)f->peak_vel_ms),
 			 safe_f((double)f->breath_bpm), safe_f((double)f->breath_conf),
+			 safe_f((double)f->breath_wave),
 			 safe_f((double)f->heart_bpm), safe_f((double)f->heart_conf),
 			 safe_f((double)f->phase_deg), safe_f((double)f->coherence));
 	if (n < 0 || (size_t)n >= cap)

@@ -120,6 +120,7 @@ struct radar_frame {
 	float peak_vel_ms;		/* Signed radial velocity m/s */
 	float breath_bpm;		/* Estimated breathing rate (5..35 BPM, 0 if none) */
 	float breath_conf;		/* 0..1 confidence */
+	float breath_wave;		/* Sign-stabilized PC1 respiration displacement (-1..+1) */
 	float heart_bpm;		/* Estimated resting heart rate (48..118 BPM, 0 if none) */
 	float heart_conf;		/* 0..1 confidence */
 	float phase_deg;		/* Mean RX1-RX0 differential phase (-180..+180 deg) */

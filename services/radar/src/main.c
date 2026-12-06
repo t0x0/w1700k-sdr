@@ -918,8 +918,17 @@ static int run_replay(struct app_ctx *app)
 		return 1;
 	}
 
-	radar_cf buf0[2048], buf1[2048];
-	float raw[2048 * 4];
+	radar_cf *buf0 = malloc(2048 * sizeof(*buf0));
+	radar_cf *buf1 = malloc(2048 * sizeof(*buf1));
+	float *raw = malloc(2048 * 4 * sizeof(*raw));
+	if (!buf0 || !buf1 || !raw) {
+		free(buf0);
+		free(buf1);
+		free(raw);
+		radar_csi_free(csi);
+		fclose(fp);
+		return 1;
+	}
 	int64_t total_samp = 0;
 	double next_eval = 0.5;
 	struct radar_frame f;
@@ -950,6 +959,9 @@ static int run_replay(struct app_ctx *app)
 			next_eval = t_now + 0.1;
 		}
 	}
+	free(buf0);
+	free(buf1);
+	free(raw);
 	fclose(fp);
 	double t_end = (double)total_samp / RADAR_OFDM_FS_HZ;
 

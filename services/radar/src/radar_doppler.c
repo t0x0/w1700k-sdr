@@ -77,6 +77,9 @@ struct radar_source {
 	float peak_vel_ms;
 	float breath_bpm;
 	float breath_conf;
+	float breath_wave;		/* Sign-stabilized PC1 respiration displacement (-1..+1) */
+	float breath_pc1_prev[VITALS_DIM];
+	int have_breath_pc1;
 	float heart_bpm;
 	float heart_conf;
 	float last_fps;
@@ -90,6 +93,7 @@ struct radar_doppler {
 	struct radar_config cfg;
 	struct radar_source srcs[SRC_TABLE_CAP];
 	struct radar_source work_set[RADAR_MAX_MONITORED];	/* Lock-free snapshots for NUFFT */
+	struct radar_source_info all_srcs_buf[SRC_TABLE_CAP];	/* Scratch for export sorting */
 	float work_dopp[RADAR_MAX_MONITORED][RADAR_DOPPLER_BINS];
 	int last_mon_ids[RADAR_MAX_MONITORED];
 	int last_mon_n;
@@ -490,6 +494,7 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		s->peak_vel_ms = 0.0f;
 		s->breath_bpm = 0.0f;
 		s->breath_conf = 0.0f;
+		s->breath_wave *= 0.80f;
 		s->heart_bpm = 0.0f;
 		s->heart_conf = 0.0f;
 		if (want_spectrum && dopp_db_out) {
@@ -514,6 +519,7 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		s->peak_vel_ms = 0.0f;
 		s->breath_bpm = 0.0f;
 		s->breath_conf = 0.0f;
+		s->breath_wave *= 0.80f;
 		s->heart_bpm = 0.0f;
 		s->heart_conf = 0.0f;
 		if (want_spectrum && dopp_db_out) {
@@ -892,12 +898,44 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 				/* 5a. Respiration via PC1 + 5-second breath-hold gate. */
 				power_iter_pc1(R, bw, bm, VITALS_DIM, v_pc, proj);
 
+				/* Sign-stabilize PC1 eigenvector across frames so breath_wave never flips. */
+				if (s->have_breath_pc1) {
+					float dot = 0.0f;
+
+					for (int d0 = 0; d0 < VITALS_DIM; d0++)
+						dot += v_pc[d0] * s->breath_pc1_prev[d0];
+					if (dot < 0.0f) {
+						for (int d0 = 0; d0 < VITALS_DIM; d0++)
+							v_pc[d0] = -v_pc[d0];
+						for (int m = 0; m < bm; m++)
+							proj[m] = -proj[m];
+					}
+				}
+				memcpy(s->breath_pc1_prev, v_pc, sizeof(s->breath_pc1_prev));
+				s->have_breath_pc1 = 1;
+
 				double e_all = 0.0, e_rec = 0.0;
 				int n_rec = 0;
 
 				for (int m = 0; m < bm; m++)
 					e_all += (double)proj[m] * (double)proj[m];
 				double rms_all = sqrt(e_all / (double)bm + 1e-12);
+
+				/* Smoothed recent instantaneous chest-displacement sample (~0.35 s tail). */
+				double tail_sum = 0.0;
+				int tail_n = 0;
+
+				for (int m = bm - 1; m >= 0; m--) {
+					if (bt1 - ts[m] > 0.35 && tail_n >= 1)
+						break;
+					tail_sum += (double)proj[m];
+					tail_n++;
+				}
+				float raw_bw = (tail_n > 0 && rms_all > 1e-6)
+					       ? clamp_f((float)(tail_sum / (double)tail_n) / (float)(rms_all * 2.2),
+							 -1.0f, 1.0f)
+					       : 0.0f;
+				s->breath_wave += (raw_bw - s->breath_wave) * 0.45f;
 				double m_rec = 0.0;
 
 				for (int m = 0; m < bm; m++) {
@@ -1072,6 +1110,27 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 				s->breath_bpm = 0.0f;
 				s->breath_conf = 0.0f;
 			}
+			if (s->state <= RADAR_STATE_MICRO) {
+				/* Gentle warmup slow-variation sample from recent subcarrier CSI delta. */
+				double dsum = 0.0;
+				int tn = 0;
+
+				for (int m = M - 1; m >= 0 && tn < 4; m--, tn++) {
+					const struct csi_sample *sm = &s->ring[idxs[m]];
+
+					for (int sc = 0; sc < RADAR_SUBCARRIERS; sc++)
+						dsum += (double)(crealf(sm->z[sc]) - mean_r[sc]) +
+							(double)(cimagf(sm->z[sc]) - mean_i[sc]);
+				}
+				double scale = sqrt(tot_dyn_pwr / (double)RADAR_SUBCARRIERS + 1e-6) * 2.5;
+				float w_est = (tn > 0 && scale > 1e-6)
+					      ? clamp_f((float)(dsum / ((double)tn * (double)RADAR_SUBCARRIERS * scale)),
+							-1.0f, 1.0f)
+					      : 0.0f;
+				s->breath_wave += (w_est - s->breath_wave) * 0.35f;
+			} else {
+				s->breath_wave *= 0.70f;
+			}
 			s->heart_conf *= 0.65f;
 			if (s->heart_conf < 0.08f) {
 				s->heart_bpm = 0.0f;
@@ -1080,6 +1139,8 @@ static void analyze_source(struct radar_doppler *d, const struct radar_config *c
 		} else {
 			s->breath_bpm = 0.0f;
 			s->breath_conf = 0.0f;
+			s->breath_wave = 0.0f;
+			s->have_breath_pc1 = 0;
 			s->heart_bpm = 0.0f;
 			s->heart_conf = 0.0f;
 		}
@@ -1334,6 +1395,9 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 		dst->peak_vel_ms = w->peak_vel_ms;
 		dst->breath_bpm = w->breath_bpm;
 		dst->breath_conf = w->breath_conf;
+		dst->breath_wave = w->breath_wave;
+		memcpy(dst->breath_pc1_prev, w->breath_pc1_prev, sizeof(dst->breath_pc1_prev));
+		dst->have_breath_pc1 = w->have_breath_pc1;
 		dst->heart_bpm = w->heart_bpm;
 		dst->heart_conf = w->heart_conf;
 		dst->last_fps = w->last_fps;
@@ -1397,6 +1461,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 			out->peak_vel_ms = best->peak_vel_ms;
 			out->breath_bpm = best->breath_bpm;
 			out->breath_conf = best->breath_conf;
+			out->breath_wave = best->breath_wave;
 			out->heart_bpm = best->heart_bpm;
 			out->heart_conf = best->heart_conf;
 			snprintf(out->zone_label, sizeof(out->zone_label),
@@ -1439,6 +1504,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 			}
 			out->breath_bpm = 0.0f;
 			out->breath_conf = 0.0f;
+			out->breath_wave = 0.0f;
 			out->heart_bpm = 0.0f;
 			out->heart_conf = 0.0f;
 		}
@@ -1453,7 +1519,7 @@ void radar_doppler_compute(struct radar_doppler *d, double now_s, struct radar_f
 	out->hist_n = d->hist_n;
 	memcpy(out->motion_hist, d->motion_hist, (size_t)d->hist_n * sizeof(float));
 
-	struct radar_source_info all_srcs[SRC_TABLE_CAP];
+	struct radar_source_info *all_srcs = d->all_srcs_buf;
 	int ns = 0;
 
 	for (int i = 0; i < SRC_TABLE_CAP; i++) {

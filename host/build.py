@@ -52,8 +52,13 @@ def _cxxflags(*own):
             '-pthread', *own, *_warnings()]
 
 
+def _destdir(path):
+    destdir = os.environ.get('DESTDIR', '')
+    return Path(destdir) / path.lstrip('/\\') if destdir else Path(path)
+
+
 def _prefix():
-    return Path(os.environ.get('DESTDIR', '') + os.environ.get('PREFIX', '/usr/local'))
+    return _destdir(os.environ.get('PREFIX', '/usr/local'))
 
 
 # ---- the page, compiled into the spectrum server ---------------------------------------------
@@ -74,9 +79,7 @@ def web_assets(directory):
 
 
 def _write_if_changed(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
+    cbuild.write_if_changed(path, text)
 
 
 # ---- the programs -----------------------------------------------------------------------------
@@ -140,10 +143,11 @@ def soapy_available():
 def soapy_module_dir():
     """Where SoapySDR looks for modules under PREFIX: modules<ABI>, the ABI from its headers."""
     if os.environ.get('MODULE_DIR'):
-        return Path(os.environ.get('DESTDIR', '') + os.environ['MODULE_DIR'])
+        return _destdir(os.environ['MODULE_DIR'])
     include = (_pkg_config('--variable=includedir') or ['/usr/include'])[0]
     try:
-        abi = re.search(r'^#define SOAPY_SDR_ABI_VERSION "(.*)"', (Path(include) / 'SoapySDR/Version.h').read_text(), re.M)
+        abi = re.search(r'^#define SOAPY_SDR_ABI_VERSION "(.*)"',
+                        (Path(include) / 'SoapySDR/Version.h').read_text(encoding='utf-8'), re.M)
     except OSError:
         abi = None
     return _prefix() / f'lib/SoapySDR/modules{abi.group(1) if abi else ""}'
@@ -169,7 +173,7 @@ BUILDERS = {'stream': stream, 'spectrum': spectrum, 'recv': recv, 'soapy': soapy
 
 def clean(names):
     for name in names:
-        shutil.rmtree(HERE / name / 'build', ignore_errors=True)
+        cbuild.rmtree(HERE / name / 'build', ignore_errors=True)
 
 
 def main(argv=None):

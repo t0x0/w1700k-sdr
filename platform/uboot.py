@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
 """Shared steps of the U-Boot builds (loader, dumper, restorer) and of mkimage."""
 from pathlib import Path
-import shutil
 import struct
 
 from buildlib import (BUILD, CROSS_COMPILE, LOGS, MKIMAGE, SRC, apply_patches, build_env,
                       copy_if_changed, jobs, mark_prepared, output, patch_stamp, prepared,
-                      require, run, sources, write_if_changed)
+                      require, rmtree, run, sources, write_if_changed)
 import fetch
 import partitions
 
@@ -54,9 +53,9 @@ def mkimage(src):
     log = LOGS / 'mkimage.log'
     pin = sources()['u-boot']['sha256'] + '\n'
     made_from = out / 'u-boot.pin'
-    if not MKIMAGE.is_file() or not made_from.is_file() or made_from.read_text() != pin:
+    if not MKIMAGE.is_file() or not made_from.is_file() or made_from.read_text(encoding='utf-8') != pin:
         if out.is_dir():
-            shutil.rmtree(out)
+            rmtree(out)
         make = ['make', '-C', src, f'O={out}']
         env = build_env()
         run(make + ['tools-only_defconfig'], env=env, log=log)
@@ -65,7 +64,7 @@ def mkimage(src):
              'TOOLS_KWBIMAGE'], env=env, log=log)
         run(make + ['olddefconfig'], env=env, log=log)
         run(make + [f'-j{jobs()}', 'tools-only'], env=env, log=log)
-        made_from.write_text(pin)
+        made_from.write_text(pin, encoding='utf-8', newline='\n')
     return MKIMAGE
 
 
@@ -136,13 +135,13 @@ def stock_fit(description, node, payload, compression, dtb_path):
     #address-cells = <1>;
     images {{
         {node} {{
-            data = /incbin/("{payload}");
+            data = /incbin/("{Path(payload).as_posix()}");
             type = "kernel"; arch = "arm64"; os = "linux"; compression = "{compression}";
             load = <{ENTRY:#x}>; entry = <{ENTRY:#x}>;
             hash-1 {{ algo = "sha1"; }};
         }};
         fdt {{
-            data = /incbin/("{dtb_path}");
+            data = /incbin/("{Path(dtb_path).as_posix()}");
             type = "flat_dt"; arch = "arm64"; compression = "none";
             load = <{FDT_LOAD:#x}>;
             hash-1 {{ algo = "sha1"; }};

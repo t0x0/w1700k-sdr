@@ -130,8 +130,10 @@ def _ensure_container_image(tool):
     return tag
 
 
-def _container_user_args():
+def _container_user_args(tool=None):
     if hasattr(os, 'getuid') and sys.platform == 'linux':
+        if tool and os.getuid() != 0 and 'podman' in Path(tool).name.lower():
+            return ['--userns=keep-id']
         return ['--user', f'{os.getuid()}:{os.getgid()}']
     return []
 
@@ -143,19 +145,19 @@ def generate_host_key():
             path = Path(temporary) / 'key'
             subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'w1700k',
                             '-f', str(path)], check=True)
-            return dropbear_from_openssh(path.read_text())
+            return dropbear_from_openssh(path.read_text(encoding='utf-8'))
     tool = _container_engine()
     if tool and DOCKERFILE.is_file():
         tag = _ensure_container_image(tool)
         with tempfile.TemporaryDirectory(prefix='w1700k-key-') as temporary:
             result = subprocess.run(
-                [tool, 'run', '--rm', '-v', f'{temporary}:/work/key', *_container_user_args(),
+                [tool, 'run', '--rm', '-v', f'{temporary}:/work/key', *_container_user_args(tool),
                  tag, 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'w1700k',
                  '-f', '/work/key/id_ed25519'],
-                capture_output=True, text=True)
+                capture_output=True, text=True, encoding='utf-8', errors='replace')
             if result.returncode:
                 raise ProvisionError(f'ssh-keygen in {tool} failed: {result.stderr.strip()}')
-            return dropbear_from_openssh((Path(temporary) / 'id_ed25519').read_text())
+            return dropbear_from_openssh((Path(temporary) / 'id_ed25519').read_text(encoding='utf-8'))
     raise ProvisionError('ssh-keygen (OpenSSH) is needed to make the unit host key')
 
 
@@ -226,13 +228,18 @@ def _write(tree, name, data, mode):
         parent.chmod(saved)
 
 
-def _mksquashfs_args(binary):
-    """Options and env for `mksquashfs` (handles 4.6+ -repro-time and 4.5.x SOURCE_DATE_EPOCH)."""
+def _mksquashfs_help(binary):
     key = str(binary)
     if key not in _MKSQUASHFS_HELP:
-        probe = subprocess.run([key, '-help'], capture_output=True, text=True)
+        probe = subprocess.run([key, '-help'], capture_output=True, text=True,
+                               encoding='utf-8', errors='replace')
         _MKSQUASHFS_HELP[key] = (probe.stdout or '') + (probe.stderr or '')
-    help_text = _MKSQUASHFS_HELP[key]
+    return _MKSQUASHFS_HELP[key]
+
+
+def _mksquashfs_args(binary):
+    """Options and env for `mksquashfs` (handles 4.6+ -repro-time and 4.5.x SOURCE_DATE_EPOCH)."""
+    help_text = _mksquashfs_help(binary)
     options = ['-noappend', '-processors', '1', '-b', '128K', '-comp', 'zstd',
                '-Xcompression-level', '22', '-all-root', '-no-progress']
     env = dict(os.environ, TZ='UTC', LC_ALL='C')
@@ -249,16 +256,38 @@ def _mksquashfs_args(binary):
     return options, env
 
 
+def _mksquashfs_supports_zstd(binary):
+    try:
+        return 'zstd' in _mksquashfs_help(binary).lower()
+    except OSError:
+        return False
+
+
+def _is_case_sensitive(directory):
+    """True when `directory` lies on a case-sensitive filesystem."""
+    directory = Path(directory)
+    lower = directory / '.w1700k-case-probe'
+    upper = directory / '.W1700K-CASE-PROBE'
+    try:
+        lower.write_bytes(b'')
+        return not upper.exists()
+    finally:
+        lower.unlink(missing_ok=True)
+
+
 def _find_native_tools(tools):
-    """(unsquashfs, mksquashfs) on a POSIX host: Buildroot's first, then PATH; else None."""
+    """(unsquashfs, mksquashfs) on a POSIX host with zstd support: Buildroot's first, then PATH; else None."""
     if os.name != 'posix':
         # Windows NTFS cannot preserve Linux SquashFS symlinks and POSIX modes.
         return None
+    if sys.platform == 'darwin' and _container_engine() and DOCKERFILE.is_file():
+        # Prefer the Linux container on macOS to avoid case-insensitive APFS collisions.
+        return None
     br_un, br_mk = Path(tools) / 'unsquashfs', Path(tools) / 'mksquashfs'
-    if br_un.is_file() and br_mk.is_file():
+    if br_un.is_file() and br_mk.is_file() and _mksquashfs_supports_zstd(br_mk):
         return br_un, br_mk
     sys_un, sys_mk = shutil.which('unsquashfs'), shutil.which('mksquashfs')
-    if sys_un and sys_mk:
+    if sys_un and sys_mk and _mksquashfs_supports_zstd(sys_mk):
         return Path(sys_un), Path(sys_mk)
     return None
 
@@ -330,12 +359,12 @@ def _build_in_container(unit_directory, files, generic, output, tool):
         for index, (name, (data, mode)) in enumerate(files.items()):
             (staged / str(index)).write_bytes(data)
             manifest.append([name, index, mode])
-        (work / 'manifest.json').write_text(json.dumps(manifest))
-        (work / 'repack.py').write_text(CONTAINER_REPACK_SCRIPT)
+        (work / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8', newline='\n')
+        (work / 'repack.py').write_text(CONTAINER_REPACK_SCRIPT, encoding='utf-8', newline='\n')
         result = subprocess.run(
-            [tool, 'run', '--rm', '-v', f'{work}:/work/prov', *_container_user_args(),
+            [tool, 'run', '--rm', '-v', f'{work}:/work/prov', *_container_user_args(tool),
              tag, 'python3', '/work/prov/repack.py'],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding='utf-8', errors='replace')
         if result.returncode:
             raise ProvisionError(f'rootfs provisioning in {tool} failed: '
                                  f'{(result.stderr or result.stdout).strip()}')
@@ -370,6 +399,11 @@ def build(unit_directory, public_key, dropbear_key, generic=config.ROOTFS,
         raise ProvisionError(f'unsquashfs/mksquashfs not found and no container runtime available; {hint}')
     unsquashfs, mksquashfs = native
     with tempfile.TemporaryDirectory(prefix='w1700k-root-', dir=unit_directory) as temporary:
+        if sys.platform == 'darwin' and not _is_case_sensitive(temporary):
+            raise ProvisionError(
+                'cannot safely unpack a Linux rootfs onto a case-insensitive macOS filesystem; '
+                'install Docker Desktop or Podman (or use a case-sensitive volume)'
+            )
         tree = Path(temporary) / 'root'
         subprocess.run([str(unsquashfs), '-no-xattrs', '-quiet', '-no-progress', '-d',
                         str(tree), str(generic)], check=True, stdout=subprocess.DEVNULL)
@@ -401,7 +435,7 @@ def _export_address(unit_directory):
     for path in (Path(unit_directory) / NETWORK,
                  config.ROOT / 'platform/rootfs/overlay/etc/w1700k/network.conf'):
         if path.is_file():
-            for line in path.read_text().splitlines():
+            for line in path.read_text(encoding='utf-8').splitlines():
                 line = line.strip()
                 if line.startswith('EXPORT_ADDRESS='):
                     return line.split('=', 1)[1].strip().strip('"\'').split('/', 1)[0]
@@ -415,7 +449,10 @@ def write_known_hosts(unit_directory, public, addresses):
         if addr and addr not in seen:
             seen.append(addr)
     (Path(unit_directory) / KNOWN_HOSTS).write_text(
-        ''.join(f'{addr} {public}\n' for addr in seen))
+        ''.join(f'{addr} {public}\n' for addr in seen),
+        encoding='utf-8',
+        newline='\n',
+    )
 
 
 def provision(unit_directory, authorized_key_path=None, import_host_key=None, address='192.168.1.1',
@@ -437,8 +474,8 @@ def provision(unit_directory, authorized_key_path=None, import_host_key=None, ad
     write_known_hosts(unit_directory, public, (address, '192.168.1.1', _export_address(unit_directory)))
     carries = 'none' if key is None else paperclip.fingerprint(key.split()[1].decode())
     note = unit_directory / LOGIN_KEY
-    if key is not None and note.is_file() and note.read_text().strip() == 'none':
+    if key is not None and note.is_file() and note.read_text(encoding='utf-8').strip() == 'none':
         say(f'note: this root has a login key built in ({carries}); the last one made for this unit '
             'had none (--no-login-key)')
-    note.write_text(carries + '\n')
+    note.write_text(carries + '\n', encoding='utf-8', newline='\n')
     return image, public

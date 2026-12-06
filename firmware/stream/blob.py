@@ -113,7 +113,7 @@ def compile_blob(sources, defines, base, limit):
             subprocess.run([*tools['clang'], *flags, '-c', str(HERE / source), '-o', str(obj)], check=True)
             objects.append(str(obj))
         script, elf, raw = Path(tmp, 'blob.ld'), Path(tmp, 'blob.elf'), Path(tmp, 'blob.bin')
-        script.write_text(LINKER_SCRIPT.format(base=base))
+        script.write_text(LINKER_SCRIPT.format(base=base), encoding='utf-8', newline='\n')
         subprocess.run([*tools['ld.lld'], '-T', str(script), '--no-relax', '-e', f'{base:#x}', '-o', str(elf),
                         *objects], check=True)
         sections = _alloc_sections(elf.read_bytes())

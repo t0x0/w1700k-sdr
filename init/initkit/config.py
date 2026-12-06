@@ -59,7 +59,7 @@ def load(path=CONFIG_FILE):
     settings = dict(DEFAULTS)
     loaded = {}
     if Path(path).is_file():
-        loaded = json.loads(Path(path).read_text())
+        loaded = json.loads(Path(path).read_text(encoding='utf-8'))
         unknown = sorted(set(loaded) - set(DEFAULTS))
         if unknown:
             raise SystemExit(f'{path}: unknown setting(s): {", ".join(unknown)}')

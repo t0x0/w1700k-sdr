@@ -138,16 +138,16 @@ def main(argv):
         return 2
     log = Path(argv[1])
     path = Path(argv[2]) if len(argv) == 3 else ROOT / 'tests/build/report.json'
-    text = log.read_text(errors='replace') if log.is_file() else ''
+    text = log.read_text(encoding='utf-8', errors='replace') if log.is_file() else ''
     try:
-        report = json.loads(path.read_text())
+        report = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         report = None
     for line in plain(report, text) + annotations(report, text):
         print(line)
     where = os.environ.get('GITHUB_STEP_SUMMARY')
     if where:
-        with open(where, 'a') as page:
+        with open(where, 'a', encoding='utf-8', newline='\n') as page:
             page.write(summary(report, text))
     return 0
 

@@ -108,7 +108,7 @@ def linux_fit(description, kernel, dtb, initrd):
     def image(name, path, kind, load, extra=''):
         return f'''        {name} {{
             description = "{description} {name}";
-            data = /incbin/("{path}");
+            data = /incbin/("{Path(path).as_posix()}");
             type = "{kind}"; arch = "arm64";{extra} compression = "none";
             load = <{load:#x}>;
             hash-1 {{ algo = "sha256"; }};

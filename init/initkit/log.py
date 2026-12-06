@@ -35,7 +35,7 @@ class RunLog:
     def __init__(self, data_dir, tool):
         self.dir = Path(data_dir).expanduser() / 'runs' / f'{utc_stamp()}-{tool}'
         self.dir.mkdir(parents=True, mode=0o700)
-        self.events = (self.dir / 'events.jsonl').open('a', buffering=1)
+        self.events = (self.dir / 'events.jsonl').open('a', buffering=1, encoding='utf-8', newline='\n')
         self.lock = threading.Lock()
 
     def event(self, kind, **fields):
@@ -60,7 +60,7 @@ class RunLog:
     def text(self, name, body):
         """Keep one command's console output in the run directory."""
         path = self.dir / name
-        path.write_text(body)
+        path.write_text(body, encoding='utf-8', newline='\n')
         return path
 
     def close(self):

@@ -79,6 +79,7 @@
 # `up` beside a NetworkManager that is still waiting for DHCP on IFACE stops that
 # request, and says so: the address would otherwise go when it times out.
 set -eu
+[ -n "${W1700K_LINK_SYSROOT:-}" ] || [ "$(uname -s)" = Linux ] || { echo "$0: Linux only (uses ip, ethtool, /sys and /proc)" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "$0: run as root (sudo)" >&2; exit 1; }
 [ $# -ge 2 ] || { echo "usage: $0 up|down|keep IFACE [CIDR [MTU]]" >&2; exit 2; }
 action=$1 iface=$2 cidr=${3:-192.168.1.10/24} mtu=${4:-}

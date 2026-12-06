@@ -14,9 +14,7 @@ unit-side Wideband SDR launcher daemon (w1700k-sdrd).
 Zero external dependencies. Compiles services/hub/web/index.html directly into w1700k-hubd.
 """
 import argparse
-import os
 from pathlib import Path
-import shutil
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -45,38 +43,21 @@ def web_assets(html_path):
     return '\n'.join(lines)
 
 
-def _write_if_changed(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
-
-
 def build(kind):
     """Build w1700k-hubd and w1700k-sdrd for 'host' or 'unit'; returns w1700k-hubd path."""
     out = HERE / 'build' / kind
     if kind == 'unit':
-        prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static', '-Wl,--gc-sections', '-s']
-        if not cbuild.have(compiler):
-            import importlib.util
-            zig = shutil.which('zig')
-            if zig:
-                compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            elif importlib.util.find_spec('ziglang') is not None:
-                compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            else:
-                raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first (uv run build.py toolchain) '
-                                         'or set CROSS_COMPILE')
+        compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
+        ldflags = ['-static', '-Wl,--gc-sections', '-s']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     web_c = out / 'web_assets.c'
-    _write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
+    cbuild.write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
     flags = [*CFLAGS, *extra, *cbuild.words('CFLAGS')]
     sources = [HERE / 'src' / name for name in SOURCES] + [web_c]
     objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
-    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, [], out / NAME)
+    target = cbuild.exe_path(out / NAME, kind)
+    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, [], target)
 
     sdr_flags = [
         *flags,
@@ -87,8 +68,9 @@ def build(kind):
     ]
     sdr_sources = [HERE / 'src/sdr_stream.c', ROOT / 'services/common/src/radio.c']
     sdr_objects = cbuild.compile_all(compiler, sdr_flags, sdr_sources, out / 'obj-sdr')
-    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], sdr_objects, ['-lm'], out / SDR_NAME)
-    return out / NAME
+    cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], sdr_objects, ['-lm'],
+                cbuild.exe_path(out / SDR_NAME, kind))
+    return target
 
 
 def main(argv=None):
@@ -101,7 +83,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build', ignore_errors=True)
             else:
                 print(f'hub: {build(what).relative_to(ROOT)}')
     except cbuild.BuildFailed as error:

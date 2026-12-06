@@ -383,6 +383,144 @@ class CalibrationTest(unittest.TestCase):
             js_path = Path(tf.name)
         try:
             subprocess.check_call(['node', '--check', str(js_path)])
+            node_regression = r"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+function extractFn(name) {
+  let idx = src.indexOf('async function ' + name + '(');
+  if (idx < 0) idx = src.indexOf('function ' + name + '(');
+  if (idx < 0) throw new Error('missing ' + name);
+  let depth = 0, i = src.indexOf('{', idx), start = idx;
+  for (; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+  }
+  throw new Error('unbalanced ' + name);
+}
+const mockEls = {};
+function $(id) {
+  if (!mockEls[id]) {
+    mockEls[id] = {
+      value: '', textContent: '', className: '', title: '',
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+  }
+  return mockEls[id];
+}
+const WF_ROWS = 196;
+let perfDragging = false, lastSweepMs = 0, lastFftN = 256;
+let fpsWinCount = 0, fpsWinT0 = 0, liveFps = 0;
+let state = {
+  bands_mask: 1, perf: 1, fft_n: 256, rate_hz: 5, avg_blocks: 2, gain: 'agc', paused: false,
+  showPeak: true, showCh: true, palette: 'sdrsharp',
+  minDb: -80, maxDb: -15, autoScale: false,
+  calibrated: false, cal_loaded: false, cal_path: '', unit: 'dBFS'
+};
+const views = [0, 1, 2].map((b) => ({
+  meta: { band: b, bit: 1 << b },
+  wfCv: { width: 4 },
+  wfCtx: { fillStyle: '', fillRect() {}, createImageData(n) { return { data: new Uint8Array(n * 4) }; } },
+  wfRowImg: null,
+  wfPending: [],
+  qBuf: new Uint8Array(16),
+  cur: null, smooth: null, peak: null,
+  calibrated: false, unit: 'dBFS',
+  gridKey: 'init',
+  lastFloor: -95, lastPeak: -30, lastOcc: 0, lastMs: 0, lastBins: 4, lastFft: 256, dirty: false,
+}));
+let fetchPayload = null;
+async function fetch() { return { json: async () => fetchPayload }; }
+function renderPerfUi() {}
+function syncBandCards() {}
+function drawSpectrum() {}
+function schedulePaint() {}
+function showErr() {}
+function renderCalUi() {}
+const performance = { now: () => 1000 };
+const api = new Function(
+  '$', 'WF_ROWS', 'state', 'views', 'fetch', 'renderPerfUi', 'syncBandCards',
+  'drawSpectrum', 'schedulePaint', 'showErr', 'renderCalUi', 'performance',
+  'let perfDragging=false, lastSweepMs=0, lastFftN=256, fpsWinCount=0, fpsWinT0=0, liveFps=0;\n' +
+  extractFn('decodeBins') + '\n' +
+  extractFn('ingestFrame') + '\n' +
+  extractFn('pollStatus') + '\n' +
+  'return { ingestFrame, pollStatus };'
+)($, WF_ROWS, state, views, fetch, renderPerfUi, syncBandCards,
+  drawSpectrum, schedulePaint, showErr, renderCalUi, performance);
+
+(async () => {
+  // 1. Initial uncalibrated dBFS frame
+  api.ingestFrame({
+    band: 0, min_db: -120.0, step_db: 0.5, calibrated: false, unit: 'dBFS',
+    peak_db: -30.0, floor_db: -90.0, occ_pct: 10.0, sweep_ms: 5.0, fft_n: 256,
+    q: [60, 80, 180, 70],
+  });
+  assert.strictEqual(views[0].cur.length, 4);
+  assert.strictEqual(views[0].smooth.length, 4);
+  assert.strictEqual(views[0].peak.length, 4);
+  assert.strictEqual(views[0].unit, 'dBFS');
+
+  // 2. pollStatus() switches AGC -> manual calibrated dBm BEFORE next SSE frame
+  fetchPayload = {
+    state: 'sweeping', demo: true, calibrated: true, cal_loaded: true,
+    cal_path: '/run/w1700k-cal.json', unit: 'dBm',
+    config: { bands_mask: 1, perf: 1, fft_n: 256, rate_hz: 5, avg_blocks: 2, paused: false, gain: '4,9' },
+    bands: [{ band: 0, calibrated: true }, { band: 1, calibrated: true }, { band: 2, calibrated: false }],
+  };
+  await api.pollStatus();
+  assert.strictEqual(views[0].calibrated, true);
+  assert.strictEqual(views[0].cur, null);
+  assert.strictEqual(views[0].smooth, null);
+  assert.strictEqual(views[0].peak, null);
+  assert.strictEqual(views[0].wfPending.length, 0);
+
+  // 3. Next calibrated dBm frame must cleanly re-initialize cur/smooth/peak without throwing!
+  api.ingestFrame({
+    band: 0, min_db: -138.5, step_db: 0.5, calibrated: true, unit: 'dBm',
+    peak_db: -48.5, floor_db: -108.5, occ_pct: 10.0, sweep_ms: 5.0, fft_n: 256,
+    q: [60, 80, 180, 70],
+  });
+  assert.strictEqual(views[0].cur.length, 4);
+  assert.strictEqual(views[0].smooth.length, 4);
+  assert.strictEqual(views[0].peak.length, 4);
+  assert.strictEqual(views[0].unit, 'dBm');
+  assert.ok(Math.abs(views[0].cur[2] - (-138.5 + 180 * 0.5)) < 1e-5);
+
+  // 4. Switch back to AGC (dBFS) via pollStatus() then ingest dBFS frame
+  fetchPayload = {
+    state: 'sweeping', demo: true, calibrated: false, cal_loaded: true,
+    cal_path: '/run/w1700k-cal.json', unit: 'dBFS',
+    config: { bands_mask: 1, perf: 1, fft_n: 256, rate_hz: 5, avg_blocks: 2, paused: false, gain: 'agc' },
+    bands: [{ band: 0, calibrated: false }, { band: 1, calibrated: false }, { band: 2, calibrated: false }],
+  };
+  await api.pollStatus();
+  api.ingestFrame({
+    band: 0, min_db: -120.0, step_db: 0.5, calibrated: false, unit: 'dBFS',
+    peak_db: -30.0, floor_db: -90.0, occ_pct: 10.0, sweep_ms: 5.0, fft_n: 256,
+    q: [60, 80, 180, 70],
+  });
+  assert.strictEqual(views[0].cur.length, 4);
+  assert.strictEqual(views[0].smooth.length, 4);
+  assert.strictEqual(views[0].peak.length, 4);
+  assert.strictEqual(views[0].unit, 'dBFS');
+
+  // 5. Defensive guard even if smooth/peak were nulled while cur stayed non-null
+  views[0].smooth = null;
+  views[0].peak = null;
+  api.ingestFrame({
+    band: 0, min_db: -120.0, step_db: 0.5, calibrated: false, unit: 'dBFS',
+    peak_db: -30.0, floor_db: -90.0, occ_pct: 10.0, sweep_ms: 5.0, fft_n: 256,
+    q: [60, 80, 180, 70],
+  });
+  assert.strictEqual(views[0].smooth.length, 4);
+  assert.strictEqual(views[0].peak.length, 4);
+  console.log('NODE_CAL_TRANSITION_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            run = subprocess.run(['node', '-e', node_regression, str(js_path)],
+                                 capture_output=True, text=True, check=True)
+            self.assertIn('NODE_CAL_TRANSITION_OK', run.stdout)
         finally:
             js_path.unlink(missing_ok=True)
 

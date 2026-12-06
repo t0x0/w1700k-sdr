@@ -197,9 +197,9 @@ def measure_live_spectrum_dbfs(unit: str, port: int, band: int, freq_mhz: float,
     code, st = _http_json(base + '/api/status')
     if code != 200:
         raise RuntimeError(f'{base}/api/status returned HTTP {code}: {st}')
-    if st.get('calibrated'):
+    if st.get('calibrated') or st.get('cal_loaded'):
         raise RuntimeError(
-            f'{base} is already serving calibrated dBm ({st.get("cal_path")}); '
+            f'{base} already has a calibration profile loaded ({st.get("cal_path")}); '
             'stop/restart w1700k-specd without an active cal.json before measuring raw dBFS'
         )
     code, ctrl = _http_json(base + '/api/control', {

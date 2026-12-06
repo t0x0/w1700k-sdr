@@ -522,7 +522,7 @@ void spec_dsp_finalize_buf(const struct spec_band_plan *plan, uint32_t out_bins,
 		float span_off = cal_max_off - cal_min_off;
 
 		max_q = 255u;
-		if (span_off <= 7.5f) {
+		if (span_off <= 7.0f) {
 			step_db = SPEC_STEP_DB;
 			min_db = floorf((SPEC_MIN_DB + cal_min_off) * 2.0f) * 0.5f;
 		} else {

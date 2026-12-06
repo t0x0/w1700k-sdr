@@ -969,7 +969,7 @@ canvas.wf {
       v.wfRowImg = v.wfCtx.createImageData(n, 1);
       v.wfPending.length = 0;
     }
-    if (!v.cur || v.cur.length !== n || unitChanged) {
+    if (!v.cur || !v.smooth || !v.peak || v.cur.length !== n || unitChanged) {
       v.cur = new Float32Array(n);
       v.smooth = new Float32Array(n);
       v.peak = new Float32Array(n);
@@ -1080,8 +1080,10 @@ canvas.wf {
           v.calibrated = bCal;
           v.unit = bUnit;
           v.gridKey = '';
+          v.cur = null;
           v.peak = null;
           v.smooth = null;
+          v.wfPending.length = 0;
           drawSpectrum(v);
         }
       }

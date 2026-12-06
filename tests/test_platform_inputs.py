@@ -389,5 +389,39 @@ class Mkimage(unittest.TestCase):
         self.assertEqual(self.builds, 2)
 
 
+class PhyFirmwareCacheSafety(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(buildlib.rmtree, self.dir, True)
+
+    def test_corrupt_download_leaves_no_poisoned_cache_file(self):
+        import importlib.util
+        linux_dir = str(ROOT / 'platform/linux')
+        if linux_dir not in sys.path:
+            sys.path.insert(0, linux_dir)
+        spec = importlib.util.spec_from_file_location('linux_build', ROOT / 'platform/linux/build.py')
+        linux_build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(linux_build)
+        cache_dir = self.dir / 'downloads'
+        fw_dir = self.dir / 'fw'
+        bad_src = self.dir / 'remote'
+        bad_src.mkdir()
+        (bad_src / 'a.c').write_bytes(b'corrupted bytes')
+        pin = {
+            'url': bad_src.as_uri() + '/',
+            'files': {'a.c': '0' * 64},
+            'openwrt_files': {},
+            'output_sha256': '1' * 64,
+        }
+        with mock.patch.object(linux_build, 'DOWNLOADS', cache_dir), \
+                mock.patch.object(linux_build, 'FIRMWARE_DIR', fw_dir), \
+                mock.patch.object(linux_build, 'PHY_FIRMWARE', fw_dir / 'rtl8261n.bin'), \
+                mock.patch.object(linux_build, 'sources', return_value={'rtl8261n': pin}):
+            with self.assertRaisesRegex(buildlib.BuildError, 'is not the pinned file'):
+                linux_build.phy_firmware(self.dir / 'openwrt')
+        self.assertFalse((cache_dir / 'rtl8261n/a.c').exists())
+        self.assertFalse((cache_dir / 'rtl8261n/a.c.part').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

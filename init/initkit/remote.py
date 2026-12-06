@@ -38,11 +38,11 @@ class Link:
         known = Path(directory) / provision.KNOWN_HOSTS
         key_file = Path(directory) / provision.HOST_KEY
         if key_file.is_file():
-            existing = known.read_text().splitlines() if known.is_file() else []
+            existing = known.read_text(encoding='utf-8').splitlines() if known.is_file() else []
             if not any(line.startswith(f'{self.address} ') for line in existing):
                 public = provision.host_public_key(key_file.read_bytes()).decode()
                 existing.append(f'{self.address} {public}')
-                known.write_text('\n'.join(existing) + '\n')
+                known.write_text('\n'.join(existing) + '\n', encoding='utf-8', newline='\n')
         self.argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                      '-o', f'UserKnownHostsFile={known}',
                      '-o', 'StrictHostKeyChecking=yes']

@@ -46,12 +46,14 @@ built there, and what was built is copied back to where a Linux build leaves it.
 --docker runs every target in the container, also on Linux; --native never uses one.
 """
 import argparse
+import errno
 import filecmp
 import hashlib
 import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -157,9 +159,38 @@ def run(command, env=None):
         raise Failed(f'{script} {" ".join(args)}'.strip() + f' failed ({result.returncode})')
 
 
+def _rmtree(path, ignore_errors=False):
+    """Remove a directory tree, clearing read-only bits (e.g. Windows .git packfiles)."""
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_file() or path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    def _on_error(func, p, _exc):
+        for target in (Path(p).parent, Path(p)):
+            try:
+                os.chmod(target, stat.S_IRWXU)
+            except OSError:
+                pass
+        try:
+            func(p)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    kwargs = {'onexc': _on_error} if sys.version_info >= (3, 12) else {'onerror': _on_error}
+    shutil.rmtree(path, **kwargs)
+
+
 def remove(paths):
     for path in paths:
-        shutil.rmtree(ROOT / path, ignore_errors=True)
+        _rmtree(ROOT / path, ignore_errors=True)
 
 
 def build(targets, env, with_tx=False):
@@ -186,17 +217,25 @@ def mirror(source, target, skip=OUTPUT_DIRS):
     for folder, folders, files in os.walk(source):
         folders[:] = sorted(name for name in folders if name not in skip)
         relative = Path(folder).relative_to(source)
-        (target / relative).mkdir(parents=True, exist_ok=True)
+        dest_dir = target / relative
+        if dest_dir.is_symlink() or dest_dir.is_file():
+            dest_dir.unlink()
+        dest_dir.mkdir(parents=True, exist_ok=True)
         for name in files:
-            here, there = Path(folder) / name, target / relative / name
+            here, there = Path(folder) / name, dest_dir / name
             wanted.add(relative / name)
             if here.is_symlink():
                 link = os.readlink(here)
                 if not there.is_symlink() or os.readlink(there) != link:
-                    there.unlink(missing_ok=True)
+                    if there.is_dir() and not there.is_symlink():
+                        _rmtree(there)
+                    else:
+                        there.unlink(missing_ok=True)
                     os.symlink(link, there)
                     copied += 1
                 continue
+            if there.is_dir() and not there.is_symlink():
+                _rmtree(there)
             before, after = here.stat(), there.stat() if there.is_file() and not there.is_symlink() else None
             # times to two seconds: what a FAT or a network share keeps; when size and
             # mtime both match, fall back to content comparison so same-size edits (e.g.
@@ -240,7 +279,13 @@ def export(built, checkout, artifacts=ARTIFACTS):
                 there = checkout / path.relative_to(built)
                 there.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, there)
-                shutil.copymode(path, there)
+                try:
+                    shutil.copymode(path, there)
+                except PermissionError:
+                    pass
+                except OSError as error:
+                    if error.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP)):
+                        raise
                 out.append(path.relative_to(built))
     return out
 
@@ -261,17 +306,33 @@ def image_tag():
     return f'{IMAGE}:{hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:12]}'
 
 
-def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False):
+def _is_rootless_podman(tool):
+    return (platform.system() == 'Linux' and hasattr(os, 'getuid') and os.getuid() != 0
+            and 'podman' in Path(tool).name.lower())
+
+
+def container_command(tool, targets, jobs, interactive, posix_user=None, with_tx=False, userns_keep_id=False):
     """The command that runs `targets` in the container."""
     command = [tool, 'run', '--rm', '--init', '-v', f'{ROOT}:{INSIDE_SOURCE}', '-v', f'{VOLUME}:{INSIDE_WORK}',
                '-e', f'HOME={INSIDE_WORK}/home']
     if interactive:
         command.append('-t')
+    if userns_keep_id:
+        command += ['--userns=keep-id']
     if posix_user is not None:                  # what it writes back is then the user's, not root's
-        command += ['--user', posix_user]
-    for name in ('JOBS', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'WARNINGS', 'W1700K_UNIT', 'SOURCE_DATE_EPOCH'):
+        command += ['--user', posix_user, '-e', 'USER=build']
+    forwarded = ('JOBS', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LDLIBS', 'WARNINGS',
+                 'W1700K_UNIT', 'W1700K_OPENWRT_GIT', 'SOURCE_DATE_EPOCH')
+    for name in forwarded:
         if name in os.environ:
             command += ['-e', name]
+    # Only forward host CC/CXX into the Linux container when on Linux and not a host-only path.
+    if platform.system() == 'Linux':
+        for name in ('CC', 'CXX'):
+            val = os.environ.get(name, '')
+            parts = val.split()
+            if parts and not os.path.isabs(parts[0]):
+                command += ['-e', name]
     command += [image_tag(), 'python3', f'{INSIDE_SOURCE}/build.py', '--inside']
     if jobs:
         command += ['--jobs', str(jobs)]
@@ -292,7 +353,9 @@ def in_container(targets, jobs, with_tx=False):
         if subprocess.run([tool, 'build', '-t', tag, '-f', str(DOCKERFILE), str(DOCKERFILE.parent)]).returncode:
             raise Failed('the build image could not be made')
     user = f'{os.getuid()}:{os.getgid()}' if hasattr(os, 'getuid') and platform.system() == 'Linux' else None
-    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user, with_tx=with_tx)
+    keep_id = _is_rootless_podman(tool)
+    command = container_command(tool, targets, jobs, sys.stdout.isatty(), user,
+                                with_tx=with_tx, userns_keep_id=keep_id)
     if subprocess.run(command).returncode:
         raise Failed('the build in the container failed')
 
@@ -359,10 +422,15 @@ def main(argv=None):
         cleaning = [t for t in targets if t in ('clean', 'distclean')]
         if elsewhere and cleaning:
             # the container's tree is build output too
-            tool = engine() if args.docker else next(filter(shutil.which, ('docker', 'podman')), None)
+            candidates = tuple(filter(None, (os.environ.get('W1700K_CONTAINER_ENGINE'), 'docker', 'podman')))
+            tool = engine() if args.docker else next((name for name in candidates if shutil.which(name)), None)
             if tool and volume_exists(tool):
                 if 'distclean' in cleaning:
-                    subprocess.run([tool, 'volume', 'rm', '-f', VOLUME], capture_output=True)
+                    rm = subprocess.run([tool, 'volume', 'rm', '-f', VOLUME], capture_output=True, text=True,
+                                        encoding='utf-8', errors='replace')
+                    if rm.returncode:
+                        detail = (rm.stderr or rm.stdout).strip()
+                        raise Failed(f'could not remove container volume {VOLUME}: {detail or f"exit {rm.returncode}"}')
                 else:
                     in_container(['clean'], args.jobs, with_tx=with_tx)
             contained = [t for t in contained if t not in cleaning]

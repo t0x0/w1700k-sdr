@@ -36,7 +36,7 @@ sdr = load('sdr_build_script', ROOT / 'platform/linux/sdr.py')
 # Every file a person or another script starts with Python.
 ENTRY_POINTS = sorted(
     [p for p in ROOT.rglob('*.py') if not ({'build', 'tests', 'third_party', '.git', '.gemini'} & set(p.relative_to(ROOT).parts[:-1]))
-     and re.search(r"^if __name__ == '__main__':", p.read_text(), re.M)]
+     and re.search(r"^if __name__ == '__main__':", p.read_text(encoding='utf-8'), re.M)]
     + [p for p in [ROOT / 'host/bin/w1700k', *(ROOT / 'init').iterdir()] if p.is_file() and p.read_bytes().startswith(b'#!/usr/bin/env python3')])
 # The build's own: these are started through uv.
 BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/radar/build.py', 'services/hub/build.py', 'services/tx/build.py', 'firmware/build.py', 'platform/linux/sdr.py',
@@ -72,11 +72,12 @@ class MetadataTest(unittest.TestCase):
                 # the package's module that host/bin/w1700k starts, not a script of its own.
                 continue
             with self.subTest(script=name):
-                block = script_block(path.read_text())
+                text = path.read_text(encoding='utf-8')
+                block = script_block(text)
                 self.assertIsNotNone(block, 'no PEP 723 block')
                 self.assertEqual(block['requires-python'], '>=3.10')
                 self.assertIsInstance(block['dependencies'], list)
-                first = path.read_text().split('\n', 1)[0]
+                first = text.split('\n', 1)[0]
                 self.assertIn(first, ('#!/usr/bin/env -S uv run --script', '#!/usr/bin/env python3'))
                 if name in BUILD_SCRIPTS:
                     self.assertEqual(first, '#!/usr/bin/env -S uv run --script')
@@ -85,7 +86,7 @@ class MetadataTest(unittest.TestCase):
         # third-party modules by the names their packages have on PyPI
         packages = {'numpy': 'numpy', 'scipy': 'scipy', 'serial': 'pyserial', 'paramiko': 'paramiko', 'ziglang': 'ziglang'}
         for path in ENTRY_POINTS:
-            text = path.read_text()
+            text = path.read_text(encoding='utf-8')
             block = script_block(text)
             if block is None:
                 continue
@@ -105,7 +106,7 @@ class MetadataTest(unittest.TestCase):
         self.assertFalse((ROOT / 'host/spectrum/embed.sh').exists())
 
     def test_text_files_are_checked_out_with_unix_line_ends(self):
-        attributes = (ROOT / '.gitattributes').read_text()
+        attributes = (ROOT / '.gitattributes').read_text(encoding='utf-8')
         self.assertRegex(attributes, r'(?m)^\* +text=auto +eol=lf$')
         for path in [ROOT / 'build.py', ROOT / 'platform/rootfs/overlay/usr/sbin/w1700k-sniffer', ROOT / 'platform/docker/Dockerfile']:
             self.assertNotIn(b'\r', path.read_bytes(), path.name)
@@ -216,7 +217,7 @@ class ContainerTest(unittest.TestCase):
     def test_the_image_is_named_by_its_recipe(self):
         tag = build.image_tag()
         self.assertRegex(tag, r'^w1700k-sdr-build:[0-9a-f]{12}$')
-        text = build.DOCKERFILE.read_text()
+        text = build.DOCKERFILE.read_text(encoding='utf-8')
         self.assertRegex(text, r'(?m)^FROM debian:\S+$')
         for package in ('build-essential', 'clang', 'lld', 'libfftw3-dev', 'libssl-dev', 'python3', 'rsync', 'cpio', 'unzip',
                         'bc', 'file', 'wget', 'git'):
@@ -480,7 +481,7 @@ class HostBuildTest(unittest.TestCase):
         generated = ROOT / 'host/spectrum/build/web_assets.cpp'
         if not generated.is_file():
             self.skipTest('the spectrum server is not built (uv run host/build.py spectrum)')
-        self.assertEqual(generated.read_text(), host_build_script.web_assets(ROOT / 'host/spectrum/web'))
+        self.assertEqual(generated.read_text(encoding='utf-8'), host_build_script.web_assets(ROOT / 'host/spectrum/web'))
 
     def test_what_it_builds_and_what_it_leaves_out(self):
         self.assertEqual(host_build_script.PROGRAMS, ('stream', 'spectrum', 'recv', 'soapy'))
@@ -488,7 +489,7 @@ class HostBuildTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
 
     def test_the_units_programs_are_the_ones_its_root_installs(self):
-        rootfs = (ROOT / 'platform/rootfs/build.py').read_text()
+        rootfs = (ROOT / 'platform/rootfs/build.py').read_text(encoding='utf-8')
         for name in [*sdr.SDR_CLIENTS.values(), *sdr.UNIT_PROGRAMS.values()]:
             self.assertIn(f"'{name}'", rootfs, name)
         for source in [*sdr.SDR_CLIENTS, *sdr.UNIT_PROGRAMS]:
@@ -500,6 +501,179 @@ class HostBuildTest(unittest.TestCase):
         self.assertIn("'services/droneid/build/unit/w1700k-droneidd'", rootfs)
         self.assertIn("'services/hub/build/unit/w1700k-hubd'", rootfs)
         self.assertIn("'services/hub/build/unit/w1700k-sdrd'", rootfs)
+
+
+class CrossPlatformPortabilityTest(unittest.TestCase):
+    """Cross-platform portability fixes across build.py, cbuild.py, host, services, and platform."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-xplat-'))
+        self.addCleanup(cbuild.rmtree, self.tmp, True)
+
+    def test_rmtree_removes_readonly_files(self):
+        tree = self.tmp / 'ro'
+        (tree / '.git/objects/pack').mkdir(parents=True)
+        pack = tree / '.git/objects/pack/pack.idx'
+        pack.write_bytes(b'pack')
+        pack.chmod(0o444)
+        (tree / '.git/objects/pack').chmod(0o555)
+        build._rmtree(tree)
+        self.assertFalse(tree.exists())
+
+    def test_mirror_handles_file_and_directory_type_switches(self):
+        src = self.tmp / 'src'
+        dst = self.tmp / 'dst'
+        (src / 'item').mkdir(parents=True)
+        (src / 'item/a.txt').write_bytes(b'hello')
+        (dst / 'item').parent.mkdir(parents=True, exist_ok=True)
+        (dst / 'item').write_bytes(b'was-a-file')
+        build.mirror(src, dst)
+        self.assertTrue((dst / 'item').is_dir())
+        self.assertEqual((dst / 'item/a.txt').read_bytes(), b'hello')
+
+        # Switch back: directory -> file
+        cbuild.rmtree(src / 'item')
+        (src / 'item').write_bytes(b'now-a-file')
+        build.mirror(src, dst)
+        self.assertTrue((dst / 'item').is_file())
+        self.assertEqual((dst / 'item').read_bytes(), b'now-a-file')
+
+    def test_export_tolerates_copymode_permission_error(self):
+        from unittest import mock
+        built = self.tmp / 'built'
+        checkout = self.tmp / 'checkout'
+        (built / 'firmware/build').mkdir(parents=True)
+        (built / 'firmware/build/a.bin').write_bytes(b'abc')
+        with mock.patch.object(build.shutil, 'copymode', side_effect=PermissionError('EPERM')):
+            copied = build.export(built, checkout)
+        self.assertEqual(len(copied), 1)
+        self.assertEqual((checkout / 'firmware/build/a.bin').read_bytes(), b'abc')
+
+    def test_container_command_env_and_rootless_podman(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {
+            'LDFLAGS': '-Wl,-s',
+            'LDLIBS': '-lm',
+            'W1700K_OPENWRT_GIT': 'file:///mirror',
+            'CC': 'C:\\LLVM\\bin\\clang.exe',
+            'CXX': '/opt/homebrew/bin/g++',
+        }, clear=False):
+            with mock.patch.object(build.platform, 'system', return_value='Windows'):
+                cmd = build.container_command('docker', ['host'], None, False)
+            self.assertIn('LDFLAGS', cmd)
+            self.assertIn('LDLIBS', cmd)
+            self.assertIn('W1700K_OPENWRT_GIT', cmd)
+            self.assertNotIn('CC', cmd)
+            self.assertNotIn('CXX', cmd)
+
+            with mock.patch.object(build.platform, 'system', return_value='Linux'):
+                cmd_lin = build.container_command('podman', ['host'], None, False,
+                                                  posix_user='1001:1001', userns_keep_id=True)
+            self.assertIn('--userns=keep-id', cmd_lin)
+            self.assertEqual(cmd_lin[cmd_lin.index('--user') + 1], '1001:1001')
+            self.assertNotIn('CXX', cmd_lin)
+
+        # Whitespace-only CC/CXX must not crash container_command
+        with mock.patch.dict(os.environ, {'CC': '   ', 'CXX': '\t\n'}, clear=False), \
+                mock.patch.object(build.platform, 'system', return_value='Linux'):
+            cmd_ws = build.container_command('docker', ['host'], None, False)
+        self.assertNotIn('CC', cmd_ws)
+        self.assertNotIn('CXX', cmd_ws)
+
+    @unittest.skipUnless(os.name == 'posix', 'stand-in is a shell script')
+    def test_distclean_checks_volume_rm_and_engine_env(self):
+        from unittest import mock
+        bin_dir = self.tmp / 'bin'
+        bin_dir.mkdir()
+        fake = bin_dir / 'mycontainer'
+        fake.write_text('#!/bin/sh\n'
+                        'if [ "$1 $2" = "volume inspect" ]; then exit 0; fi\n'
+                        'if [ "$1 $2" = "volume rm" ]; then echo "busy" >&2; exit 1; fi\n'
+                        'exit 0\n', encoding='utf-8', newline='\n')
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+                                          'W1700K_CONTAINER_ENGINE': 'mycontainer'}), \
+                mock.patch.object(build.platform, 'system', return_value='Darwin'), \
+                mock.patch.object(build, 'remove'):
+            rc = build.main(['distclean'])
+        self.assertEqual(rc, 1)
+
+    def test_cbuild_windows_split_and_exe_and_macos_gc_sections(self):
+        from unittest import mock
+        with mock.patch.object(cbuild.sys, 'platform', 'win32'):
+            self.assertEqual(
+                cbuild._split_args(r'"C:\Program Files\LLVM\bin\clang.exe" -O2'),
+                [r'C:\Program Files\LLVM\bin\clang.exe', '-O2'],
+            )
+            self.assertEqual(cbuild.exe_path(Path('build/app'), 'host'), Path('build/app.exe'))
+            self.assertEqual(cbuild.exe_path(Path('build/app'), 'unit'), Path('build/app'))
+            self.assertTrue(cbuild._is_native_windows_exe(['clang'], [], Path('out/app')))
+            self.assertFalse(cbuild._is_native_windows_exe(['zig', 'cc', '-target', 'aarch64-linux-musl'], [], Path('out/app')))
+            self.assertFalse(cbuild._is_native_windows_exe(['clang'], ['-shared'], Path('out/lib')))
+        with mock.patch.object(cbuild.sys, 'platform', 'darwin'):
+            self.assertEqual(cbuild.host_gc_sections_ldflags(), [])
+        with mock.patch.object(cbuild.sys, 'platform', 'linux'):
+            self.assertEqual(cbuild.host_gc_sections_ldflags(), ['-Wl,--gc-sections'])
+
+    def test_host_destdir_prefix_without_leading_slash(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {'DESTDIR': '/tmp/stage', 'PREFIX': 'usr/local'}, clear=False):
+            self.assertEqual(host_build_script._prefix(), Path('/tmp/stage/usr/local'))
+        with mock.patch.dict(os.environ, {'DESTDIR': '/tmp/stage', 'MODULE_DIR': 'usr/lib/soapy'}, clear=False):
+            self.assertEqual(host_build_script.soapy_module_dir(), Path('/tmp/stage/usr/lib/soapy'))
+
+    def test_radar_o2_follows_os_for_both_gcc_and_zig(self):
+        radar_mod = load('radar_build_script', ROOT / 'services/radar/build.py')
+        self.assertNotIn('-O2', radar_mod.UNIT_CFLAGS)
+        self.assertIn('-Os', radar_mod.CFLAGS)
+        # Verify build source places '-O2' in extra after CFLAGS
+        src = (ROOT / 'services/radar/build.py').read_text(encoding='utf-8')
+        self.assertIn("extra = ['-O2', *unit_extra]", src)
+
+    def test_platform_buildlib_jobs_and_posix_paths(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'platform'))
+        import buildlib
+        import images as images_mod
+        import uboot as uboot_mod
+        for bad in ('', '0', '-3', 'invalid'):
+            with mock.patch.dict(os.environ, {'JOBS': bad}):
+                self.assertGreaterEqual(int(buildlib.jobs()), 1)
+        fit = uboot_mod.stock_fit('desc', 'loader', Path('a/b/u-boot.lzma'), 'lzma', Path('c/d.dtb'))
+        self.assertIn('/incbin/("a/b/u-boot.lzma")', fit)
+        self.assertIn('/incbin/("c/d.dtb")', fit)
+        lfit = images_mod.linux_fit('desc', Path('k/Image'), Path('d/a.dtb'), Path('i/initrd'))
+        self.assertIn('/incbin/("k/Image")', lfit)
+
+    def test_ci_report_writes_utf8_summary(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import ci_report
+        summary_file = self.tmp / 'summary.md'
+        rep_file = self.tmp / 'report.json'
+        log_file = self.tmp / 'check.log'
+        log_file.write_text('ok\n', encoding='utf-8')
+        rep_file.write_text('{"total":1,"seconds":1.0,"host":"win","counts":{"passed":1,"failed":0,"error":0,"skipped":0},'
+                            '"modules":[{"name":"m","about":"a","seconds":1.0,"counts":{"passed":1,"failed":0,"error":0,"skipped":0},"tests":[]}]}',
+                            encoding='utf-8')
+        with mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_file)}), \
+                mock.patch('builtins.print'):
+            rc = ci_report.main(['ci_report.py', str(log_file), str(rep_file)])
+        self.assertEqual(rc, 0)
+        raw = summary_file.read_bytes()
+        self.assertIn('✅'.encode('utf-8'), raw)
+        self.assertNotIn(b'\r\n', raw)
+
+    def test_firmware_toolchain_falls_back_to_zig_when_clang_too_old(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'firmware'))
+        import toolchain
+        with mock.patch.object(toolchain.shutil, 'which', side_effect=lambda n: f'/usr/bin/{n}' if n in ('clang', 'ld.lld', 'llvm-objcopy') else None), \
+                mock.patch.object(toolchain, 'probe_clang', return_value=(False, 'rv32ima_zicsr', 'invalid arch')), \
+                mock.patch.object(toolchain, '_zig_prefix', return_value=['/opt/zig']):
+            tools = toolchain.find_tools(('clang', 'ld.lld', 'llvm-objcopy'))
+        self.assertTrue(tools['zig'])
+        self.assertEqual(tools['clang'], ['/opt/zig', 'cc'])
 
 
 if __name__ == '__main__':

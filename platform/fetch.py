@@ -26,7 +26,7 @@ import tempfile
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from buildlib import (DOWNLOADS, SRC, BuildError, main_guard, output, require, run,
+from buildlib import (DOWNLOADS, SRC, BuildError, main_guard, output, require, rmtree, run,
                       sha256_file, sources)
 
 DOWNLOAD_TIMEOUT = 30       # seconds for a site to answer, and between two pieces of its answer
@@ -136,6 +136,8 @@ def extract(archive, dest):
         entries = list(Path(temporary).iterdir())
         require(len(entries) == 1 and entries[0].is_dir(),
                 f'{archive.name} does not hold a single top-level directory')
+        if dest.exists() or dest.is_symlink():
+            rmtree(dest)
         entries[0].rename(dest)
     return dest
 
@@ -157,11 +159,11 @@ def git_checkout(dest, url, commit, paths=(), tag=None):
                     f'({", ".join(line[3:] for line in changed[:3])}{", ..." if len(changed) > 3 else ""}): '
                     'remove the directory and it is fetched again')
             return dest
-        shutil.rmtree(dest)
+        rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(dest.name + '.part')
-    if partial.exists():
-        shutil.rmtree(partial)
+    if partial.exists() or partial.is_symlink():
+        rmtree(partial)
     partial.mkdir()
     print(f'fetch: {url} at {commit[:12]}')
     run(['git', 'init', '-q', partial])
@@ -179,6 +181,8 @@ def git_checkout(dest, url, commit, paths=(), tag=None):
         run(['git', '-C', partial, 'checkout', '-q', 'FETCH_HEAD'])
     head = output(['git', '-C', partial, 'rev-parse', 'HEAD']).strip()
     require(head == commit, f'{url}: checked out {head}, not the pinned {commit}')
+    if dest.exists() or dest.is_symlink():
+        rmtree(dest)
     partial.rename(dest)
     return dest
 

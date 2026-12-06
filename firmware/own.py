@@ -95,7 +95,7 @@ def wm_code(keep_elf=None, with_tx=False):
                 subprocess.run([*tools['clang'], *flags, '-c', str(HERE / source), '-o', str(obj)], check=True)
                 objects.append(str(obj))
         script, elf = Path(tmp, 'wm.ld'), Path(tmp, 'wm.elf')
-        script.write_text(WM_LINKER_SCRIPT.format(ulm1=WM_ENTRY, cram=WM_CRAM))
+        script.write_text(WM_LINKER_SCRIPT.format(ulm1=WM_ENTRY, cram=WM_CRAM), encoding='utf-8', newline='\n')
         subprocess.run([*tools['ld.lld'], '-T', str(script), '--no-relax', '-e', f'{WM_ENTRY:#x}', '-o', str(elf),
                         *objects], check=True)
         if keep_elf:
@@ -153,7 +153,7 @@ def dsp_code(keep_elf=None, with_tx=False):
     if with_tx:
         dsp_flags = [*dsp_flags, '-DDSP_WITH_TX=1']
     with tempfile.TemporaryDirectory() as tmp:
-        Path(tmp, 'tables.h').write_text(dsp_tables())
+        Path(tmp, 'tables.h').write_text(dsp_tables(), encoding='utf-8', newline='\n')
         objects = []
         for source in ('start.S', 'occ.c'):
             obj = Path(tmp, source + '.o')
@@ -162,7 +162,8 @@ def dsp_code(keep_elf=None, with_tx=False):
             objects.append(str(obj))
         script, elf = Path(tmp, 'dsp.ld'), Path(tmp, 'dsp.elf')
         script.write_text(DSP_LINKER_SCRIPT.format(tcm=DSP_TCM_SIZE, data=DSP_OWN_DTCM + DSP_DATA,
-                                                   report=DSP_OWN_DTCM + DSP_REPORT))
+                                                   report=DSP_OWN_DTCM + DSP_REPORT),
+                          encoding='utf-8', newline='\n')
         subprocess.run([*tools['ld.lld'], '-T', str(script), '--no-relax', '-o', str(elf), *objects], check=True)
         if keep_elf:
             Path(keep_elf).parent.mkdir(parents=True, exist_ok=True)
@@ -179,8 +180,9 @@ def dsp_code(keep_elf=None, with_tx=False):
     return out[0], bytes(DSP_DATA) + out[1]
 
 
-def dsp_container(with_tx=False):
-    itcm, dtcm = dsp_code(HERE / 'build' / 'w1700k_dsp.elf', with_tx=with_tx)
+def dsp_container(with_tx=False, elf_dir=None):
+    keep_elf = Path(elf_dir) / 'w1700k_dsp.elf' if elf_dir is not None else None
+    itcm, dtcm = dsp_code(keep_elf, with_tx=with_tx)
     regions = []
     for core in range(DSP_CORES):
         regions += [(DSP_ITCM + (core << 22), itcm, container.FEATURE_ENCRYPT),
@@ -188,8 +190,9 @@ def dsp_container(with_tx=False):
     return container.ram_container(regions, VERSION, BUILD_DATE)
 
 
-def wm_container(with_tx=False):
-    ulm1, cram = wm_code(HERE / 'build' / 'w1700k_wm.elf', with_tx=with_tx)
+def wm_container(with_tx=False, elf_dir=None):
+    keep_elf = Path(elf_dir) / 'w1700k_wm.elf' if elf_dir is not None else None
+    ulm1, cram = wm_code(keep_elf, with_tx=with_tx)
     regions = [(WM_ENTRY, ulm1, ENTRY)]
     regions.append((PRODUCER_BASE, producer(), container.FEATURE_ENCRYPT))
     regions.append((WM_CRAM, cram, container.FEATURE_ENCRYPT))
@@ -202,10 +205,10 @@ def wa_container():
                                    VERSION, BUILD_DATE)
 
 
-def build(with_tx=False):
+def build(with_tx=False, elf_dir=None):
     """[(role, file name, container bytes, download flags)] in download order (after the patch)."""
     return [
-        ('wm', 'w1700k_wm.bin', wm_container(with_tx=with_tx), ()),
-        ('dsp', 'w1700k_dsp.bin', dsp_container(with_tx=with_tx), ('--dsp',)),
+        ('wm', 'w1700k_wm.bin', wm_container(with_tx=with_tx, elf_dir=elf_dir), ()),
+        ('dsp', 'w1700k_dsp.bin', dsp_container(with_tx=with_tx, elf_dir=elf_dir), ('--dsp',)),
         ('wa', 'w1700k_wa.bin', wa_container(), ('--wa',)),
     ]

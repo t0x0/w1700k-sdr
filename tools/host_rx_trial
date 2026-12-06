@@ -20,6 +20,8 @@
 # What it reads: the adapter's own count of datagrams it missed (ethtool -S, rx_missed) and its
 # packet count.
 set -eu
+[ "$(uname -s)" = Linux ] || { echo "$0: Linux only (uses ethtool, /sys and /proc)" >&2; exit 1; }
+command -v bc >/dev/null || { echo "$0: bc is required" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "$0: run as root (sudo)" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: $0 IFACE [SECONDS]" >&2; exit 2; }
 iface=$1 seconds=${2:-20}

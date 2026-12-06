@@ -99,7 +99,7 @@ def describe(tests, module):
     """What a test module says it tests: its docstring."""
     path = Path(tests) / f'{module}.py'
     try:
-        return ' '.join((ast.get_docstring(ast.parse(path.read_text())) or '').split())
+        return ' '.join((ast.get_docstring(ast.parse(path.read_text(encoding='utf-8'))) or '').split())
     except (OSError, SyntaxError):
         return ''
 
@@ -107,7 +107,7 @@ def describe(tests, module):
 def git(*arguments):
     try:
         return subprocess.run(['git', '-C', str(ROOT), *arguments], capture_output=True, text=True,
-                              timeout=10).stdout.strip()
+                              encoding='utf-8', errors='replace', timeout=10).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ''
 
@@ -280,11 +280,11 @@ def main():
     sweep = None
     if (out / 'unit-sweep.json').is_file():
         try:
-            sweep = json.loads((out / 'unit-sweep.json').read_text())
+            sweep = json.loads((out / 'unit-sweep.json').read_text(encoding='utf-8'))
         except ValueError:
             sweep = None
-    (out / 'report.json').write_text(json.dumps(report, indent=1) + '\n')
-    (out / 'report.html').write_text(page(report, sweep))
+    (out / 'report.json').write_text(json.dumps(report, indent=1) + '\n', encoding='utf-8', newline='\n')
+    (out / 'report.html').write_text(page(report, sweep), encoding='utf-8', newline='\n')
     print(f'report: {os.path.relpath(out / "report.html")}')
     return 0 if result.wasSuccessful() else 1
 

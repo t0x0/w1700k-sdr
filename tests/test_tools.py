@@ -44,8 +44,8 @@ class Report(unittest.TestCase):
         cls.out = Path(cls.work.name) / 'out'
         cls.ran = subprocess.run([sys.executable, str(ROOT / 'tools' / 'test_report.py'), '--tests', str(tests),
                                   '--out', str(cls.out)], capture_output=True, text=True)
-        cls.report = json.loads((cls.out / 'report.json').read_text())
-        cls.page = (cls.out / 'report.html').read_text()
+        cls.report = json.loads((cls.out / 'report.json').read_text(encoding='utf-8'))
+        cls.page = (cls.out / 'report.html').read_text(encoding='utf-8')
 
     @classmethod
     def tearDownClass(cls):

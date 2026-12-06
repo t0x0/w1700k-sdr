@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / 'platform'
@@ -48,7 +50,36 @@ def require(condition, message):
 
 def sources():
     """The pinned upstream inputs, from platform/sources.json."""
-    return json.loads((PLATFORM / 'sources.json').read_text())
+    return json.loads((PLATFORM / 'sources.json').read_text(encoding='utf-8'))
+
+
+def rmtree(path, ignore_errors=False):
+    """Remove a directory tree, clearing read-only attributes (e.g. Windows .git packfiles)."""
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_file() or path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    def _on_error(func, p, _exc):
+        for target in (Path(p).parent, Path(p)):
+            try:
+                os.chmod(target, stat.S_IRWXU)
+            except OSError:
+                pass
+        try:
+            func(p)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    kwargs = {'onexc': _on_error} if sys.version_info >= (3, 12) else {'onerror': _on_error}
+    shutil.rmtree(path, **kwargs)
 
 
 def sha256_file(path):
@@ -73,7 +104,10 @@ def build_env(extra_path=()):
 
 
 def jobs():
-    return str(int(os.environ.get('JOBS', os.cpu_count() or 4)))
+    try:
+        return str(max(1, int(os.environ.get('JOBS', '') or os.cpu_count() or 4)))
+    except ValueError:
+        return str(os.cpu_count() or 4)
 
 
 def run(argv, *, cwd=None, env=None, log=None, input=None):
@@ -85,14 +119,14 @@ def run(argv, *, cwd=None, env=None, log=None, input=None):
         log = Path(log)
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open('ab') as stream:
-            stream.write(('$ ' + ' '.join(argv) + '\n').encode())
+            stream.write(('$ ' + ' '.join(argv) + '\n').encode('utf-8'))
             stream.flush()
             result = subprocess.run(argv, cwd=cwd, env=env, input=input,
                                     stdout=stream, stderr=subprocess.STDOUT)
     if result.returncode != 0:
         tail = ''
         if log is not None:
-            lines = Path(log).read_text(errors='replace').splitlines()[-25:]
+            lines = Path(log).read_text(encoding='utf-8', errors='replace').splitlines()[-25:]
             tail = '\n' + '\n'.join('    ' + line for line in lines)
         raise BuildError(f'command failed (exit {result.returncode}): '
                          f'{" ".join(argv[:4])}...{tail}'
@@ -102,13 +136,13 @@ def run(argv, *, cwd=None, env=None, log=None, input=None):
 
 def output(argv, **options):
     return subprocess.run([str(a) for a in argv], check=True, capture_output=True,
-                          text=True, **options).stdout
+                          text=True, encoding='utf-8', errors='replace', **options).stdout
 
 
 def kconfig(path):
     """A Kconfig file as {CONFIG_NAME: value}; `# X is not set` becomes 'n'."""
     values = {}
-    for line in Path(path).read_text().splitlines():
+    for line in Path(path).read_text(encoding='utf-8').splitlines():
         line = line.strip()
         if line.startswith('# ') and line.endswith(' is not set'):
             values[line[2:-len(' is not set')]] = 'n'
@@ -121,13 +155,19 @@ def kconfig(path):
 def write_if_changed(path, data):
     """Write bytes or text only when they differ, so make-style timestamps stay put."""
     path = Path(path)
-    data = data.encode() if isinstance(data, str) else data
+    data = data.encode('utf-8') if isinstance(data, str) else data
     if path.is_file() and path.read_bytes() == data:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_bytes(data)
-    temporary.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -150,7 +190,7 @@ def patch_stamp(patches, extra=()):
     """A digest over the patch set (and any other preparation inputs)."""
     digest = hashlib.sha256()
     for path in [*patches, *extra]:
-        digest.update(Path(path).name.encode() + b'\0')
+        digest.update(Path(path).name.encode('utf-8') + b'\0')
         digest.update(hashlib.sha256(Path(path).read_bytes()).digest())
     return digest.hexdigest()
 
@@ -158,16 +198,16 @@ def patch_stamp(patches, extra=()):
 def prepared(src, stamp):
     """True when `src` was prepared from exactly this stamp; removes it otherwise."""
     marker = Path(str(src) + '.prepared')
-    if src.is_dir() and marker.is_file() and marker.read_text().strip() == stamp:
+    if src.is_dir() and marker.is_file() and marker.read_text(encoding='utf-8').strip() == stamp:
         return True
     if src.exists():
-        shutil.rmtree(src)
+        rmtree(src)
     marker.unlink(missing_ok=True)
     return False
 
 
 def mark_prepared(src, stamp):
-    Path(str(src) + '.prepared').write_text(stamp + '\n')
+    Path(str(src) + '.prepared').write_text(stamp + '\n', encoding='utf-8', newline='\n')
 
 
 def main_guard(function):

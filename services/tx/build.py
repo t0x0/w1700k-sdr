@@ -15,7 +15,6 @@ Compiles the bare-metal RV32IMAF DSP TX kernel (dsp_tx.c) and RV32IMA WM MEM_DMA
 """
 import argparse
 import importlib.util
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -25,7 +24,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+sys.path.insert(0, str(ROOT / 'firmware'))
 import cbuild                                  # noqa: E402
+import toolchain                               # noqa: E402
 
 NAME = 'w1700k-txd'
 SOURCES = ('main.c',)
@@ -34,6 +35,7 @@ INCLUDES = ('services/tx/src', 'services/common/src', 'include', 'include/uapi',
 CFLAGS = ('-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)
 CROSS_DEFAULT = ROOT / 'platform/build/buildroot/host/bin/aarch64-buildroot-linux-musl-'
+RV32_ARCHES = (('rv32ima_zicsr', 'ilp32'), ('rv32imaf_zicsr_zifencei', 'ilp32f'))
 
 
 def _find_rv32_tools():
@@ -44,16 +46,20 @@ def _find_rv32_tools():
     if importlib.util.find_spec('ziglang') is not None:
         return [sys.executable, '-m', 'ziglang', 'cc'], [sys.executable, '-m', 'ziglang', 'objcopy'], True
     clang = shutil.which('clang')
+    lld = shutil.which('ld.lld')
     objcopy = shutil.which('llvm-objcopy') or shutil.which('riscv32-unknown-elf-objcopy')
-    if clang and objcopy:
+    if clang and lld and objcopy:
+        ok, march, stderr = toolchain.probe_clang([clang], False, RV32_ARCHES)
+        if not ok:
+            raise cbuild.BuildFailed(
+                f'clang ({clang}) cannot compile RV32 firmware for {march} (need clang >= 17 with RISC-V target, '
+                f'or install zig / ziglang):\n{stderr}'
+            )
         return [clang], [objcopy], False
-    raise cbuild.BuildFailed('need zig/ziglang or clang+llvm-objcopy to compile RV32 DSP/WM blobs')
-
-
-def _write_if_changed(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
+    missing = [name for name, found in (('clang', clang), ('ld.lld', lld), ('llvm-objcopy', objcopy)) if not found]
+    raise cbuild.BuildFailed(
+        f'need zig/ziglang or clang >= 17 + ld.lld + llvm-objcopy to compile RV32 DSP/WM blobs (missing: {", ".join(missing)})'
+    )
 
 
 def _emit_blob_header(bin_path, sym, out_h):
@@ -67,7 +73,7 @@ def _emit_blob_header(bin_path, sym, out_h):
         lines.append('\t' + ', '.join(f'0x{w:08x}u' for w in words[i:i + 8]) + ',')
     lines.append('};')
     lines.append('')
-    _write_if_changed(out_h, '\n'.join(lines))
+    cbuild.write_if_changed(out_h, '\n'.join(lines))
 
 
 def build_rv32_blobs(gen_dir):
@@ -113,26 +119,17 @@ def build(kind):
     out = HERE / 'build' / kind
     gen_dir = build_rv32_blobs(HERE / 'build' / 'gen')
     if kind == 'unit':
-        prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static', '-Wl,-s']
-        if not cbuild.have(compiler):
-            zig = shutil.which('zig')
-            if zig:
-                compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            elif importlib.util.find_spec('ziglang') is not None:
-                compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            else:
-                raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first or install ziglang')
+        compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
+        ldflags = ['-static', '-Wl,-s']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     includes = [f'-I{gen_dir}', *(f'-I{ROOT / path}' for path in INCLUDES)]
     flags = [*CFLAGS, *extra, *cbuild.words('CFLAGS'), *includes]
     sources = [HERE / 'src' / name for name in SOURCES] + [ROOT / path for path in SHARED_COMMON]
     objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
-    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], out / NAME)
-    return out / NAME
+    target = cbuild.exe_path(out / NAME, kind)
+    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], target)
+    return target
 
 
 def main(argv=None):
@@ -145,7 +142,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build', ignore_errors=True)
             else:
                 print(f'tx: {build(what).relative_to(ROOT)}')
     except cbuild.BuildFailed as error:

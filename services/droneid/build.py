@@ -14,9 +14,7 @@ Reuses services/common/src/{radio.c,gps.c}, kissfft and minmea directly, with ze
 Buildroot packages. Compiles services/droneid/web/index.html into the binary.
 """
 import argparse
-import os
 from pathlib import Path
-import shutil
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -51,42 +49,25 @@ def web_assets(html_path):
     return '\n'.join(lines)
 
 
-def _write_if_changed(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text() != text:
-        path.write_text(text)
-
-
 def build(kind):
     """Build w1700k-droneidd for 'host' or 'unit'; returns its path."""
     out = HERE / 'build' / kind
     if kind == 'unit':
-        prefix = os.environ.get('CROSS_COMPILE') or str(CROSS_DEFAULT)
-        compiler, extra, ldflags = [prefix + 'gcc'], list(UNIT_CFLAGS), ['-static']
-        if not cbuild.have(compiler):
-            import importlib.util
-            zig = shutil.which('zig')
-            if zig:
-                compiler = [zig, 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            elif importlib.util.find_spec('ziglang') is not None:
-                compiler = [sys.executable, '-m', 'ziglang', 'cc', '-target', 'aarch64-linux-musl', '-mcpu=cortex_a53']
-                extra = []
-            else:
-                raise cbuild.BuildFailed(f'{compiler[0]} is not there: build the toolchain first (uv run build.py toolchain) '
-                                         'or set CROSS_COMPILE')
+        compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
+        ldflags = ['-static']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     web_c = out / 'web_assets.c'
-    _write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
+    cbuild.write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
     includes = [f'-I{ROOT / path}' for path in INCLUDES]
     flags = [*CFLAGS, *cbuild.first_accepted(compiler, CX_LIMITED), *extra, *cbuild.words('CFLAGS'), *includes]
     own_sources = [HERE / 'src' / name for name in SOURCES] + [ROOT / path for path in SHARED_COMMON] + [web_c]
     objects = cbuild.compile_all(compiler, flags, own_sources, out / 'obj')
     objects += cbuild.compile_all(compiler, [*VENDORED_CFLAGS, *extra, *includes], [ROOT / path for path in VENDORED],
                                   out / 'obj')
-    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], out / NAME)
-    return out / NAME
+    target = cbuild.exe_path(out / NAME, kind)
+    cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], target)
+    return target
 
 
 def main(argv=None):
@@ -99,7 +80,7 @@ def main(argv=None):
     try:
         for what in args.what or ['host']:
             if what == 'clean':
-                shutil.rmtree(HERE / 'build', ignore_errors=True)
+                cbuild.rmtree(HERE / 'build', ignore_errors=True)
             else:
                 print(f'droneid: {build(what).relative_to(ROOT)}')
     except cbuild.BuildFailed as error:

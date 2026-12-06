@@ -340,6 +340,46 @@ class ProvisionCrossPlatformTest(unittest.TestCase):
                 provision.build(self.unit, self.pub_key, self.dropbear_key,
                                 generic=self.generic, tools=self.tmp / 'no-tools')
 
+    def test_macos_prefers_container_and_checks_zstd_support(self):
+        tools_dir = self.tmp / 'sq'
+        tools_dir.mkdir()
+        (tools_dir / 'unsquashfs').write_text('#!/bin/sh\n', encoding='utf-8')
+        (tools_dir / 'mksquashfs').write_text('#!/bin/sh\n', encoding='utf-8')
+        # On darwin with a container engine, _find_native_tools returns None to prefer Linux container.
+        with mock.patch.object(provision.os, 'name', 'posix'), \
+                mock.patch.object(provision.sys, 'platform', 'darwin'), \
+                mock.patch.object(provision, '_container_engine', return_value='docker'):
+            self.assertIsNone(provision._find_native_tools(tools_dir))
+        # On linux, mksquashfs without zstd support is rejected.
+        with mock.patch.dict(provision._MKSQUASHFS_HELP, {}, clear=True), \
+                mock.patch.object(provision.os, 'name', 'posix'), \
+                mock.patch.object(provision.sys, 'platform', 'linux'), \
+                mock.patch.object(provision, '_mksquashfs_help', return_value='compressors: gzip xz'), \
+                mock.patch.object(provision.shutil, 'which', return_value=None):
+            self.assertIsNone(provision._find_native_tools(tools_dir))
+        # With zstd support, Buildroot tools are accepted.
+        with mock.patch.dict(provision._MKSQUASHFS_HELP, {}, clear=True), \
+                mock.patch.object(provision.os, 'name', 'posix'), \
+                mock.patch.object(provision.sys, 'platform', 'linux'), \
+                mock.patch.object(provision, '_mksquashfs_help', return_value='compressors: gzip zstd'):
+            self.assertEqual(provision._find_native_tools(tools_dir),
+                             (tools_dir / 'unsquashfs', tools_dir / 'mksquashfs'))
+
+    def test_known_hosts_uses_lf_line_endings(self):
+        provision.write_known_hosts(self.unit, 'ssh-ed25519 AAAA', ('192.168.1.1', '10.77.0.1'))
+        raw = (self.unit / provision.KNOWN_HOSTS).read_bytes()
+        self.assertNotIn(b'\r', raw)
+        self.assertIn(b'10.77.0.1 ssh-ed25519 AAAA\n', raw)
+
+    def test_rootless_podman_passes_both_userns_keep_id_and_user(self):
+        with mock.patch.object(provision.sys, 'platform', 'linux'), \
+                mock.patch.object(provision.os, 'getuid', return_value=1001, create=True), \
+                mock.patch.object(provision.os, 'getgid', return_value=1001, create=True):
+            self.assertEqual(provision._container_user_args('podman'),
+                             ['--userns=keep-id', '--user', '1001:1001'])
+            self.assertEqual(provision._container_user_args('docker'),
+                             ['--user', '1001:1001'])
+
 
 class InstallPyCliTest(unittest.TestCase):
     def test_install_py_has_pep723_and_list_ports(self):

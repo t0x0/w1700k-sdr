@@ -30,7 +30,7 @@ UNIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(UNIT.parent))
 from buildlib import (BUILD, BUILDROOT_OUT, DOWNLOADS, HOST_BIN, LOGS, PLATFORM, ROOT,
                       ROOTFS_IMAGE, REPRODUCIBLE_ENV, BuildError, kconfig, main_guard,
-                      require, run, write_if_changed)
+                      require, rmtree, run, write_if_changed)
 import fetch
 import partitions
 
@@ -229,10 +229,10 @@ def stage_overlay(files):
     overlay put there, so a file dropped from the overlay would otherwise stay in
     every later image.
     """
-    previous = ({str(p.relative_to(OVERLAY)) for p in OVERLAY.rglob('*') if p.is_file()}
+    previous = ({p.relative_to(OVERLAY).as_posix() for p in OVERLAY.rglob('*') if p.is_file()}
                 if OVERLAY.is_dir() else set())
     if OVERLAY.exists():
-        shutil.rmtree(OVERLAY)
+        rmtree(OVERLAY)
     for name, (data, mode) in files.items():
         target = OVERLAY / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -247,15 +247,15 @@ def stage_overlay(files):
 def configure():
     """Generate the Buildroot defconfig and apply it when it changed."""
     source = fetch.buildroot()
-    seed = (UNIT / 'config.seed').read_text()
-    seed += (f'BR2_ROOTFS_OVERLAY="{OVERLAY}"\n'
-             f'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="{UNIT / "busybox.fragment"}"\n'
-             f'BR2_DL_DIR="{DOWNLOADS / "buildroot"}"\n')
+    seed = (UNIT / 'config.seed').read_text(encoding='utf-8')
+    seed += (f'BR2_ROOTFS_OVERLAY="{OVERLAY.as_posix()}"\n'
+             f'BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="{(UNIT / "busybox.fragment").as_posix()}"\n'
+             f'BR2_DL_DIR="{(DOWNLOADS / "buildroot").as_posix()}"\n')
     changed = write_if_changed(DEFCONFIG, seed)
     if changed or not (BUILDROOT_OUT / '.config').is_file():
         run(['make', '-C', source, f'O={BUILDROOT_OUT}', f'BR2_DEFCONFIG={DEFCONFIG}',
              'defconfig'], log=LOG)
-    config = (BUILDROOT_OUT / '.config').read_text().splitlines()
+    config = (BUILDROOT_OUT / '.config').read_text(encoding='utf-8').splitlines()
     dropped = [line for line in REQUIRED if line not in config]
     require(not dropped, 'Buildroot dropped required options: ' + ', '.join(dropped))
 

@@ -69,6 +69,8 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .drawer-grid .ovr-tag{color:var(--warn);font-size:10.5px;margin-left:4px}
 .drawer-foot{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;border-top:1px solid var(--bd);padding-top:10px}
 .drawer-err{color:var(--bad);font-size:12px;display:none}
+.diag-pre{margin:0;padding:10px;background:#0b0f14;border:1px solid #21262d;border-radius:6px;max-height:40vh;overflow:auto;font-size:11.5px;white-space:pre;color:#c9d1d9}
+.diag-wide{max-width:720px}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -86,6 +88,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     <span id="hub-ble" class="pill dim">BLE: —</span>
   </div>
   <div class="brand">
+    <button id="btn-diag" type="button">Diagnostics</button>
     <button id="btn-refresh">Refresh</button>
     <button id="btn-stop-all" class="danger">Stop All (Free Radio)</button>
   </div>
@@ -136,6 +139,31 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       <div style="display:flex;flex-wrap:wrap;gap:8px">
         <button id="btn-cfg-durable" type="button" title="Persist current tmpfs override.conf to /durable across reboots (writes NAND)">Save to /durable</button>
         <button id="btn-cfg-durable-clear" type="button" class="danger" title="Remove saved persistent override from /durable">Clear /durable</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="diag-modal" class="drawer-bg" role="dialog" aria-modal="true" aria-labelledby="diag-title">
+  <div class="drawer diag-wide">
+    <div class="drawer-head">
+      <div>
+        <strong id="diag-title">System Diagnostics</strong>
+        <span class="pill ok" style="margin-left:8px">Redacted · Read-Only</span>
+      </div>
+      <button id="btn-diag-close" type="button">Close</button>
+    </div>
+    <div class="dim" style="font-size:11.5px">Live read-only snapshot from <code>./api/diag</code> (zero NAND writes, never mounts <code>/durable</code>, strips serials/MACs/IPs/SSIDs/keys).</div>
+    <div id="diag-err" class="drawer-err"></div>
+    <div id="diag-summary" class="metrics"></div>
+    <pre id="diag-pre" class="diag-pre">Loading…</pre>
+    <div class="drawer-foot">
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button id="btn-diag-refresh" type="button">Refresh</button>
+        <button id="btn-diag-copy" type="button" class="primary">Copy Redacted Report</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <a id="btn-diag-dl-txt" class="btn" href="./api/diag?format=txt&amp;download=1" download="w1700k-diag.txt">Download .txt</a>
+        <a id="btn-diag-dl-json" class="btn" href="./api/diag?download=1" download="w1700k-diag.json">Download .json</a>
       </div>
     </div>
   </div>
@@ -1201,12 +1229,56 @@ async function durableConfig(action) {
   }
 }
 
+const diagState = {open: false, text: ''};
+function closeDiagDrawer() { $('diag-modal').className = 'drawer-bg'; diagState.open = false; $('diag-err').style.display = 'none'; }
+async function loadDiag() {
+  const err = $('diag-err'), pre = $('diag-pre'), box = $('diag-summary');
+  err.style.display = 'none'; pre.textContent = 'Loading…';
+  try {
+    const [rj, rt] = await Promise.all([fetch('./api/diag', {cache: 'no-store'}), fetch('./api/diag?format=txt', {cache: 'no-store'})]);
+    if (!rj.ok || !rt.ok) throw new Error('HTTP ' + rj.status + '/' + rt.status);
+    const d = await rj.json(), txt = await rt.text();
+    diagState.text = txt; pre.textContent = txt; box.textContent = '';
+    const sys = d.system || {}, mem = d.memory || {}, hw = d.hwmon || [], ubi = (d.storage || {}).ubi_devices || [], nets = d.network || [], drv = d.driver || {};
+    const temps = hw.filter(x => x.unit === 'C').map(x => +x.value), fan = hw.find(x => x.unit === 'RPM');
+    const items = [
+      ['Board / Up', (sys.board || '—') + (sys.uptime_s != null ? ' · ' + Math.floor(sys.uptime_s / 60) + 'm' : '')],
+      ['Temp / Fan', (temps.length ? Math.max(...temps).toFixed(1) + '°C' : '—') + (fan ? ' · ' + fan.value + ' RPM' : '')],
+      ['RAM / /work', (mem.avail_mb != null ? mem.avail_mb + 'M' : '—') + ' / ' + (mem.work_free_mb != null ? mem.work_free_mb + 'M' : '—')],
+      ['UBI Wear', ubi.length ? ('EC ' + Math.max(...ubi.map(u => +u.max_ec || 0)) + ' · ' + ubi.reduce((a, u) => a + (+u.bad_pebs || 0), 0) + ' bad') : 'n/a'],
+      ['NIC / Drops', nets.length + ' if · ' + nets.reduce((a, n) => a + (+n.rx_dropped || 0) + (+n.tx_dropped || 0), 0) + ' drop'],
+      ['SDR / Active', (drv.device_present ? (drv.module_state || 'ok') : 'absent') + ' · ' + (d.services || []).filter(x => x.running).length + ' svc'],
+    ];
+    for (const [k, v] of items) {
+      const m = document.createElement('div'), b = document.createElement('b'), s = document.createElement('span');
+      m.className = 'm'; b.textContent = v; s.textContent = k; m.append(b, s); box.appendChild(m);
+    }
+  } catch (e) { err.textContent = 'Diagnostics failed: ' + e; err.style.display = 'block'; pre.textContent = ''; }
+}
+async function copyDiagReport() {
+  if (!diagState.text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(diagState.text);
+    else { const ta = document.createElement('textarea'); ta.value = diagState.text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+    showToast('Copied redacted diagnostics report', true);
+  } catch (e) { $('diag-err').textContent = 'Copy failed: ' + e; $('diag-err').style.display = 'block'; }
+}
+$('btn-diag').addEventListener('click', () => { diagState.open = true; $('diag-modal').className = 'drawer-bg open'; loadDiag(); });
+$('btn-diag-close').addEventListener('click', closeDiagDrawer);
+$('btn-diag-refresh').addEventListener('click', loadDiag);
+$('btn-diag-copy').addEventListener('click', copyDiagReport);
+$('diag-modal').addEventListener('click', e => { if (e.target === $('diag-modal')) closeDiagDrawer(); });
 $('btn-refresh').addEventListener('click', poll);
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
 $('btn-ota-confirm').addEventListener('click', confirmOta);
 $('btn-cfg-close').addEventListener('click', closeConfigDrawer);
 $('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && cfgState.svc) closeConfigDrawer(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if (diagState.open) closeDiagDrawer();
+    if (cfgState.svc) closeConfigDrawer();
+  }
+});
 $('btn-cfg-apply').addEventListener('click', () => saveConfig(collectCfgValues(), false));
 $('btn-cfg-apply-restart').addEventListener('click', () => saveConfig(collectCfgValues(), true));
 $('btn-cfg-reset').addEventListener('click', () => saveConfig({}, false));

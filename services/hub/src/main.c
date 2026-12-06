@@ -42,6 +42,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "diag.h"
 #include "health.h"
 
 extern const unsigned char hub_web_index_html[];
@@ -108,6 +109,7 @@ struct hub_cfg {
 	const char *overrides_script;
 	uint64_t ota_poll_idle_ms;
 	uint64_t ota_poll_pending_ms;
+	const char *diag_root;
 	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
 };
@@ -786,18 +788,20 @@ static void close_client(struct hub_server *h, int idx)
 	c->fd = -1;
 }
 
-static void set_response(struct http_client *c, int status, const char *status_text,
-			 const char *ctype, const uint8_t *body, size_t body_len)
+static void set_response_ex(struct http_client *c, int status, const char *status_text,
+			    const char *ctype, const char *extra_hdr,
+			    const uint8_t *body, size_t body_len)
 {
-	char hdr[512];
+	char hdr[640];
 	int hlen = snprintf(hdr, sizeof(hdr),
 			    "HTTP/1.1 %d %s\r\n"
 			    "Content-Type: %s\r\n"
 			    "Content-Length: %zu\r\n"
 			    "Cache-Control: no-cache\r\n"
 			    "Access-Control-Allow-Origin: *\r\n"
+			    "%s"
 			    "Connection: close\r\n\r\n",
-			    status, status_text, ctype, body_len);
+			    status, status_text, ctype, body_len, extra_hdr ? extra_hdr : "");
 
 	if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) {
 		c->resp_ptr = NULL;
@@ -825,6 +829,12 @@ static void set_response(struct http_client *c, int status, const char *status_t
 	c->resp_sent = 0;
 	c->mode = CLI_RESP;
 	c->mode_start_ms = now_ms();
+}
+
+static void set_response(struct http_client *c, int status, const char *status_text,
+			 const char *ctype, const uint8_t *body, size_t body_len)
+{
+	set_response_ex(c, status, status_text, ctype, NULL, body, body_len);
 }
 
 /* ---- Async fork/execv control script state machine ------------------------------------------- */
@@ -2812,6 +2822,107 @@ static void step_proxy(struct hub_server *h, int cidx, uint64_t now,
 	}
 }
 
+static int query_param_eq(const char *query, const char *key, const char *val)
+{
+	if (!query || !*query)
+		return 0;
+	size_t klen = strlen(key), vlen = strlen(val);
+	const char *p = query;
+
+	while (*p) {
+		if (strncmp(p, key, klen) == 0 && p[klen] == '=' &&
+		    strncmp(p + klen + 1, val, vlen) == 0 &&
+		    (p[klen + 1 + vlen] == '\0' || p[klen + 1 + vlen] == '&'))
+			return 1;
+		const char *amp = strchr(p, '&');
+
+		if (!amp)
+			break;
+		p = amp + 1;
+	}
+	return 0;
+}
+
+static void handle_diag(struct hub_server *h, int cidx, const char *query)
+{
+	struct http_client *c = &h->clients[cidx];
+	int want_txt = query_param_eq(query, "format", "txt");
+	int want_dl = query_param_eq(query, "download", "1");
+
+	if (!h->resp_buf) {
+		const char *err = "{\"error\":\"diag out of memory\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return;
+	}
+
+	const char *pnames[NUM_SERVICES + 1];
+	int prun[NUM_SERVICES + 1];
+
+	for (int i = 0; i < NUM_SERVICES; i++)
+		pnames[i] = h->cfg.svcs[i].daemon;
+	pnames[NUM_SERVICES] = "mt7996-stream";
+	scan_running_procs(pnames, NUM_SERVICES + 1, prun);
+
+	struct diag_svc_in svcs[NUM_SERVICES];
+	const char *states[NUM_SERVICES];
+	int n_svcs = 0;
+
+	for (int i = 0; i < NUM_SERVICES; i++) {
+		const struct service_cfg *sc = &h->cfg.svcs[i];
+
+		if (i == SVC_TX && (!sc->script || access(sc->script, X_OK) != 0))
+			continue;
+		int running = (i == SVC_SDR) ? (prun[SVC_SDR] || prun[NUM_SERVICES]) : prun[i];
+		int held = file_exists(sc->run_dir, "hold");
+		int wanted = file_exists(sc->run_dir, "wanted");
+
+		states[n_svcs] = running ? (i == SVC_SDR ? "streaming" : "running")
+					 : (held ? "stopped" : (wanted ? "starting" : "not running"));
+		svcs[n_svcs] = (struct diag_svc_in){
+			.id = sc->id, .daemon = sc->daemon, .state = states[n_svcs],
+			.running = running, .held = held,
+		};
+		n_svcs++;
+	}
+
+	struct diag_sys_in sys_in = {
+		.cpu_valid = h->cpu.ready,
+		.cpu_pct = h->cpu.total_pct,
+		.ota_pending = h->health.ota_pending,
+		.ota_known = h->health.ota_known,
+		.self_pid = (long)getpid(),
+	};
+	struct diag_paths dp = {
+		.root = h->cfg.diag_root,
+		.hwmon_dir = h->cfg.health.hwmon_dir,
+		.work_dir = h->cfg.health.work_dir,
+		.net_dir = h->cfg.health.net_dir,
+		.state_file = h->cfg.state_file,
+		.board_file = h->cfg.health.board_file,
+		.meminfo_file = h->cfg.health.meminfo_file,
+		.uptime_file = h->cfg.health.uptime_file,
+	};
+
+	int len = diag_build(&dp, &sys_in, svcs, n_svcs, want_txt, h->resp_buf, RESP_BUF_MAX);
+
+	if (len <= 0) {
+		const char *err = "{\"error\":\"diag payload overflow\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json",
+			     (const uint8_t *)err, strlen(err));
+		return;
+	}
+	const char *ctype = want_txt ? "text/plain; charset=utf-8" : "application/json";
+	const char *cd = want_dl
+		? (want_txt ? "Content-Disposition: attachment; filename=\"w1700k-diag.txt\"\r\n"
+			    : "Content-Disposition: attachment; filename=\"w1700k-diag.json\"\r\n")
+		: NULL;
+
+	set_response_ex(c, 200, "OK", ctype, cd, (const uint8_t *)h->resp_buf, (size_t)len);
+}
+
 static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -2877,6 +2988,13 @@ static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 			set_response(c, 500, "Internal Server Error", "application/json",
 				     (const uint8_t *)err, strlen(err));
 		}
+		return;
+	}
+
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/diag")) {
+		const char *qs = strchr(raw_target, '?');
+
+		handle_diag(h, cidx, qs ? qs + 1 : NULL);
 		return;
 	}
 
@@ -3126,6 +3244,8 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->health.board_file = v;
 		} else if (!strcmp(a, "--uptime-file")) {
 			c->health.uptime_file = v;
+		} else if (!strcmp(a, "--diag-root")) {
+			c->diag_root = v;
 		} else if (!strcmp(a, "--sniffer-script")) {
 			c->svcs[SVC_SNIFFER].script = v;
 		} else if (!strcmp(a, "--sniffer-run")) {

@@ -1448,5 +1448,191 @@ class HubUnitAndSourceTest(unittest.TestCase):
             self.assertEqual(run.returncode, 2, name)
 
 
+@unittest.skipUnless(HUB_BIN.is_file(), f'build {HUB_BIN} first (uv run services/hub/build.py host)')
+class HubDiagTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-hub-diag-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / 'fs'
+        self.state_file = self.tmp / 'state.json'
+        self.status_file = self.tmp / 'hub-status.json'
+        self.port_file = self.tmp / 'port'
+
+        def wf(rel, txt):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(txt)
+
+        wf('proc/version', 'Linux 6.6.11-w1700k aarch64 peer=192.168.77.2\n')
+        wf('proc/uptime', '3665.12 14000.00\n')
+        wf('proc/loadavg', '0.25 0.18 0.12 1/90 444\n')
+        wf('proc/meminfo', 'MemTotal: 1984512 kB\nMemFree: 512000 kB\nMemAvailable: 757760 kB\n')
+        wf('proc/device-tree/chosen/w1700k,board', 'w1700k\n')
+        wf('proc/device-tree/model', 'W1700K Unit W1700K55443322 mac=de:ad:be:ef:12:34\n')
+        wf('sys/class/hwmon/hwmon0/name', 'nct7802\n')
+        wf('sys/class/hwmon/hwmon0/temp1_input', '43200\n')
+        wf('sys/class/hwmon/hwmon0/temp2_input', '128000\n')
+        wf('sys/class/hwmon/hwmon0/fan1_input', '2100\n')
+        wf('sys/class/hwmon/hwmon0/pwm1', '140\n')
+        wf('sys/class/ubi/ubi0/mtd_num', '2\n')
+        wf('sys/class/ubi/ubi0/eraseblock_size', '126976\n')
+        wf('sys/class/ubi/ubi0/total_eraseblocks', '250\n')
+        wf('sys/class/ubi/ubi0/avail_eraseblocks', '42\n')
+        wf('sys/class/ubi/ubi0/bad_peb_count', '1\n')
+        wf('sys/class/ubi/ubi0/max_ec', '19\n')
+        wf('sys/class/ubi/ubi0/reserved_for_bad', '20\n')
+        wf('sys/class/ubi/ubi0_0/name', 'rootfs\n')
+        wf('sys/class/ubi/ubi0_0/reserved_ebs', '60\n')
+        wf('sys/class/ubi/ubi0_0/usable_eb_size', '126976\n')
+        wf('sys/class/ubi/ubi0_0/data_bytes', '4911104\n')
+        wf('sys/class/mtd/mtd0/name', 'system\n')
+        wf('sys/class/mtd/mtd0/size', '33554432\n')
+        wf('sys/class/mtd/mtd0/erasesize', '131072\n')
+        wf('sys/class/mtd/mtd0/writesize', '2048\n')
+        wf('sys/class/mtd/mtd0/oobsize', '64\n')
+        wf('sys/class/mtd/mtd0/bad_blocks', '0\n')
+        wf('sys/class/mtd/mtd0/ecc_failures', '0\n')
+        wf('sys/class/mtd/mtd0/corrected_bits', '2\n')
+        wf('sys/class/net/eth1/operstate', 'up\n')
+        wf('sys/class/net/eth1/carrier', '1\n')
+        wf('sys/class/net/eth1/speed', '5000\n')
+        wf('sys/class/net/eth1/duplex', 'full\n')
+        wf('sys/class/net/eth1/mtu', '9216\n')
+        wf('sys/class/net/eth1/address', 'aa:bb:cc:dd:ee:ff\n')
+        wf('sys/class/net/eth1/statistics/rx_packets', '1000\n')
+        wf('sys/class/net/eth1/statistics/tx_packets', '2000\n')
+        wf('sys/class/net/eth1/statistics/rx_dropped', '3\n')
+        wf('sys/class/net/eth1/statistics/tx_dropped', '0\n')
+        wf('sys/class/net/eth1/statistics/rx_errors', '0\n')
+        wf('sys/class/net/eth1/statistics/tx_errors', '0\n')
+        wf('sys/bus/pci/devices/0000:01:00.0/vendor', '0x14c3\n')
+        wf('sys/bus/pci/devices/0000:01:00.0/device', '0x7990\n')
+        wf('sys/bus/pci/devices/0000:01:00.0/current_link_speed', '8.0 GT/s PCIe\n')
+        wf('sys/bus/pci/devices/0000:01:00.0/current_link_width', '2\n')
+        os.symlink('/sys/bus/pci/drivers/w1700k_sdr', self.root / 'sys/bus/pci/devices/0000:01:00.0/driver')
+        wf('sys/module/w1700k_sdr/initstate', 'live\n')
+        wf('sys/module/w1700k_sdr/refcnt', '1\n')
+        wf('dev/w1700k-sdr', '{"abi":4,"driver":"w1700k_sdr","pci":"0000:01:00.0","online":true,"streaming":false}\n')
+        wf('usr/share/w1700k/firmware/firmware.json',
+           '{"schema":4,"images":[{"role":"wm","sha256":"0123456789abcdef9999"}]}\n')
+        self.state_file.write_text(json.dumps({
+            'loaded': True, 'tx': False, 'session': 'sniffer',
+            'busy': 'wifi_ssid=PrivateNet wpa_psk=VerySecret123',
+            'firmware_sha256': '0123456789abcdef9999',
+        }))
+
+        self.proc = subprocess.Popen(
+            [
+                str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                '--state', str(self.state_file),
+                '--status', str(self.status_file),
+                '--port-file', str(self.port_file),
+                '--diag-root', str(self.root),
+                '--hwmon-dir', str(self.root / 'sys/class/hwmon'),
+                '--net-dir', str(self.root / 'sys/class/net'),
+                '--work-dir', str(self.tmp),
+                '--board-file', str(self.root / 'proc/device-tree/chosen/w1700k,board'),
+                '--meminfo-file', str(self.root / 'proc/meminfo'),
+                '--uptime-file', str(self.root / 'proc/uptime'),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self._stop)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.port_file.is_file() and self.port_file.read_text().strip().isdigit():
+                self.port = int(self.port_file.read_text().strip())
+                if self.port > 0:
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail('w1700k-hubd did not bind port for HubDiagTest')
+
+    def _stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        if self.proc.stdout:
+            self.proc.stdout.close()
+        if self.proc.stderr:
+            self.proc.stderr.close()
+
+    def _get(self, path):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            c.request('GET', path)
+            r = c.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        finally:
+            c.close()
+
+    def test_api_diag_json_txt_download_and_redaction(self):
+        # Verify Hub HTML exposes Diagnostics drawer with relative ./api/diag path
+        st_h, _, html = self._get('/')
+        self.assertEqual(st_h, 200)
+        self.assertIn(b'id="btn-diag"', html)
+        self.assertIn(b'./api/diag', html)
+        self.assertIn(b'Copy Redacted Report', html)
+
+        # GET /api/diag JSON
+        st, hdrs, raw = self._get('/api/diag')
+        self.assertEqual(st, 200)
+        self.assertIn('application/json', hdrs.get('Content-Type', ''))
+        text = raw.decode('utf-8')
+        for forbidden in ('55443322', 'de:ad:be:ef:12:34', 'aa:bb:cc:dd:ee:ff', '192.168.77.2', 'PrivateNet', 'VerySecret123'):
+            self.assertNotIn(forbidden, text, f'leaked private token: {forbidden}')
+        d = json.loads(text)
+        self.assertTrue(d['redacted'])
+        self.assertEqual(d['system']['board'], 'w1700k')
+        self.assertIn('W1700K<REDACTED>', d['system']['model'])
+        self.assertEqual(d['system']['uptime_s'], 3665)
+        self.assertEqual(d['memory']['avail_mb'], 740)
+        self.assertEqual(d['storage']['ubi_devices'][0]['max_ec'], 19)
+        self.assertEqual(d['storage']['ubi_devices'][0]['bad_pebs'], 1)
+        self.assertEqual(d['storage']['ubi_volumes'][0]['name'], 'rootfs')
+        self.assertEqual(d['storage']['mtd'][0]['name'], 'system')
+        self.assertEqual(d['network'][0]['iface'], 'eth1')
+        self.assertEqual(d['network'][0]['speed_mbps'], 5000)
+        self.assertEqual(d['network'][0]['rx_dropped'], 3)
+        self.assertTrue(d['driver']['device_present'])
+        self.assertEqual(d['driver']['module_state'], 'live')
+        self.assertTrue(d['driver']['status']['online'])
+        self.assertEqual(d['driver']['pci'][0]['slot'], '0000:01:00.0')
+        self.assertTrue(any(s['id'] == 'hub' and s['running'] for s in d['services']))
+
+        # GET /api/diag?format=txt&download=1
+        st2, hdrs2, raw2 = self._get('/api/diag?format=txt&download=1')
+        self.assertEqual(st2, 200)
+        self.assertIn('text/plain', hdrs2.get('Content-Type', ''))
+        self.assertIn('w1700k-diag.txt', hdrs2.get('Content-Disposition', ''))
+        txt = raw2.decode('utf-8')
+        self.assertIn('Sanitized Diagnostics Report', txt)
+        self.assertIn('max_ec: 19', txt)
+        self.assertNotIn('aa:bb:cc:dd:ee:ff', txt)
+        self.assertNotIn('PrivateNet', txt)
+
+        # GET /api/diag?download=1 (JSON attachment)
+        st3, hdrs3, raw3 = self._get('/api/diag?download=1')
+        self.assertEqual(st3, 200)
+        self.assertIn('w1700k-diag.json', hdrs3.get('Content-Disposition', ''))
+        self.assertEqual(json.loads(raw3)['system']['board'], 'w1700k')
+
+    def test_diag_c_unit_tests(self):
+        cc = shutil.which('gcc') or shutil.which('cc')
+        if not cc:
+            self.skipTest('needs gcc or cc')
+        exe = self.tmp / 'diag_check'
+        res = subprocess.run(
+            [cc, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+             str(ROOT / 'services/hub/tests/diag_check.c'),
+             str(HUB_SRC / 'diag.c'), str(HUB_SRC / 'health.c'), '-o', str(exe)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('ALL TESTS PASSED', run.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

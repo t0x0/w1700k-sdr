@@ -167,7 +167,15 @@ class SpectrumHandoffHubTest(unittest.TestCase):
         self.assertIn('ESB_BAND_MODE=wide\n', ov)
         self.assertNotIn('ESB_FILTER=', ov)
 
-        # 2. Above-ISM 2495 MHz -> ESB sets ESB_BAND_MODE=oob, still preserving default ESB_FILTER=320
+        # 2. Boundary 2484.0 MHz stays ISM (wide), while >2484 MHz (2495.5 MHz) sets ESB_BAND_MODE=oob,
+        #    preserving default ESB_FILTER=320 in both cases.
+        code, res = self.post_json('/api/handoff', {'service': 'esb', 'freq_mhz': 2484.0})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res['band'], '2g4')
+        ov_2484 = self.read_ov('esb')
+        self.assertIn('ESB_BAND_MODE=wide\n', ov_2484)
+        self.assertNotIn('ESB_FILTER=', ov_2484)
+
         code, res = self.post_json('/api/handoff', {'service': 'esb', 'freq_mhz': 2495.5})
         self.assertEqual(code, 200, res)
         self.assertEqual(res['band'], '2g4')
@@ -203,7 +211,16 @@ class SpectrumHandoffHubTest(unittest.TestCase):
         self.assertIn('SDR_BAND=1\n', ov_s)
         self.assertIn('SDR_LO=5745000000\n', ov_s)
 
-        # 5. 6 GHz -> Sniffer + Radar 6G + SDR 6G
+        # 5. 6 GHz (including exact 5925.0 MHz lower edge matching Spectrum SPA) -> Sniffer + Radar 6G + SDR 6G
+        code, res = self.post_json('/api/handoff', {
+            'service': 'sniffer', 'freq_mhz': 5925.0, 'band': '6g',
+            'overrides': {'SNIFFER_TRIBAND': '1'},
+        })
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res['band'], '6g')
+        self.assertEqual(res['redirect_url'], '/')
+        self.assertIn('SNIFFER_TRIBAND=1\n', self.read_ov('sniffer'))
+
         code, res = self.post_json('/api/handoff', {'service': 'sniffer', 'freq_mhz': 6295.0})
         self.assertEqual(code, 200, res)
         self.assertEqual(res['band'], '6g')

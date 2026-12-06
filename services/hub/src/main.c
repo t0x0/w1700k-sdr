@@ -2273,12 +2273,12 @@ static int handoff_band_from_freq(double freq_mhz, int *out_band_idx, const char
 		*out_band_str = "2g4";
 		return 0;
 	}
-	if (freq_mhz >= 4650.0 && freq_mhz <= 5925.0) {
+	if (freq_mhz >= 4650.0 && freq_mhz < 5925.0) {
 		*out_band_idx = 1;
 		*out_band_str = "5g";
 		return 0;
 	}
-	if (freq_mhz > 5925.0 && freq_mhz <= 7580.0) {
+	if (freq_mhz >= 5925.0 && freq_mhz <= 7580.0) {
 		*out_band_idx = 2;
 		*out_band_str = "6g";
 		return 0;
@@ -2428,7 +2428,7 @@ static void handle_handoff(struct hub_server *h, int cidx, const char *body)
 	char vbuf[32];
 
 	if (idx == SVC_ESB && have_freq) {
-		if (freq_mhz >= 2484.0 && freq_mhz <= 2525.0)
+		if (freq_mhz > 2484.0 && freq_mhz <= 2525.0)
 			handoff_upsert_kv(kvs, &nkvs, 16, "ESB_BAND_MODE", "oob");
 		else
 			handoff_upsert_kv(kvs, &nkvs, 16, "ESB_BAND_MODE", "wide");

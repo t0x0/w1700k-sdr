@@ -234,6 +234,7 @@ struct gnss_state {
 	int jam_recorded;
 	int jam_seq_stride;     /* 10 for GPS L1 / BDS B1I, 5 for GLONASS G1 (auto-detected) */
 	int jam_in_scan_mode;   /* 1 while AG3352 is in $PAIR392 scan mode (needs $PAIR004 on exit) */
+	int jam_got_hdr;        /* 1 once $PAIRJAM,1 header received for the active scan */
 
 	/* Continuous Multi-Band L1 RF Waterfall (opt-in, OFF on boot) */
 	struct wf_band_ring wf[GPSD_WF_BANDS];

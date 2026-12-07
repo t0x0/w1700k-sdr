@@ -417,6 +417,7 @@ static void pair_queue_on_ack(void *ctx, int cmd_id, int result)
 		return; /* 1 = command processing; wait for final 0/err (except PAIR004 hot start) */
 	if (cmd_id == 392 && result != 0) {
 		app->st.jam_scanning = 0;
+		app->st.jam_got_hdr = 0;
 		app->st.jam_err = 1;
 		schedule_next_jam_band(app, now_ms());
 	}
@@ -513,6 +514,7 @@ static void pair_queue_apply_mode(struct gpsd_app *app, enum gps_op_mode mode, i
 static void pair_queue_exit_jam_scan(struct gpsd_app *app, uint64_t now)
 {
 	app->st.jam_in_scan_mode = 0;
+	app->st.jam_got_hdr = 0;
 	app->pq_head = 0;
 	app->pq_count = 0;
 	app->pq_hold_until_ms = 0;
@@ -528,6 +530,9 @@ static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 	memset(app->st.jam_bins, 0, sizeof(app->st.jam_bins));
 	app->st.jam_bin_count = 0;
 	app->st.jam_band = band;
+	app->st.jam_start_hz = 0;
+	app->st.jam_step_hz = 0;
+	app->st.jam_bw_hz = 0;
 	app->st.jam_sweeps_done = 0;
 	app->st.jam_sweeps_total = 10;
 	app->st.jam_floor = 0;
@@ -535,6 +540,7 @@ static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 	app->st.jam_peak_mhz = 0.0;
 	app->st.jam_peak_db = 0.0;
 	app->st.jam_scanning = 1;
+	app->st.jam_got_hdr = 0;
 	app->st.jam_in_scan_mode = 1;
 	app->st.jam_err = 0;
 	app->st.jam_recorded = 0;
@@ -1675,6 +1681,7 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				} else if (!app->st.jam_continuous) {
 					app->st.jam_next_ms = 0;
 					app->st.jam_scanning = 0;
+					app->st.jam_got_hdr = 0;
 					if (app->st.jam_in_scan_mode)
 						pair_queue_exit_jam_scan(app, now);
 				}
@@ -2092,6 +2099,7 @@ int main(int argc, char **argv)
 		if (app->st.jam_scanning && app->st.jam_req_ms > 0 && now > app->st.jam_req_ms + 25000) {
 			int had_sweeps = app->st.jam_sweeps_done > 0;
 			app->st.jam_scanning = 0;
+			app->st.jam_got_hdr = 0;
 			app->st.jam_err = !had_sweeps;
 			if (had_sweeps)
 				gnss_record_waterfall(&app->st, now);

@@ -637,6 +637,126 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
             stop_ev.set()
             t_pty.join(timeout=2.0)
 
+    def test_direct_rotation_ignores_trailing_in_flight_pairjam_chunks(self):
+        """Stale post-sweep-10 $PAIRJAM,2 & $PAIRJAM,0 chunks arriving after $PAIR392 and before $PAIRJAM,1 must not skip or poison the next band."""
+        stop_ev = threading.Event()
+        events = []
+
+        def trailing_chunk_lines(seqs, spike_val):
+            out = bytearray()
+            for seq in seqs:
+                bins = [spike_val] * 49
+                out.extend(nmea(f'PAIRJAM,2,{seq},' + ','.join(str(v) for v in bins)))
+            return bytes(out)
+
+        def responder():
+            buf = ''
+            while not stop_ev.is_set():
+                r, _, _ = select.select([self.master_fd], [], [], 0.03)
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk.decode('ascii', errors='ignore')
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    line = line.strip()
+                    if not (line.startswith('$PAIR') and '*' in line):
+                        continue
+                    body = line[1:line.index('*')]
+                    parts = body[4:].split(',')
+                    if not parts[0].isdigit():
+                        continue
+                    cid = int(parts[0])
+                    if cid == 392 and len(parts) >= 2 and parts[1].isdigit():
+                        b = int(parts[1])
+                        events.append((392, b))
+                        os.write(self.master_fd, nmea('PAIR001,392,0'))
+                        if b == 0:
+                            # Band 0 (GPS L1): ~20.0 dB peak (4000 / 400)
+                            os.write(self.master_fd, build_pairjam_stream(
+                                0, 1573369900, 410025, 2046000, 4, 4000, 400, 10, False))
+                        elif b == 1:
+                            # Inject stale in-flight Band 0 chunks (seq=101..105, huge spike 12000) + stale PAIRJAM,0
+                            # AFTER $PAIR392,1 was received and BEFORE Band 1's $PAIRJAM,1!
+                            os.write(self.master_fd, trailing_chunk_lines(range(101, 106), 12000))
+                            os.write(self.master_fd, nmea('PAIRJAM,0'))
+                            # Now emit real Band 1 (GLONASS G1, stride 5): ~15.6 dB peak (2400 / 400)
+                            os.write(self.master_fd, build_pairjam_stream(
+                                1, 1596022900, 1195425, 8334500, 7, 2400, 400, 5, True))
+                        else:
+                            # Inject stale in-flight Band 1 GLONASS chunks (seq=51..65, huge spike 9999) + stale PAIRJAM,0
+                            # AFTER $PAIR392,2 was received and BEFORE Band 2's $PAIRJAM,1!
+                            os.write(self.master_fd, trailing_chunk_lines(range(51, 66), 9999))
+                            os.write(self.master_fd, nmea('PAIRJAM,0'))
+                            # Now emit real Band 2 (BeiDou B1I, stride 10): ~9.5 dB peak (1200 / 400)
+                            os.write(self.master_fd, build_pairjam_stream(
+                                2, 1558100800, 599445, 4092000, 6, 1200, 400, 10, True))
+                    else:
+                        events.append((cid, None))
+                        os.write(self.master_fd, nmea(f'PAIR001,{cid},0'))
+
+        t_pty = threading.Thread(target=responder, daemon=True)
+        t_pty.start()
+        time.sleep(0.25)
+
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            events.clear()
+            code, resp = self.http_req(
+                'POST', '/api/control',
+                json.dumps({'jam_continuous': True, 'jam_bands': [0, 1, 2], 'jam_dwell_ms': 250}),
+            )
+            self.assertEqual(code, 200, resp)
+
+            deadline = time.monotonic() + 5.0
+            wf = None
+            while time.monotonic() < deadline:
+                _, wraw = self.http_req('GET', '/api/waterfall')
+                wf = json.loads(wraw)
+                if all(wf['bands'][str(b)]['count'] >= 1 for b in (0, 1, 2)):
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(wf)
+            self.assertFalse(any(cid == 4 for cid, _ in events), 'must not send PAIR004 between continuous bands')
+
+            # Stop continuous rotation cleanly
+            self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any(cid == 4 for cid, _ in events):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any(cid == 4 for cid, _ in events))
+
+            # Verify every band completed with its OWN start_hz and unpoisoned peak_db!
+            b0 = wf['bands']['0']['sweeps'][0]
+            b1 = wf['bands']['1']['sweeps'][0]
+            b2 = wf['bands']['2']['sweeps'][0]
+            self.assertEqual(b0['start_hz'], 1573369900)
+            self.assertGreaterEqual(b0['peak_db'], 19.0)
+            self.assertLessEqual(b0['peak_db'], 21.0)
+            self.assertEqual(b1['start_hz'], 1596022900)
+            self.assertGreaterEqual(b1['peak_db'], 14.5)
+            self.assertLessEqual(b1['peak_db'], 16.5)
+            self.assertEqual(b2['start_hz'], 1558100800)
+            self.assertGreaterEqual(b2['peak_db'], 8.5)
+            self.assertLessEqual(b2['peak_db'], 10.5)
+        finally:
+            stop_ev.set()
+            t_pty.join(timeout=2.0)
+
 
 class GpsParserAsanUbsanTests(unittest.TestCase):
     def test_c_parser_waterfall_and_rtk_ring_asan_ubsan(self):

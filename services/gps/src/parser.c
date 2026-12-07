@@ -716,6 +716,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			st->jam_peak_mhz = 0.0;
 			st->jam_peak_db = 0.0;
 			st->jam_scanning = 1;
+			st->jam_got_hdr = 1;
 			st->jam_err = 0;
 			st->jam_recorded = 0;
 			st->jam_seq_stride = (st->jam_band == 1) ? 5 : 10;
@@ -725,7 +726,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			 * GPS L1 / BDS B1I use seq stride 10 (1..5, 11..15, ...);
 			 * GLONASS G1 uses seq stride 5 (1..5, 6..10, 11..15, ...). */
 			static const int chunk_offs[5] = { 0, 49, 98, 147, 195 };
-			if (!st->jam_scanning)
+			if (!st->jam_scanning || !st->jam_got_hdr)
 				return;
 			int seq = atoi(f[2]);
 			if (seq >= 1) {
@@ -739,6 +740,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					/* Firmware keeps sweeping past total_sw in mode 2; stop cleanly */
 					st->jam_sweeps_done = total_sw;
 					st->jam_scanning = 0;
+					st->jam_got_hdr = 0;
 					st->jam_err = 0;
 					st->jam_last_ms = now_ms;
 					recompute_jam_stats(st);
@@ -767,6 +769,7 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 					recompute_jam_stats(st);
 					if (sweep == total_sw - 1 && chunk == 4) {
 						st->jam_scanning = 0;
+						st->jam_got_hdr = 0;
 						st->jam_err = 0;
 						gnss_record_waterfall(st, now_ms);
 						if (st->on_jam_done)
@@ -775,14 +778,16 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 				}
 			}
 		} else if (kind == 0) {
-			int was_scanning = st->jam_scanning;
+			if (!st->jam_scanning || !st->jam_got_hdr)
+				return;
 
 			st->jam_scanning = 0;
+			st->jam_got_hdr = 0;
 			st->jam_err = 0;
 			st->jam_last_ms = now_ms;
 			recompute_jam_stats(st);
 			gnss_record_waterfall(st, now_ms);
-			if (was_scanning && st->on_jam_done)
+			if (st->on_jam_done)
 				st->on_jam_done(st->cb_ctx);
 		} else if (kind == 4) {
 			/* On AG3352Q V2.6.0, $PAIRJAM,4 is an interleaved tuning/busy heartbeat on

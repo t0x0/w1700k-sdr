@@ -57,6 +57,14 @@ static double now(void)
 	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
+static uint64_t now_mono_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000ULL + (uint64_t)t.tv_nsec / 1000000ULL;
+}
+
 /* The levels to the driver. 0, or -1 while there is no driver to take them. */
 static int put(struct led_levels l)
 {
@@ -86,7 +94,7 @@ static int read_text(const char *path, char *text, size_t size)
 struct watch {
 	char carrier[96], tx_bytes[96];
 	const char *state, *done, *key;
-	const char *mode_conf, *mode_run, *hints_dir, *hint_file;
+	const char *mode_conf, *mode_run, *hints_dir, *hint_file, *identify_file;
 	unsigned long long last_tx;
 	time_t state_mtime, key_mtime;
 	long state_nsec, key_nsec;
@@ -184,6 +192,30 @@ static void look_tactical(struct watch *w, double now_mono)
 	snprintf(w->tactical_source, sizeof(w->tactical_source), "%.31s", best_src);
 }
 
+/* Device identify request file (monotonic ms expiry). Unlinks stale/expired/malformed files. */
+static void look_identify(struct watch *w, struct led_identify *id, uint64_t t_ms)
+{
+	char text[64];
+	struct stat st;
+	int should_unlink = 0;
+
+	if (!w->identify_file || !w->identify_file[0]) {
+		led_identify_update(id, NULL, t_ms, NULL);
+		return;
+	}
+	if (lstat(w->identify_file, &st) != 0 || !S_ISREG(st.st_mode)) {
+		led_identify_update(id, NULL, t_ms, NULL);
+		return;
+	}
+	if (read_text(w->identify_file, text, sizeof(text)) != 0) {
+		led_identify_update(id, NULL, t_ms, NULL);
+		return;
+	}
+	led_identify_update(id, text, t_ms, &should_unlink);
+	if (should_unlink)
+		unlink(w->identify_file);
+}
+
 /* What the button is doing: looked at every frame, read when it has changed. */
 static void look_key(struct watch *w, struct led_key *k)
 {
@@ -233,13 +265,19 @@ static int report(struct watch *w)
 	static const char *const patterns[] = { "steady", "breathing", "blinking", "rising" };
 	const struct timespec quarter = { .tv_nsec = 250000000L };
 	struct led_status s = { 0 };
+	struct led_identify ident = { 0 };
 	struct led_look l;
+	uint64_t t_ms;
+	int ident_rem;
 
 	look_mode(w);
 	look(w, &s);
 	nanosleep(&quarter, NULL);	/* whether bytes leave the port takes two readings */
 	w->seen_state = 0;
 	look(w, &s);
+	t_ms = now_mono_ms();
+	look_identify(w, &ident, t_ms);
+	ident_rem = led_identify_remaining_s(&ident, t_ms);
 	if (w->mode == LED_MODE_TACTICAL) {
 		look_tactical(w, now());
 		l = led_look_for_tactical(w->tactical_state);
@@ -251,9 +289,11 @@ static int report(struct watch *w)
 	printf("{\"at\":\"led\",\"mode\":\"%s\",\"tactical_state\":\"%s\",\"tactical_source\":",
 	       led_mode_name(w->mode), led_tactical_state_name(w->tactical_state));
 	client_json_string(stdout, w->tactical_source);
-	printf(",\"link\":%d,\"loaded\":%d,\"streaming\":%d,\"ended\":%d,\"unlocked\":%d"
+	printf(",\"identify_active\":%d,\"identify_remaining_s\":%d"
+	       ",\"link\":%d,\"loaded\":%d,\"streaming\":%d,\"ended\":%d,\"unlocked\":%d"
 	       ",\"flowing\":%d,\"reduced\":%d,\"rate_msps\":%d,\"look\":\"%s\",\"hue\":%.0f"
 	       ",\"saturation\":%.2f,\"brightness\":%.2f,\"rainbow_seconds\":%.0f}\n",
+	       ident.active ? 1 : 0, ident_rem,
 	       s.link, s.loaded, s.streaming, s.ended, s.unlocked, s.flowing, s.reduced, s.rate_msps,
 	       patterns[l.pattern], l.colour.h, l.colour.s, l.colour.b, l.turn);
 	return 0;
@@ -271,20 +311,24 @@ static void frame_sleep(void)
 static void run(struct led_engine *e, struct watch *w, const struct led_key *shown, float brightness, double until)
 {
 	struct led_key key = { 0 };
+	struct led_identify ident = { 0 };
 	struct led_levels last = { 0 }, l;
 	struct led_status status = { 0 };
 	struct led_look target;
 	double t, looked = 0;
+	uint64_t t_ms;
 	struct hsb c;
 	int first = 1;
 
 	while (!stopping && (!until || now() < until)) {
 		t = now();
+		t_ms = now_mono_ms();
 		if (w && t - looked >= LOOK_EVERY) {
 			int spoke;
 
 			looked = t;
 			look_mode(w);
+			look_identify(w, &ident, t_ms);
 			spoke = look(w, &status);
 			if (w->mode == LED_MODE_TACTICAL) {
 				look_tactical(w, t);
@@ -303,7 +347,10 @@ static void run(struct led_engine *e, struct watch *w, const struct led_key *sho
 		}
 		if (w)
 			look_key(w, &key);
-		c = led_key_over(led_engine_at(e, t), shown ? shown : &key, t);
+		c = led_engine_at(e, t);
+		if (w)
+			c = led_identify_over(c, &ident, t_ms);
+		c = led_key_over(c, shown ? shown : &key, t);
 		c.b *= brightness;
 		l = hsb_to_levels(c);
 		if (first || memcmp(&l, &last, sizeof(l))) {
@@ -398,7 +445,8 @@ static void demo(float brightness, double seconds)
 static int usage(void)
 {
 	fprintf(stderr, "usage: w1700k-led DEVICE [--state FILE] [--done FILE] [--key FILE] [--iface IF]\n"
-		"       [--mode-conf FILE] [--mode-run FILE] [--hints-dir DIR] [--hint-file FILE] [--brightness B]\n"
+		"       [--mode-conf FILE] [--mode-run FILE] [--hints-dir DIR] [--hint-file FILE]\n"
+		"       [--identify-file FILE] [--brightness B]\n"
 		"       [--demo [SECONDS] | --show H S B | --status]\n");
 	return 2;
 }
@@ -414,7 +462,9 @@ int main(int argc, char **argv)
 		.mode_run = "/run/w1700k-led/mode",
 		.hints_dir = "/run/w1700k-led-hints",
 		.hint_file = "/run/w1700k-led-hint",
+		.identify_file = "/run/w1700k-led/identify",
 	};
+	const char *env_ident = getenv("W1700K_LED_IDENTIFY_FILE");
 	const char *iface = "eth1";
 	float brightness = 0.8f;
 	struct led_engine e;
@@ -422,6 +472,8 @@ int main(int argc, char **argv)
 	double demo_seconds = 0;
 	int i, fd, show = 0, status = 0;
 
+	if (env_ident && env_ident[0])
+		w.identify_file = env_ident;
 	if (argc < 2 || (argv[1][0] == '-' && argv[1][1] != '\0'))
 		return usage();
 	device = argv[1];
@@ -440,6 +492,8 @@ int main(int argc, char **argv)
 			w.hints_dir = argv[++i];
 		} else if (!strcmp(argv[i], "--hint-file") && i + 1 < argc) {
 			w.hint_file = argv[++i];
+		} else if (!strcmp(argv[i], "--identify-file") && i + 1 < argc) {
+			w.identify_file = argv[++i];
 		} else if (!strcmp(argv[i], "--iface") && i + 1 < argc) {
 			iface = argv[++i];
 		} else if (!strcmp(argv[i], "--brightness") && i + 1 < argc) {

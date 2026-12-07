@@ -94,6 +94,21 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .tb-spark{display:flex;align-items:flex-end;gap:2px;height:20px;padding-top:2px}
 .tb-spark-bin{flex:1;background:rgba(88,166,255,.45);border-radius:1px 1px 0 0;min-height:2px}
 .tb-spark-bin.hot{background:var(--warn)}
+.identify-wrap{position:relative;display:inline-flex;align-items:center}
+.identify-btn.active{border-color:var(--acc);box-shadow:0 0 0 1px rgba(88,166,255,.35)}
+.identify-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);flex-shrink:0;animation:identify-blink 1s steps(2,start) infinite}
+@keyframes identify-blink{0%{background:#f85149;box-shadow:0 0 6px #f85149}50%{background:#58a6ff;box-shadow:0 0 6px #58a6ff}100%{background:#f85149;box-shadow:0 0 6px #f85149}}
+.identify-menu{position:absolute;top:calc(100% + 6px);right:0;min-width:290px;max-width:380px;background:var(--card);border:1px solid var(--bd);border-radius:8px;box-shadow:0 10px 28px rgba(1,4,9,.65);padding:6px;z-index:35;display:flex;flex-direction:column;gap:4px}
+.identify-menu[hidden]{display:none}
+.identify-hdr{padding:4px 8px 6px;font-size:11px;color:var(--dim);border-bottom:1px solid var(--bd)}
+.identify-item{width:100%;justify-content:space-between;text-align:left;background:#0d1117;border:1px solid #21262d;border-radius:5px;padding:7px 9px;font-size:12px}
+.identify-item:hover:not(:disabled){border-color:var(--acc);background:#161b22}
+.identify-item-main{display:flex;flex-direction:column;gap:2px;min-width:0}
+.identify-item-title{font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.identify-item-sub{font-size:11px;color:var(--dim)}
+.identify-item-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--acc);flex-shrink:0}
+.identify-sep{height:1px;background:var(--bd);margin:2px 0}
+.identify-stop{width:100%;justify-content:center}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -112,6 +127,10 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
   </div>
   <div class="brand">
     <button id="btn-diag" type="button">Diagnostics</button>
+    <div id="identify-wrap" class="identify-wrap">
+      <button id="btn-identify" class="identify-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Blink a device's front LED red/blue for 60s">Identify &#9662;</button>
+      <div id="identify-menu" class="identify-menu" role="menu" hidden></div>
+    </div>
     <button id="btn-refresh">Refresh</button>
     <button id="btn-stop-all" class="danger">Stop All (Free Radio)</button>
   </div>
@@ -1089,6 +1108,8 @@ function render(data) {
   }
 
   renderHealth(sys);
+  identifyState.lastData = data;
+  syncIdentifyRemaining(sys && typeof sys.identify_remaining_s === 'number' ? sys.identify_remaining_s : 0);
 
   if (editingForm) {
     $('last-upd').textContent = 'Last update: ' + new Date().toLocaleTimeString();
@@ -1653,7 +1674,206 @@ $('btn-logs-copy').addEventListener('click', () => {
 });
 $('btn-logs-hub').addEventListener('click', () => openLogsDrawer('hub', 'Control Hub (w1700k-hubd)'));
 $('logs-modal').addEventListener('click', e => { if (e.target === $('logs-modal')) closeLogsDrawer(); });
-$('btn-diag').addEventListener('click', () => { diagState.open = true; $('diag-modal').className = 'drawer-bg open'; loadDiag(); });
+const identifyState = {open: false, busy: false, remainingS: 0, deadlineMs: 0, lastData: null};
+function identifyRemainingNow() {
+  if (identifyState.deadlineMs <= 0) return 0;
+  return Math.max(0, Math.ceil((identifyState.deadlineMs - Date.now()) / 1000));
+}
+function localDeviceIp(data) {
+  const ifaces = data && data.system && Array.isArray(data.system.interfaces) ? data.system.interfaces : [];
+  for (const ni of ifaces) {
+    if (ni && ni.name === 'eth1' && typeof ni.ipv4 === 'string' && ni.ipv4) return ni.ipv4;
+  }
+  for (const ni of ifaces) {
+    if (ni && !ni.internal && typeof ni.ipv4 === 'string' && ni.ipv4) return ni.ipv4;
+  }
+  if (data && typeof data.listen === 'string') {
+    const h = data.listen.split(':')[0];
+    if (h && h !== '0.0.0.0') return h;
+  }
+  return ncHost();
+}
+function getIdentifyDevices(data) {
+  const sys = (data && data.system) || {};
+  const localSerial = (typeof sys.serial === 'string' && sys.serial.trim()) ? sys.serial.trim() : 'unknown';
+  const localIp = localDeviceIp(data);
+  const localRem = identifyRemainingNow();
+  const nodes = data && data.mesh && Array.isArray(data.mesh.nodes) ? data.mesh.nodes : null;
+  if (nodes && nodes.length > 0) {
+    const list = [];
+    let sawSelf = false;
+    for (const n of nodes) {
+      if (!n || typeof n !== 'object') continue;
+      const isSelf = !!(n.is_self || n.self || n.local);
+      if (isSelf) sawSelf = true;
+      const ser = (typeof n.serial === 'string' && n.serial.trim()) ? n.serial.trim() : (isSelf ? localSerial : (n.id || 'unknown'));
+      const ip = (typeof n.ip === 'string' && n.ip.trim()) ? n.ip.trim() : (isSelf ? localIp : '—');
+      const rem = isSelf ? localRem : (typeof n.identify_remaining_s === 'number' && n.identify_remaining_s > 0 ? Math.round(n.identify_remaining_s) : 0);
+      list.push({serial: ser, ip, isSelf, nodeId: n.id || null, remainingS: rem});
+    }
+    if (!sawSelf) list.unshift({serial: localSerial, ip: localIp, isSelf: true, nodeId: null, remainingS: localRem});
+    if (list.length > 0) return list;
+  }
+  return [{serial: localSerial, ip: localIp, isSelf: true, nodeId: null, remainingS: localRem}];
+}
+function renderIdentifyButton() {
+  const btn = $('btn-identify');
+  if (!btn) return;
+  const rem = identifyRemainingNow();
+  while (btn.firstChild) btn.removeChild(btn.firstChild);
+  if (rem > 0) {
+    btn.className = 'identify-btn active';
+    const dot = document.createElement('span');
+    dot.className = 'identify-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    btn.appendChild(dot);
+    btn.appendChild(document.createTextNode('Identify (' + rem + 's) \u25be'));
+  } else {
+    btn.className = 'identify-btn';
+    btn.appendChild(document.createTextNode('Identify \u25be'));
+  }
+  btn.setAttribute('aria-expanded', identifyState.open ? 'true' : 'false');
+}
+function renderIdentifyMenu() {
+  const menu = $('identify-menu');
+  if (!menu) return;
+  while (menu.firstChild) menu.removeChild(menu.firstChild);
+  const hdr = document.createElement('div');
+  hdr.className = 'identify-hdr';
+  hdr.textContent = 'Select device to blink LED (60s Red/Blue)';
+  menu.appendChild(hdr);
+
+  const devices = getIdentifyDevices(identifyState.lastData);
+  for (const dev of devices) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'identify-item';
+    item.setAttribute('role', 'menuitem');
+    item.disabled = identifyState.busy;
+
+    const main = document.createElement('span');
+    main.className = 'identify-item-main';
+    const title = document.createElement('span');
+    title.className = 'identify-item-title';
+    title.textContent = dev.serial + ' \u00b7 ' + dev.ip + (dev.isSelf ? ' (this unit)' : '');
+    const sub = document.createElement('span');
+    sub.className = 'identify-item-sub';
+    sub.textContent = dev.remainingS > 0
+      ? ('Blinking red/blue \u00b7 ' + dev.remainingS + 's remaining')
+      : 'Blink front LED red/blue for 60s';
+    main.appendChild(title);
+    main.appendChild(sub);
+    item.appendChild(main);
+
+    const badge = document.createElement('span');
+    badge.className = 'identify-item-badge';
+    if (dev.remainingS > 0) {
+      const dot = document.createElement('span');
+      dot.className = 'identify-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      const txt = document.createElement('span');
+      txt.textContent = dev.remainingS + 's';
+      badge.appendChild(dot);
+      badge.appendChild(txt);
+    } else {
+      badge.textContent = '60s';
+    }
+    item.appendChild(badge);
+    item.addEventListener('click', () => triggerIdentify(dev));
+    menu.appendChild(item);
+  }
+
+  if (identifyRemainingNow() > 0) {
+    const sep = document.createElement('div');
+    sep.className = 'identify-sep';
+    menu.appendChild(sep);
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.id = 'btn-identify-stop';
+    stopBtn.className = 'danger identify-stop';
+    stopBtn.setAttribute('role', 'menuitem');
+    stopBtn.disabled = identifyState.busy;
+    stopBtn.textContent = 'Stop Identify';
+    stopBtn.addEventListener('click', stopIdentify);
+    menu.appendChild(stopBtn);
+  }
+}
+function syncIdentifyRemaining(remS) {
+  const r = (typeof remS === 'number' && remS > 0) ? Math.min(300, Math.round(remS)) : 0;
+  identifyState.remainingS = r;
+  identifyState.deadlineMs = r > 0 ? (Date.now() + r * 1000) : 0;
+  renderIdentifyButton();
+  if (identifyState.open) renderIdentifyMenu();
+}
+function openIdentifyMenu() {
+  const menu = $('identify-menu');
+  if (!menu) return;
+  identifyState.open = true;
+  renderIdentifyMenu();
+  menu.hidden = false;
+  renderIdentifyButton();
+}
+function closeIdentifyMenu() {
+  const menu = $('identify-menu');
+  if (!menu) return;
+  identifyState.open = false;
+  menu.hidden = true;
+  renderIdentifyButton();
+}
+async function triggerIdentify(dev) {
+  if (identifyState.busy) return;
+  identifyState.busy = true;
+  renderIdentifyMenu();
+  try {
+    const payload = (!dev.isSelf && dev.nodeId) ? {duration_s: 60, node_id: dev.nodeId} : {duration_s: 60};
+    const r = await fetch('./api/identify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    syncIdentifyRemaining(typeof d.remaining_s === 'number' ? d.remaining_s : 60);
+    closeIdentifyMenu();
+    showToast('Identifying ' + dev.serial + ' (' + dev.ip + ') \u2014 blinking red/blue for 60s', true);
+  } catch (e) {
+    showToast('Identify failed: ' + e.message, false);
+  } finally {
+    identifyState.busy = false;
+    if (identifyState.open) renderIdentifyMenu();
+  }
+}
+async function stopIdentify() {
+  if (identifyState.busy) return;
+  identifyState.busy = true;
+  renderIdentifyMenu();
+  try {
+    const r = await fetch('./api/identify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({stop: true}),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    syncIdentifyRemaining(0);
+    closeIdentifyMenu();
+    showToast('LED identify stopped', true);
+  } catch (e) {
+    showToast('Stop identify failed: ' + e.message, false);
+  } finally {
+    identifyState.busy = false;
+    if (identifyState.open) renderIdentifyMenu();
+  }
+}
+$('btn-identify').addEventListener('click', e => {
+  e.stopPropagation();
+  if (identifyState.open) closeIdentifyMenu();
+  else openIdentifyMenu();
+});
+document.addEventListener('click', e => {
+  if (identifyState.open && !$('identify-wrap').contains(e.target)) closeIdentifyMenu();
+});
+$('btn-diag').addEventListener('click', () => { closeIdentifyMenu(); diagState.open = true; $('diag-modal').className = 'drawer-bg open'; loadDiag(); });
 $('btn-diag-close').addEventListener('click', closeDiagDrawer);
 $('btn-diag-refresh').addEventListener('click', loadDiag);
 $('btn-diag-copy').addEventListener('click', copyDiagReport);
@@ -1667,11 +1887,20 @@ $('btn-cfg-close').addEventListener('click', closeConfigDrawer);
 $('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    if (identifyState.open) closeIdentifyMenu();
     if (logsState.open) closeLogsDrawer();
     if (diagState.open) closeDiagDrawer();
     if (cfgState.svc) closeConfigDrawer();
   }
 });
+setInterval(() => {
+  if (identifyState.deadlineMs > 0) {
+    const rem = identifyRemainingNow();
+    if (rem <= 0) identifyState.deadlineMs = 0;
+    renderIdentifyButton();
+    if (identifyState.open) renderIdentifyMenu();
+  }
+}, 1000);
 $('btn-cfg-apply').addEventListener('click', () => saveConfig(collectCfgValues(), false));
 $('btn-cfg-apply-restart').addEventListener('click', () => saveConfig(collectCfgValues(), true));
 $('btn-cfg-reset').addEventListener('click', () => saveConfig({}, false));

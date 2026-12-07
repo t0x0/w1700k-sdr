@@ -134,11 +134,14 @@ class TacticalLedAndAlertsTest(unittest.TestCase):
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             f'-I{ROOT / "kernel/w1700k_sdr"}',
             f'-I{ROOT / "services/sigwatch/src"}',
+            f'-I{ROOT / "services/common/src"}',
+            f'-I{ROOT / "include/uapi"}',
             f'-I{ROOT / "include"}',
             str(ROOT / 'tests/tactical_led_webhook_check.c'),
             str(ROOT / 'services/sigwatch/src/webhook.c'),
             str(ROOT / 'services/sigwatch/src/engine.c'),
             str(ROOT / 'services/sigwatch/src/rid.c'),
+            str(ROOT / 'services/common/src/triband_occ.c'),
             '-lpthread', '-lm', '-o', str(out),
         ]
         subprocess.run(cmd, check=True)

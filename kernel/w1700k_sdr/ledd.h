@@ -8,6 +8,7 @@
  */
 #ifndef W1700K_LEDD_H
 #define W1700K_LEDD_H
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -837,6 +838,126 @@ static inline struct led_look led_look_for_tactical(enum led_tactical_state st)
 	case LED_TAC_NONE:
 	default:                return searching;
 	}
+}
+
+/* ---- device identify: alternating red / blue front LED blink ----
+ *
+ * Triggered by Control Hub POST /api/identify, which atomically writes a CLOCK_MONOTONIC
+ * expiry timestamp in milliseconds ("<until_ms>\n") to /run/w1700k-led/identify
+ * (overridable via W1700K_LED_IDENTIFY_FILE / --identify-file).
+ *
+ * Checked on w1700k-led's 0.25 s tick in BOTH LED_MODE=sdr and LED_MODE=tactical,
+ * overlaying the base look while strictly preserving the physical paperclip key-slot
+ * overlay above it. Alternates cleanly between bright RED (hue 0) and bright BLUE (hue 240)
+ * every 0.5 s (2 x 0.25 s ticks), then resumes normal LED state when now_ms >= until_ms.
+ */
+#define LED_IDENTIFY_HALF_MS	500ULL		/* 0.5 s red, 0.5 s blue (= 2 x 0.25 s ticks) */
+#define LED_IDENTIFY_DEFAULT_S	60ULL
+#define LED_IDENTIFY_MAX_S	300ULL
+#define LED_IDENTIFY_SANITY_MS	((LED_IDENTIFY_MAX_S + 60ULL) * 1000ULL)
+
+struct led_identify {
+	uint64_t until_ms;	/* CLOCK_MONOTONIC expiry in ms */
+	uint64_t start_ms;	/* CLOCK_MONOTONIC start of current blink session */
+	int active;		/* 1 while actively blinking */
+};
+
+/* Parse "<until_ms>" (monotonic ms). Rejects empty, negative, non-numeric, zero, or trailing junk.
+ * Returns 1 if parsed into *out_until_ms, 0 otherwise. */
+static inline int led_identify_parse(const char *text, uint64_t *out_until_ms)
+{
+	const char *p = text;
+	char *end = NULL;
+	unsigned long long v;
+
+	if (!text || !out_until_ms)
+		return 0;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p < '0' || *p > '9')
+		return 0;
+	errno = 0;
+	v = strtoull(p, &end, 10);
+	if (end == p || errno == ERANGE || v == 0)
+		return 0;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return 0;
+	*out_until_ms = (uint64_t)v;
+	return 1;
+}
+
+/* Update identify state from file text (NULL if absent) at monotonic time now_ms.
+ * Sets *should_unlink = 1 when a file was present but expired or malformed so caller can clean up.
+ * Returns 1 if identify is active, 0 otherwise. */
+static inline int led_identify_update(struct led_identify *id, const char *text, uint64_t now_ms,
+				      int *should_unlink)
+{
+	uint64_t until_ms = 0;
+
+	if (should_unlink)
+		*should_unlink = 0;
+	if (!id)
+		return 0;
+	if (!text) {
+		id->active = 0;
+		id->until_ms = 0;
+		return 0;
+	}
+	if (!led_identify_parse(text, &until_ms) ||
+	    now_ms >= until_ms ||
+	    (until_ms - now_ms) > LED_IDENTIFY_SANITY_MS) {
+		id->active = 0;
+		id->until_ms = 0;
+		if (should_unlink)
+			*should_unlink = 1;
+		return 0;
+	}
+	if (!id->active)
+		id->start_ms = now_ms;
+	id->until_ms = until_ms;
+	id->active = 1;
+	return 1;
+}
+
+/* Remaining whole seconds (rounded up, 0 when inactive or expired). */
+static inline int led_identify_remaining_s(const struct led_identify *id, uint64_t now_ms)
+{
+	uint64_t rem_ms, rem_s;
+
+	if (!id || !id->active || now_ms >= id->until_ms)
+		return 0;
+	rem_ms = id->until_ms - now_ms;
+	rem_s = (rem_ms + 999ULL) / 1000ULL;
+	if (rem_s > LED_IDENTIFY_MAX_S)
+		rem_s = LED_IDENTIFY_MAX_S;
+	return (int)rem_s;
+}
+
+/* Compute alternating bright RED / bright BLUE colour at now_ms.
+ * Returns 1 and writes *out when active, 0 when inactive/expired. */
+static inline int led_identify_at(const struct led_identify *id, uint64_t now_ms, struct hsb *out)
+{
+	uint64_t elapsed;
+	int blue_phase;
+
+	if (!id || !id->active || !out || now_ms >= id->until_ms)
+		return 0;
+	elapsed = now_ms >= id->start_ms ? (now_ms - id->start_ms) : 0ULL;
+	blue_phase = (int)((elapsed / LED_IDENTIFY_HALF_MS) & 1ULL);
+	out->h = blue_phase ? 240.0f : 0.0f;
+	out->s = 1.0f;
+	out->b = 1.0f;
+	return 1;
+}
+
+/* Overlay identify blink over base look (sdr or tactical); paperclip key still overlays above this. */
+static inline struct hsb led_identify_over(struct hsb base, const struct led_identify *id, uint64_t now_ms)
+{
+	struct hsb c;
+
+	return led_identify_at(id, now_ms, &c) ? c : base;
 }
 
 #endif

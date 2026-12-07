@@ -132,3 +132,9 @@ non-expired priority (TTL expiry guarantees a crashed daemon can never stick the
 | **1** | `searching` | **Slow cyan** (4.00 s) | Searching for GPS fix / idle tactical fallback |
 
 The paperclip reset button still overlays both `sdr` and `tactical` modes whenever pressed.
+
+## Device Identify (`POST /api/identify`)
+
+From the Control Hub header, clicking **Identify** (next to **Diagnostics**) opens a device selector dropdown listing each known device with its runtime serial and IP address (one entry on standalone units, or every node when mesh discovery is present). Selecting a device sends `POST /api/identify` (`{"duration_s": 60}`, valid range `1..300`, or `{"stop": true}` to cancel early), which atomically writes a `CLOCK_MONOTONIC` millisecond expiry timestamp to `/run/w1700k-led/identify` (tmpfs, zero NAND writes; overridable via `W1700K_LED_IDENTIFY_FILE` / `--identify-file`).
+
+On `w1700k-led`'s `0.25 s` tick, active identify requests overlay **both** `LED_MODE=sdr` and `LED_MODE=tactical`, alternating cleanly between bright **red** (`0.5 s`) and bright **blue** (`0.5 s`) for the full 60 seconds before automatically unlinking the expired file and resuming the normal LED state. Physical paperclip reset-button presses remain prioritized above identify at all times.

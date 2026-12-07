@@ -791,6 +791,8 @@ static u64 sdr_pump_now(void *ctx)
 
 static int sdr_pump_coalesce_param(void *ctx)
 {
+	if (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS))
+		return 0;
 	return READ_ONCE(pump_coalesce_us);
 }
 
@@ -798,7 +800,8 @@ static bool sdr_pump_sleep(void *ctx, u32 usec)
 {
 	struct sdr_pump_ctx *p = ctx;
 
-	if (!usec || signal_pending(current) || READ_ONCE(p->sdr->removing) ||
+	if (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS) || !usec ||
+	    signal_pending(current) || READ_ONCE(p->sdr->removing) ||
 	    READ_ONCE(p->sdr->ctl_req))
 		return false;
 	/* Interruptible usleep_range so stop signals wake the pump immediately. */

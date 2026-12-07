@@ -69,6 +69,7 @@ MOCK_KERNEL_PCI_SNIPPET = """
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define IS_ENABLED(cfg) (cfg)
 #define TASK_INTERRUPTIBLE 1
 typedef struct { s64 counter; } atomic64_t;
 static inline s64 atomic64_read(const atomic64_t *v) { return v->counter; }
@@ -105,6 +106,8 @@ static int pump_coalesce_us = SDR_PUMP_COALESCE_AUTO;
 static int mock_coalesce_param(void *ctx)
 {
 \t(void)ctx;
+\tif (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS))
+\t\treturn 0;
 \treturn READ_ONCE(pump_coalesce_us);
 }
 
@@ -113,7 +116,8 @@ static bool mock_pump_sleep(void *ctx, u32 usec)
 \tstruct mock_pump_ctx *p = ctx;
 \tvoid *current = NULL;
 
-\tif (!usec || signal_pending(current) || READ_ONCE(p->sdr->removing) ||
+\tif (!IS_ENABLED(CONFIG_HIGH_RES_TIMERS) || !usec ||
+\t    signal_pending(current) || READ_ONCE(p->sdr->removing) ||
 \t    READ_ONCE(p->sdr->ctl_req))
 \t\treturn false;
 \tusleep_range_state(usec, usec + SDR_PUMP_COALESCE_SLACK_US, TASK_INTERRUPTIBLE);
@@ -156,6 +160,7 @@ int main(void)
 \tint n;
 
 \tatomic64_set(&dev.pump_sleeps, 0);
+#if CONFIG_HIGH_RES_TIMERS
 \tif (mock_coalesce_param(&ctx) != -1)
 \t\treturn 1;
 \tif (!mock_pump_sleep(&ctx, 50) || mock_sleep_calls != 1 ||
@@ -173,6 +178,15 @@ int main(void)
 \tmock_coalesce_update(&ctx, 100, 45);
 \tif (dev.pump_coalesce_us != 100 || atomic64_read(&dev.pump_sleeps) != 45)
 \t\treturn 5;
+#else
+\tif (mock_coalesce_param(&ctx) != 0)
+\t\treturn 11;
+\tif (mock_pump_sleep(&ctx, 50) || mock_sleep_calls != 0)
+\t\treturn 12;
+\tmock_coalesce_update(&ctx, 0, 0);
+\tif (dev.pump_coalesce_us != 0 || atomic64_read(&dev.pump_sleeps) != 0)
+\t\treturn 13;
+#endif
 \tn = mock_format_status(&dev, buf, sizeof(buf));
 \tif (n <= 0 || (size_t)n >= sizeof(buf))
 \t\treturn 6;
@@ -242,24 +256,27 @@ class PumpCoalesceTests(unittest.TestCase):
             _write_kernel_stubs(inc)
             src = tmp / 'mock_pci.c'
             src.write_text(MOCK_KERNEL_PCI_SNIPPET)
-            exe = tmp / 'mock_pci'
-            cmd = [
-                GCC, '-std=gnu11', '-D__KERNEL__', '-Os',
-                '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
-                '-I', str(inc), '-I', str(SDR), '-I', str(UAPI), '-I', str(INCLUDE),
-                str(src), '-o', str(exe),
-            ]
-            build = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(build.returncode, 0, build.stderr)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            status = json.loads(run.stdout)
-            self.assertEqual(status['abi'], 5)
-            self.assertEqual(status['driver'], 'w1700k_sdr')
-            self.assertEqual(status['pump_coalesce_us'], 100)
-            self.assertEqual(status['pump_sleeps'], 45)
-            # Must stay well inside Hub diag.c raw[320] buffer.
-            self.assertLess(len(run.stdout), 256)
+            for hrtimers, exp_us, exp_sleeps in ((0, 0, 0), (1, 100, 45)):
+                with self.subTest(CONFIG_HIGH_RES_TIMERS=hrtimers):
+                    exe = tmp / f'mock_pci_{hrtimers}'
+                    cmd = [
+                        GCC, '-std=gnu11', '-D__KERNEL__',
+                        f'-DCONFIG_HIGH_RES_TIMERS={hrtimers}', '-Os',
+                        '-Wall', '-Wextra', '-Werror', '-Wstack-usage=16384',
+                        '-I', str(inc), '-I', str(SDR), '-I', str(UAPI), '-I', str(INCLUDE),
+                        str(src), '-o', str(exe),
+                    ]
+                    build = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(build.returncode, 0, build.stderr)
+                    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    status = json.loads(run.stdout)
+                    self.assertEqual(status['abi'], 5)
+                    self.assertEqual(status['driver'], 'w1700k_sdr')
+                    self.assertEqual(status['pump_coalesce_us'], exp_us)
+                    self.assertEqual(status['pump_sleeps'], exp_sleeps)
+                    # Must stay well inside Hub diag.c raw[320] buffer.
+                    self.assertLess(len(run.stdout), 256)
 
     def test_pci_source_exposes_module_param_and_status_fields(self):
         pci_text = (SDR / 'pci.c').read_text()
@@ -269,6 +286,7 @@ class PumpCoalesceTests(unittest.TestCase):
         self.assertIn(r'\"pump_sleeps\":%llu', pci_text)
         self.assertIn('usleep_range_state(', pci_text)
         self.assertIn('TASK_INTERRUPTIBLE', pci_text)
+        self.assertGreaterEqual(pci_text.count('IS_ENABLED(CONFIG_HIGH_RES_TIMERS)'), 2)
 
     @unittest.skipUnless(have_compiler(), 'needs a C compiler')
     def test_uapi_abi_unchanged_and_strict_c99(self):

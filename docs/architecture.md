@@ -130,9 +130,13 @@ pump only sleeps (`usleep_range_state(us, us + 25, TASK_INTERRUPTIBLE)`) on
 empty sweeps (0 descriptors reaped) when prior sweep backlog is `< 12.5%` of
 the ring and no stop/signal/CTL request is pending, and publishes live
 `pump_coalesce_us` and `pump_sleeps` counters in `read(/dev/w1700k-sdr)` (also
-surfaced in Hub `GET /api/diag`). Rebuilding `w1700k_sdr.ko` (and the kernel,
-optionally with `CONFIG_HIGH_RES_TIMERS=y` for exact 50–100 µs wakeups) via
-`uv run build.py` is required to activate coalescing on a unit.
+surfaced in Hub `GET /api/diag`). Coalescing requires a kernel built with
+`CONFIG_HIGH_RES_TIMERS=y` (`IS_ENABLED(CONFIG_HIGH_RES_TIMERS)`) so short
+sleeps do not round up to coarse jiffy ticks; on kernels without
+`CONFIG_HIGH_RES_TIMERS=y`, the driver fails safe to `0 µs` pure poll
+(`pump_coalesce_us: 0`, `pump_sleeps: 0`). Rebuilding the kernel with
+`CONFIG_HIGH_RES_TIMERS=y` alongside `w1700k_sdr.ko` via `uv run build.py` is
+required to activate coalescing on a unit.
 
 Slower links. The packing follows the speed the unit's egress port negotiates (capped by `export.link_mbps` / `SDR_LINK_MBPS` when a downstream switch or host NIC is slower, with link-down and unknown-speed guards preventing silent 10 GbE fallback, plus automatic piece fragmentation on non-jumbo MTU 1500 links). Every
 chunk packed carries 160 Msps on 5 Gbit/s, lossless and still zero-copy. Below

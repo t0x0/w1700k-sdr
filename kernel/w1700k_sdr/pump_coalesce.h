@@ -145,6 +145,13 @@ static inline void sdr_pump_coalesce_set_param(struct sdr_pump_coalesce *c,
 	if (c->param_us == param_us)
 		return;
 	c->param_us = param_us;
+	if (param_us == 0) {
+		c->win_start_ns = 0;
+		c->win_start_buffers = 0;
+		c->rate_msps = 0;
+		c->active_us = 0;
+		return;
+	}
 	c->active_us = sdr_pump_coalesce_target_us(c->param_us,
 						   c->export_active,
 						   c->no_coalesce,
@@ -163,6 +170,9 @@ static inline void sdr_pump_coalesce_sample(struct sdr_pump_coalesce *c,
 	uint32_t rate_msps;
 
 	if (c->export_active || c->no_coalesce || c->param_us == 0) {
+		c->win_start_ns = 0;
+		c->win_start_buffers = 0;
+		c->rate_msps = 0;
 		c->active_us = 0;
 		return;
 	}

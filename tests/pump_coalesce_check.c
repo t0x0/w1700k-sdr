@@ -132,10 +132,31 @@ static void test_sweep_gating_and_backlog(void)
 	CHECK(c.active_us == 100);
 	CHECK(sdr_pump_coalesce_sweep(&c, 0, false, false) == 100);
 
-	/* Live module param override to 0 immediately disables, and back to -1 restores. */
+	/* Live module param override to 0 resets rate/window to force a fresh warmup. */
 	sdr_pump_coalesce_set_param(&c, 0);
-	CHECK(c.active_us == 0);
+	CHECK(c.active_us == 0 && c.rate_msps == 0 &&
+	      c.win_start_ns == 0 && c.win_start_buffers == 0);
+
+	/* Regression: 80 Msps -> param 0 -> jumps to 320 Msps -> param -1 MUST NOT
+	 * activate stale 100 us or average over stale window; stays 0 us throughout. */
+	sdr_pump_coalesce_sample(&c, 135 * NS_PER_MS, 10000);
+	CHECK(c.active_us == 0 && c.rate_msps == 0 && c.win_start_ns == 0);
 	sdr_pump_coalesce_set_param(&c, SDR_PUMP_COALESCE_AUTO);
+	CHECK(c.active_us == 0); /* fresh warmup: never uses stale 80 Msps */
+	sdr_pump_coalesce_sample(&c, 140 * NS_PER_MS, 11000);
+	CHECK(c.active_us == 0 && c.win_start_ns == 140 * NS_PER_MS);
+	sdr_pump_coalesce_sample(&c, 150 * NS_PER_MS, 11000 + 1563); /* 320 Msps */
+	CHECK(c.rate_msps >= 318 && c.rate_msps <= 322);
+	CHECK(c.active_us == 0);
+
+	/* Toggle 0 -> -1 while at 80 Msps: stays 0 during fresh warmup, then 100 us. */
+	sdr_pump_coalesce_set_param(&c, 0);
+	sdr_pump_coalesce_set_param(&c, SDR_PUMP_COALESCE_AUTO);
+	CHECK(c.active_us == 0);
+	sdr_pump_coalesce_sample(&c, 160 * NS_PER_MS, 20000);
+	CHECK(c.active_us == 0);
+	sdr_pump_coalesce_sample(&c, 170 * NS_PER_MS, 20000 + 391);
+	CHECK(c.rate_msps >= 78 && c.rate_msps <= 82);
 	CHECK(c.active_us == 100);
 
 	/* Live module param override > 500 clamps cleanly. */
@@ -143,7 +164,7 @@ static void test_sweep_gating_and_backlog(void)
 	CHECK(c.active_us == 500);
 
 	/* Overflow protection on pathological completion delta. */
-	sdr_pump_coalesce_sample(&c, 140 * NS_PER_MS, UINT64_MAX);
+	sdr_pump_coalesce_sample(&c, 180 * NS_PER_MS, UINT64_MAX);
 	CHECK(c.rate_msps == UINT32_MAX);
 	CHECK(c.active_us == 0);
 }

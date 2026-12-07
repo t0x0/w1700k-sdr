@@ -10,7 +10,7 @@ import tarfile
 from .console import StepFailed
 
 FORMAT = 1
-LOADER, ROOT = 'w1700k-loader-b.itb', 'rootfs.squashfs'
+LOADER, ROOT, SIG = 'w1700k-loader-b.itb', 'rootfs.squashfs', 'manifest.sig'
 LIMIT = 64 << 20
 
 
@@ -19,7 +19,9 @@ def read(path):
     try:
         with tarfile.open(path, mode='r:') as archive:
             members = {m.name: m for m in archive.getmembers()}
-            if set(members) != {'manifest.json', LOADER, ROOT} or not all(m.isfile() for m in members.values()):
+            required = {'manifest.json', LOADER, ROOT}
+            allowed = required | {SIG}
+            if not (required <= set(members) <= allowed) or not all(m.isfile() for m in members.values()):
                 raise StepFailed(f'{path} is not a W1700K update archive: it holds {sorted(members)}')
             if any(m.size > LIMIT for m in members.values()):
                 raise StepFailed(f'{path}: a member is larger than any image of a unit')
@@ -28,6 +30,7 @@ def read(path):
         raise StepFailed(f'{path} cannot be read as an update archive: {error}') from None
     try:
         manifest = json.loads(data.pop('manifest.json'))
+        data.pop(SIG, None)
         listed = manifest['files']
         partitions = {name: tuple(span) for name, span in manifest['partitions'].items()}
         if manifest['format'] != FORMAT:

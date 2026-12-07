@@ -65,6 +65,11 @@ def main(argv=None):
     parser.add_argument('--no-rollback', action='store_true',
                         help='with --ssh or --bundle: stage rootfs.new without keeping a rootfs.old '
                              'rollback copy in durable storage (needed on W25N04LV 256 KiB-block NAND)')
+    parser.add_argument('--verify-key', metavar='PUBKEY',
+                        help='optional Ed25519 public key file (or inline key) to verify release '
+                             'bundle / rootfs manifest.sig provenance before flashing')
+    parser.add_argument('--sig', metavar='FILE', type=Path,
+                        help='optional explicit manifest.sig path when --verify-key is used')
     args = parser.parse_args(argv)
     if args.list_ports:
         ports = session.available_ports()
@@ -90,6 +95,8 @@ def main(argv=None):
         parser.error('--ssh updates the root or the loader: use it with --rootfs, --loader or both')
     if args.no_rollback and not (args.bundle or (args.ssh and args.rootfs)):
         parser.error('--no-rollback applies only to network rootfs updates (--rootfs --ssh, --ssh, or --bundle)')
+    if args.sig and not args.verify_key:
+        parser.error('--sig requires --verify-key')
     settings = session.settings_from(args)
     try:
         if args.detect_only:
@@ -97,12 +104,25 @@ def main(argv=None):
         if args.bundle or (args.ssh and args.loader and args.rootfs):
             return remote.run_joint(settings, args.unit, authorized_key=args.authorized_key,
                                     bundle_path=args.bundle, no_login_key=args.no_login_key,
-                                    no_rollback=args.no_rollback)
+                                    no_rollback=args.no_rollback,
+                                    verify_key=args.verify_key, sig_path=args.sig)
         if args.ssh and args.loader:
-            return remote.run_loader(settings, args.unit, authorized_key=args.authorized_key)
+            return remote.run_loader(settings, args.unit, authorized_key=args.authorized_key,
+                                     verify_key=args.verify_key, sig_path=args.sig)
         if args.ssh:
             return remote.run(settings, args.unit, authorized_key=args.authorized_key,
-                              no_login_key=args.no_login_key, no_rollback=args.no_rollback)
+                              no_login_key=args.no_login_key, no_rollback=args.no_rollback,
+                              verify_key=args.verify_key, sig_path=args.sig)
+        if args.verify_key:
+            to_verify = []
+            if args.rootfs or args.system:
+                to_verify.append(config.ROOTFS)
+            if args.fit or args.system:
+                to_verify.append(config.SYSTEM_FIT)
+            if args.loader:
+                to_verify.append(config.LOADER)
+            if to_verify:
+                remote.verify_release_images(args.verify_key, files=to_verify, sig_path=args.sig)
         return update.run(settings, args.unit, fit=args.fit or args.system,
                           rootfs=args.rootfs or args.system, durable=args.durable,
                           loader=args.loader, recovery=args.recovery,

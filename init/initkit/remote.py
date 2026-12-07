@@ -12,6 +12,7 @@ The loader must be one that applies staged updates; an older one is updated once
 over the serial console (init/flash --loader).
 """
 import hashlib
+import importlib.util
 from pathlib import Path
 import re
 import shlex
@@ -21,6 +22,34 @@ import time
 
 from . import bundle, config, layout, provision
 from .console import StepFailed
+
+
+def _load_release_sign():
+    path = config.ROOT / 'tools/release_sign.py'
+    spec = importlib.util.spec_from_file_location('w1700k_release_sign', path)
+    if spec is None or spec.loader is None:
+        raise StepFailed(f'cannot load signing verifier at {path}')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def verify_release_images(verify_key, bundle_path=None, files=None, sig_path=None):
+    """Opt-in Ed25519 provenance verification of release bundles or image files."""
+    if not verify_key:
+        return
+    rs = _load_release_sign()
+    try:
+        pub = rs.load_public_key(verify_key)
+        if bundle_path is not None:
+            rs.verify_bundle(Path(bundle_path), pub, sig_path=sig_path)
+            print(f'flash: verified Ed25519 signature of {Path(bundle_path).name} ({rs.key_fingerprint(pub)})')
+        elif files:
+            rs.verify_files([Path(p) for p in files], pub, sig_path=sig_path)
+            names = ', '.join(Path(p).name for p in files)
+            print(f'flash: verified Ed25519 signature of {names} ({rs.key_fingerprint(pub)})')
+    except rs.SignatureError as error:
+        raise StepFailed(f'signature verification failed: {error}') from None
 
 SCRIPT = config.ROOT / 'platform/rootfs/overlay/usr/sbin/system-update'
 STAGING = '/work/system-update.squashfs'      # in RAM on the unit
@@ -107,8 +136,9 @@ def wait(link, answering, seconds, clock, sleep):
 
 
 def run(settings, serial=None, authorized_key=None, link=None, clock=time.monotonic, sleep=time.sleep,
-        no_login_key=False, no_rollback=False):
+        no_login_key=False, no_rollback=False, verify_key=None, sig_path=None):
     config.require_images(config.ROOTFS)
+    verify_release_images(verify_key, files=[config.ROOTFS], sig_path=sig_path)
     serial = config.pick_unit(settings.data_dir, serial)
     directory = config.unit_dir(settings.data_dir, serial)
     image, _ = provision.provision(directory, authorized_key, address=settings.device_ip,
@@ -205,12 +235,18 @@ def check_layout(link, expected=None):
 
 
 def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link=None,
-              clock=time.monotonic, sleep=time.sleep, no_login_key=False, no_rollback=False):
+              clock=time.monotonic, sleep=time.sleep, no_login_key=False, no_rollback=False,
+              verify_key=None, sig_path=None):
     """The loader and the root in one go, with one reboot: from the update archive at
     `bundle_path` (init/flash --bundle), or from this build's images. Both are staged, the
     first loader writes and starts the second, which writes the root, and once the system is
     up on both they are confirmed together. A part that is already what the unit has is left
     out; what is not confirmed is undone by the next boot, each part as it is alone."""
+    if bundle_path is not None:
+        verify_release_images(verify_key, bundle_path=bundle_path, sig_path=sig_path)
+    else:
+        config.require_images(config.ROOTFS, config.LOADER_B)
+        verify_release_images(verify_key, files=[config.ROOTFS, config.LOADER_B], sig_path=sig_path)
     serial = config.pick_unit(settings.data_dir, serial)
     directory = config.unit_dir(settings.data_dir, serial)
     layout = None
@@ -329,12 +365,13 @@ def confirm_joint(link, root, loader, storage=None):
 
 
 def run_loader(settings, serial=None, authorized_key=None, link=None, clock=time.monotonic,
-               sleep=time.sleep):
+               sleep=time.sleep, verify_key=None, sig_path=None):
     """A newer loader over ssh: the second loader (config.LOADER_B) is staged, the unit's first
     loader writes it to `loader-b` at the reboot and starts it, and once the system is up on
     it, it is confirmed. One that is never confirmed is removed by the first loader at the
     next boot; the loader stock boots is not written here at all."""
     config.require_images(config.LOADER_B)
+    verify_release_images(verify_key, files=[config.LOADER_B], sig_path=sig_path)
     serial = config.pick_unit(settings.data_dir, serial)
     directory = config.unit_dir(settings.data_dir, serial)
     data = config.LOADER_B.read_bytes()

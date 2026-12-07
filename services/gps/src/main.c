@@ -512,6 +512,7 @@ static void pair_queue_apply_mode(struct gpsd_app *app, enum gps_op_mode mode, i
 /* Exit $PAIR392 scan cleanly via hot-start ($PAIR004) and restore active mode + 1 Hz AGC */
 static void pair_queue_exit_jam_scan(struct gpsd_app *app, uint64_t now)
 {
+	app->st.jam_in_scan_mode = 0;
 	app->pq_head = 0;
 	app->pq_count = 0;
 	app->pq_hold_until_ms = 0;
@@ -534,8 +535,10 @@ static void start_jam_scan_band(struct gpsd_app *app, int band, uint64_t now)
 	app->st.jam_peak_mhz = 0.0;
 	app->st.jam_peak_db = 0.0;
 	app->st.jam_scanning = 1;
+	app->st.jam_in_scan_mode = 1;
 	app->st.jam_err = 0;
 	app->st.jam_recorded = 0;
+	app->st.jam_seq_stride = (band == 1) ? 5 : 10;
 	app->st.jam_req_ms = now;
 	app->st.jam_next_ms = 0;
 	char jcmd[32];
@@ -579,9 +582,13 @@ static void on_jam_done(void *ctx)
 	struct gpsd_app *app = (struct gpsd_app *)ctx;
 	uint64_t now = now_ms();
 
-	if (!app->st.jam_err)
+	if (app->st.jam_continuous) {
+		/* Switch directly to the next $PAIR392 band after dwell without $PAIR004
+		 * so AG3352Q stays in scan mode cleanly across GPS L1 / GLO G1 / BDS B1I. */
+		schedule_next_jam_band(app, now);
+	} else if (!app->st.jam_err) {
 		pair_queue_exit_jam_scan(app, now);
-	schedule_next_jam_band(app, now);
+	}
 }
 
 static void pair_queue_query_info(struct gpsd_app *app)
@@ -633,7 +640,7 @@ static void pair_restore_safe_on_exit(struct gpsd_app *app)
 {
 	if (app->uart_fd < 0 || !app->uart_writable)
 		return;
-	if (app->st.jam_scanning) {
+	if (app->st.jam_scanning || app->st.jam_in_scan_mode) {
 		char pkt[32];
 		size_t n = format_pair_pkt("PAIR004", pkt, sizeof(pkt));
 		if (n > 0) {
@@ -1667,10 +1674,9 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 					jam_rotation_tick(app, now);
 				} else if (!app->st.jam_continuous) {
 					app->st.jam_next_ms = 0;
-					if (app->st.jam_scanning) {
-						app->st.jam_scanning = 0;
+					app->st.jam_scanning = 0;
+					if (app->st.jam_in_scan_mode)
 						pair_queue_exit_jam_scan(app, now);
-					}
 				}
 			}
 			app->st.dirty = 1;
@@ -2087,11 +2093,13 @@ int main(int argc, char **argv)
 			int had_sweeps = app->st.jam_sweeps_done > 0;
 			app->st.jam_scanning = 0;
 			app->st.jam_err = !had_sweeps;
-			if (had_sweeps) {
+			if (had_sweeps)
 				gnss_record_waterfall(&app->st, now);
+			if (app->st.jam_continuous) {
+				schedule_next_jam_band(app, now);
+			} else if (had_sweeps || app->st.jam_in_scan_mode) {
 				pair_queue_exit_jam_scan(app, now);
 			}
-			schedule_next_jam_band(app, now);
 		}
 		jam_rotation_tick(app, now);
 		if (now >= app->last_sse_ms + 500) {

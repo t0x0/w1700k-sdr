@@ -718,16 +718,22 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			st->jam_scanning = 1;
 			st->jam_err = 0;
 			st->jam_recorded = 0;
+			st->jam_seq_stride = (st->jam_band == 1) ? 5 : 10;
 			st->jam_req_ms = now_ms;
 		} else if (kind == 2 && nf >= 4) {
-			/* $PAIRJAM,2,<seq>,<b0>,<b1>,... (5 chunks/sweep, 231 bins/sweep) */
+			/* $PAIRJAM,2,<seq>,<b0>,<b1>,... (5 chunks/sweep, 231 bins/sweep).
+			 * GPS L1 / BDS B1I use seq stride 10 (1..5, 11..15, ...);
+			 * GLONASS G1 uses seq stride 5 (1..5, 6..10, 11..15, ...). */
 			static const int chunk_offs[5] = { 0, 49, 98, 147, 195 };
 			if (!st->jam_scanning)
 				return;
 			int seq = atoi(f[2]);
 			if (seq >= 1) {
-				int sweep = (seq - 1) / 10;
-				int chunk = (seq - 1) % 10;
+				if (st->jam_seq_stride != 5 && seq >= 6 && seq <= 10)
+					st->jam_seq_stride = 5;
+				int stride = (st->jam_seq_stride == 5) ? 5 : 10;
+				int sweep = (seq - 1) / stride;
+				int chunk = (seq - 1) % stride;
 				int total_sw = st->jam_sweeps_total > 0 ? st->jam_sweeps_total : 10;
 				if (sweep >= total_sw) {
 					/* Firmware keeps sweeping past total_sw in mode 2; stop cleanly */
@@ -779,12 +785,9 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 			if (was_scanning && st->on_jam_done)
 				st->on_jam_done(st->cb_ctx);
 		} else if (kind == 4) {
-			int was_scanning = st->jam_scanning;
-
-			st->jam_scanning = 0;
-			st->jam_err = 1;
-			if (was_scanning && st->on_jam_done)
-				st->on_jam_done(st->cb_ctx);
+			/* On AG3352Q V2.6.0, $PAIRJAM,4 is an interleaved tuning/busy heartbeat on
+			 * GLONASS G1 & BeiDou B1I (both before $PAIRJAM,1 and between sweeps) —
+			 * ignore without aborting so the 25 s scan timeout handles stuck scans. */
 		}
 	}
 	st->dirty = 1;

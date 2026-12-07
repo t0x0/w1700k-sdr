@@ -38,17 +38,25 @@ def free_port():
         return s.getsockname()[1]
 
 
-def build_pairjam_stream(band, start_hz, spur_sw=5, spur_val=4800, floor_val=400):
-    """Build a synthetic 10-sweep $PAIRJAM stream for a given L1 constellation band."""
+def build_pairjam_stream(band, start_hz, step_hz=410025, bw_hz=2046000,
+                         spur_sw=5, spur_val=4800, floor_val=400,
+                         seq_stride=10, emit_jam4=False):
+    """Build a realistic AG3352Q V2.6.0 10-sweep $PAIRJAM stream for a constellation band."""
     out = bytearray()
-    out.extend(nmea(f'PAIRJAM,1,1,{start_hz},10,410025,2046000,{band + 1}'))
+    if emit_jam4:
+        # Live AG3352Q emits $PAIRJAM,4*54 tuning/busy heartbeat before $PAIRJAM,1 on GLO/BDS
+        out.extend(nmea('PAIRJAM,4'))
+    out.extend(nmea(f'PAIRJAM,1,1,{start_hz},10,{step_hz},{bw_hz},1'))
     chunk_lens = [49, 49, 49, 48, 36]
     for sw in range(10):
+        if emit_jam4 and sw in (1, 3, 6):
+            # Interleaved $PAIRJAM,4 heartbeat between sweeps on GLONASS G1 / BeiDou B1I
+            out.extend(nmea('PAIRJAM,4'))
         out.extend(nmea('PAIRJAM,3,1'))
         for ch, clen in enumerate(chunk_lens):
             if ch == 4:
                 out.extend(b'\x04$+#\x90\x01\xb2\xdc\xc7]\x08R\x00\x00\xd3\x00\x20\xff\x01\x02')
-            seq = sw * 10 + ch + 1
+            seq = sw * seq_stride + ch + 1
             bins = [floor_val] * clen
             if sw == spur_sw and ch == 1:
                 bins[12] = spur_val
@@ -256,12 +264,13 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         finally:
             c.close()
 
-    def pump_pty_responder(self, stop_ev, seen_pair392):
-        """Mock AG3352Q responder: ACKs all $PAIR commands and emits synthetic $PAIRJAM sweeps."""
+    def pump_pty_responder(self, stop_ev, seen_cmds):
+        """Mock AG3352Q V2.6.0 responder with exact per-band stride, step_hz, and $PAIRJAM,4 heartbeats."""
+        # (start_hz, step_hz, bw_hz, spur_sw, spur_val, seq_stride, emit_jam4)
         band_params = {
-            0: (1573369900, 5, 4800),  # GPS L1 (~21.6 dB spur)
-            1: (1600000000, 4, 2400),  # GLONASS G1 (~15.6 dB spur)
-            2: (1559050000, 6, 1200),  # BeiDou B1I (~9.5 dB clean)
+            0: (1573369900, 410025, 2046000, 5, 4800, 10, False),  # GPS L1 (~21.6 dB spur, stride 10)
+            1: (1596022900, 1195425, 8334500, 7, 2400, 5, True),   # GLONASS G1 (~15.6 dB, stride 5 + PAIRJAM,4!)
+            2: (1558100800, 599445, 4092000, 6, 1200, 10, True),   # BeiDou B1I (~9.5 dB, stride 10 + PAIRJAM,4!)
         }
         buf = ''
         while not stop_ev.is_set():
@@ -288,11 +297,14 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
                 os.write(self.master_fd, nmea(f'PAIR001,{cid},0'))
                 if cid == 392 and len(parts) >= 2 and parts[1].isdigit():
                     b = int(parts[1])
-                    seen_pair392.append(b)
-                    # Emit live AGC right before sweep so agc_avg is recorded
+                    seen_cmds.append((392, b))
                     os.write(self.master_fd, nmea('PAIRAGC,1000,5200,5220,5180,5200,0,4,1'))
-                    start_hz, spur_sw, spur_val = band_params.get(b, (1573369900, 5, 400))
-                    os.write(self.master_fd, build_pairjam_stream(b, start_hz, spur_sw, spur_val, 400))
+                    st_hz, step_hz, bw_hz, spur_sw, spur_val, stride, jam4 = band_params.get(
+                        b, (1573369900, 410025, 2046000, 5, 400, 10, False))
+                    os.write(self.master_fd, build_pairjam_stream(
+                        b, st_hz, step_hz, bw_hz, spur_sw, spur_val, 400, stride, jam4))
+                else:
+                    seen_cmds.append((cid, None))
 
     def test_continuous_3band_waterfall_rotation_and_sse_events(self):
         # 1. Boot default: continuous rotation MUST be OFF
@@ -321,8 +333,8 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
 
         # 2. Start background PTY responder and SSE listener
         stop_ev = threading.Event()
-        seen_bands = []
-        t_pty = threading.Thread(target=self.pump_pty_responder, args=(stop_ev, seen_bands), daemon=True)
+        seen_cmds = []
+        t_pty = threading.Thread(target=self.pump_pty_responder, args=(stop_ev, seen_cmds), daemon=True)
         t_pty.start()
 
         sse_wf_events = []
@@ -359,7 +371,16 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         time.sleep(0.25)
 
         try:
-            # 3. Enable opt-in continuous 3-band rotation (short dwell for fast deterministic test)
+            # Wait for init PAIR queue to drain before starting continuous rotation
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            seen_cmds.clear()
+            # 3. Enable opt-in continuous 3-band rotation (direct $PAIR392 0->1->2, NO $PAIR004 between bands!)
             code, resp = self.http_req(
                 'POST', '/api/control',
                 json.dumps({'jam_continuous': True, 'jam_bands': [0, 1, 2], 'jam_dwell_ms': 150}),
@@ -367,8 +388,8 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
             self.assertEqual(code, 200, resp)
             self.assertTrue(json.loads(resp)['jam_continuous'])
 
-            # Wait until all 3 bands (0, 1, 2) have completed a full sweep and entered the waterfall ring
-            deadline = time.monotonic() + 10.0
+            # Wait until all 3 bands (0, 1, 2) have completed a full 10-sweep scan and entered the waterfall ring
+            deadline = time.monotonic() + 8.0
             wf = None
             while time.monotonic() < deadline:
                 _, wraw = self.http_req('GET', '/api/waterfall')
@@ -376,20 +397,28 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
                 counts = [wf['bands'][str(b)]['count'] for b in (0, 1, 2)]
                 if all(c >= 1 for c in counts):
                     break
-                time.sleep(0.15)
+                time.sleep(0.10)
 
             self.assertIsNotNone(wf)
             self.assertTrue(wf['continuous'])
+            # Must NOT have issued $PAIR004 between bands while rotating continuously!
+            pair004_during = [c for c, _ in seen_cmds if c == 4]
+            self.assertEqual(pair004_during, [], f'unexpected $PAIR004 during continuous rotation: {seen_cmds}')
+            p392_bands = [b for c, b in seen_cmds if c == 392]
+            self.assertEqual(p392_bands[:3], [0, 1, 2])
+
             for b in (0, 1, 2):
                 binfo = wf['bands'][str(b)]
-                self.assertGreaterEqual(binfo['count'], 1, f'band {b} missing sweep; seen={seen_bands}')
+                self.assertGreaterEqual(binfo['count'], 1, f'band {b} missing sweep; seen={seen_cmds}')
                 sw = binfo['sweeps'][-1]
                 self.assertEqual(len(sw['bins_db']), 200)
                 self.assertEqual(sw['agc_avg'], 5200)
-            # Check distinct per-band peak dB levels
+            # Check distinct per-band peak dB & real AG3352Q frequency ranges (incl. GLONASS odd sweep 7!)
             self.assertGreater(wf['bands']['0']['sweeps'][-1]['peak_db'], 20.0)
             self.assertGreater(wf['bands']['1']['sweeps'][-1]['peak_db'], 14.0)
+            self.assertGreater(wf['bands']['1']['sweeps'][-1]['peak_mhz'], 1603.0)
             self.assertLess(wf['bands']['2']['sweeps'][-1]['peak_db'], 12.0)
+            self.assertGreater(wf['bands']['2']['sweeps'][-1]['peak_mhz'], 1560.0)
 
             # Single-band filtered endpoint
             code, b1_raw = self.http_req('GET', '/api/waterfall?band=1&limit=1')
@@ -403,10 +432,16 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
             ev_bands = {ev['band'] for ev in sse_wf_events}
             self.assertTrue({0, 1, 2}.issubset(ev_bands), f'SSE waterfall bands={ev_bands}')
 
-            # Stop rotation & clear waterfall
+            # Stopping continuous rotation MUST issue $PAIR004 recovery!
             code, resp = self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
             self.assertEqual(code, 200)
             self.assertFalse(json.loads(resp)['jam_continuous'])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any(c == 4 for c, _ in seen_cmds):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any(c == 4 for c, _ in seen_cmds), 'stopping continuous mode must send $PAIR004')
 
             code, resp = self.http_req('POST', '/api/control', json.dumps({'action': 'jam_waterfall_clear'}))
             self.assertEqual(code, 200)
@@ -495,8 +530,8 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         self.assertEqual(rs3['epochs'], 0)
         self.assertFalse(rs3['ref']['custom'])
 
-    def test_continuous_rotation_nack_and_pairjam_error_no_spin_loop(self):
-        """$PAIR001,392,3 NACK, $PAIRJAM,4 error, and early $PAIRJAM,0 must dwell & advance without spinning."""
+    def test_continuous_rotation_nack_and_pairjam_heartbeat_no_spin_loop(self):
+        """$PAIR001,392,3 NACK dwells & advances without spinning; $PAIRJAM,4 heartbeat is ignored; early $PAIRJAM,0 advances."""
         stop_ev = threading.Event()
         events = []  # list of (timestamp, cmd_id, band_or_none)
 
@@ -528,17 +563,18 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
                         b = int(parts[1])
                         events.append((now_t, 392, b))
                         if b == 0:
-                            # Band 0: NACK (unsupported)
+                            # Band 0: NACK (unsupported) -> must dwell and advance, never spin!
                             os.write(self.master_fd, nmea('PAIR001,392,3'))
                         elif b == 1:
-                            # Band 1: ACK, start header, then $PAIRJAM,4 scan error
+                            # Band 1 (GLONASS G1): ACK + $PAIRJAM,4 heartbeats + stride-5 10 sweeps
                             os.write(self.master_fd, nmea('PAIR001,392,0'))
-                            os.write(self.master_fd, nmea('PAIRJAM,1,1,1600000000,10,410025,2046000,2'))
-                            os.write(self.master_fd, nmea('PAIRJAM,4'))
+                            os.write(self.master_fd, build_pairjam_stream(
+                                1, 1596022900, 1195425, 8334500, 3, 2800, 400, 5, True))
                         else:
-                            # Band 2: ACK, 1 sweep chunk, then early $PAIRJAM,0 termination
+                            # Band 2 (BeiDou B1I): ACK + $PAIRJAM,4 heartbeat + 1 chunk + early $PAIRJAM,0
                             os.write(self.master_fd, nmea('PAIR001,392,0'))
-                            os.write(self.master_fd, nmea('PAIRJAM,1,1,1559050000,10,410025,2046000,3'))
+                            os.write(self.master_fd, nmea('PAIRJAM,4'))
+                            os.write(self.master_fd, nmea('PAIRJAM,1,1,1558100800,10,599445,4092000,1'))
                             bins = ','.join(['400'] * 49)
                             os.write(self.master_fd, nmea(f'PAIRJAM,2,1,{bins}'))
                             os.write(self.master_fd, nmea('PAIRJAM,0'))
@@ -551,7 +587,6 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
         time.sleep(0.25)
 
         try:
-            # Wait for init PAIR queue to drain before enabling rotation
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 _, sraw = self.http_req('GET', '/api/status')
@@ -559,37 +594,45 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
                     break
                 time.sleep(0.05)
 
+            events.clear()
             code, resp = self.http_req(
                 'POST', '/api/control',
                 json.dumps({'jam_continuous': True, 'jam_bands': [0, 1, 2], 'jam_dwell_ms': 450}),
             )
             self.assertEqual(code, 200, resp)
 
-            # Wait until all 3 bands (0 -> 1 -> 2) have been attempted + PAIR004 recovery for band 2
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 b_seq = [b for _, cid, b in events if cid == 392]
-                got_p004 = any(cid == 4 for _, cid, _ in events)
-                if len(b_seq) >= 3 and got_p004:
+                _, wraw = self.http_req('GET', '/api/waterfall')
+                wf = json.loads(wraw)
+                if len(b_seq) >= 3 and wf['bands']['1']['count'] >= 1 and wf['bands']['2']['count'] >= 1:
                     break
                 time.sleep(0.05)
 
+            # No $PAIR004 between bands while rotating continuously!
+            self.assertFalse(any(cid == 4 for _, cid, _ in events), 'must not send PAIR004 between continuous bands')
+
+            # Stop continuous rotation -> must send $PAIR004 to leave scan mode
             self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any(cid == 4 for _, cid, _ in events):
+                    break
+                time.sleep(0.05)
 
             p392 = [(ts, b) for ts, cid, b in events if cid == 392]
             self.assertGreaterEqual(len(p392), 3, f'expected bands 0->1->2, got {p392}')
-            # No tight spin loop: total PAIR392 commands over ~1.5-2s must stay strictly bounded!
             self.assertLessEqual(len(p392), 6, f'spin loop detected: {len(p392)} PAIR392 cmds')
-            # Must advance cleanly across bands 0 -> 1 -> 2
             self.assertEqual([b for _, b in p392[:3]], [0, 1, 2])
-            # Dwell spacing between 0->1 (NACK) and 1->2 ($PAIRJAM,4) must be >= 350 ms (configured 450 ms)
             self.assertGreaterEqual(p392[1][0] - p392[0][0], 0.35)
             self.assertGreaterEqual(p392[2][0] - p392[1][0], 0.35)
-            # Early $PAIRJAM,0 on band 2 must trigger $PAIR004 recovery & record partial sweep
-            self.assertTrue(any(cid == 4 for _, cid, _ in events), 'missing PAIR004 after early PAIRJAM,0')
-            _, wraw = self.http_req('GET', '/api/waterfall?band=2')
-            wf2 = json.loads(wraw)
-            self.assertEqual(wf2['bands']['2']['count'], 1)
+            self.assertTrue(any(cid == 4 for _, cid, _ in events), 'stopping continuous mode must send PAIR004')
+            _, wraw = self.http_req('GET', '/api/waterfall')
+            wf = json.loads(wraw)
+            self.assertEqual(wf['bands']['1']['count'], 1)
+            self.assertGreater(wf['bands']['1']['sweeps'][0]['peak_db'], 15.0)
+            self.assertEqual(wf['bands']['2']['count'], 1)
         finally:
             stop_ev.set()
             t_pty.join(timeout=2.0)

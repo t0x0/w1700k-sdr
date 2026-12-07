@@ -273,6 +273,7 @@ struct sw_gnss_state {
 	uint64_t last_spoof_alert_ms;
 	int jamming_active;
 	int spoofing_active;
+	int fix_3d;
 };
 
 /* Normalized cross-service datagram event (event_bus.c) */
@@ -472,6 +473,16 @@ struct sw_engine {
 	struct sw_gnss_state gnss;
 	struct sw_bus_rl bus_rl[SW_BUS_MAX_SOURCES];
 	int n_bus_rl;
+
+	/* Tactical LED & opt-in async webhook hooks */
+	uint64_t last_droneid_ms;
+	struct sw_webhook *webhook;
+	void (*webhook_enqueue_fn)(struct sw_webhook *wh, enum sw_cat cat, const char *severity,
+				   const char *message, uint64_t count, const char *source,
+				   uint64_t mono_ms, uint64_t wall_ms, int bypass_cooldown);
+	void (*webhook_snap_fn)(struct sw_webhook *wh, int *enabled, char *target, size_t target_cap,
+				uint64_t *sent, uint64_t *errors, uint64_t *dropped,
+				uint64_t *rate_limited, uint64_t *cooldown_ms);
 };
 
 /* Helpers */
@@ -612,11 +623,70 @@ struct sw_bus_thread {
 int sw_bus_start(struct sw_bus_thread *bt, struct sw_engine *e, const char *sock_path, atomic_int *stopping);
 void sw_bus_stop(struct sw_bus_thread *bt);
 
+/* Opt-in non-blocking HTTP webhook POST dispatcher (webhook.c) */
+#define SW_WEBHOOK_QUEUE_SZ 32
+#define SW_WEBHOOK_COOLDOWN_MIN_MS 2000u
+#define SW_WEBHOOK_TIMEOUT_MS 2500u
+
+struct sw_webhook_url {
+	int enabled;
+	char host[128];
+	int is_ipv6;
+	uint16_t port;
+	char path[160];
+	char target[160];		/* sanitized "host:port" or "[ipv6]:port" only */
+};
+
+struct sw_webhook_item {
+	uint64_t ts_ms;
+	char severity[16];
+	char category[24];
+	char message[96];
+	uint64_t count;
+	char source[16];
+};
+
+struct sw_webhook {
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	struct sw_webhook_url cfg;
+	uint64_t cooldown_ms;
+	uint64_t last_cat_ms[SW_CAT_COUNT];
+	struct sw_webhook_item queue[SW_WEBHOOK_QUEUE_SZ];
+	int q_head;
+	int q_count;
+	uint64_t sent;
+	uint64_t errors;
+	uint64_t dropped;
+	uint64_t rate_limited;
+	atomic_int *stopping;
+	pthread_t tid;
+	int started;
+	int inited;
+};
+
+int sw_webhook_parse_url(const char *url, struct sw_webhook_url *out, char *err, size_t err_cap);
+void sw_webhook_init(struct sw_webhook *wh, uint64_t cooldown_ms);
+void sw_webhook_attach(struct sw_engine *e, struct sw_webhook *wh);
+int sw_webhook_set_url(struct sw_webhook *wh, const char *url, char *err, size_t err_cap);
+int sw_webhook_start(struct sw_webhook *wh, atomic_int *stopping);
+void sw_webhook_stop(struct sw_webhook *wh);
+void sw_webhook_enqueue(struct sw_webhook *wh, enum sw_cat cat, const char *severity,
+			const char *message, uint64_t count, const char *source,
+			uint64_t mono_ms, uint64_t wall_ms, int bypass_cooldown);
+void sw_webhook_snapshot(struct sw_webhook *wh, int *enabled, char *target, size_t target_cap,
+			 uint64_t *sent, uint64_t *errors, uint64_t *dropped,
+			 uint64_t *rate_limited, uint64_t *cooldown_ms);
+
+/* Tactical front LED priority hint helper (engine.c) */
+void sw_engine_tactical_hint(struct sw_engine *e, uint64_t now_ms, const char **out_state, int *out_prio);
+
 /* HTTP/SSE server (http.c) */
 struct sw_http_cfg {
 	const char *listen;
 	int port;
 	const char *status_path;
+	const char *led_hints_dir;
 	const char *wifi_src;
 	const char *ble_dev;
 	const char *dfs_dev;

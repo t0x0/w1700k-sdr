@@ -111,7 +111,7 @@ def _load_manifest_tables():
     tx_ov_scripts = ('w1700k-tx',)
     ov_confs = (
         'droneid.conf', 'elrs.conf', 'esb.conf', 'esb-video.conf', 'gpsview.conf',
-        'hub.conf', 'radar.conf', 'radio-owners.list', 'sdr.conf', 'sigwatch.conf',
+        'hub.conf', 'led.conf', 'radar.conf', 'radio-owners.list', 'sdr.conf', 'sigwatch.conf',
         'spectrum.conf', 'thermal.conf',
     )
     tx_ov_confs = ('tx.conf',)
@@ -288,16 +288,39 @@ def verify_squashfs_image(unsq, img, prov):
     return data, hashlib.sha256(data).hexdigest(), entries
 
 
+LED_BINARY = 'kernel/w1700k_sdr/build/w1700k-led'
+
+
+def build_led():
+    print('==> Building w1700k-led (unit clients)...')
+    env = os.environ.copy()
+    env['CFLAGS'] = (env.get('CFLAGS', '') + ' -Os -ffunction-sections -fdata-sections').strip()
+    env['LDFLAGS'] = (env.get('LDFLAGS', '') + ' -Wl,--gc-sections -s').strip()
+    subprocess.check_call(
+        [sys.executable, str(ROOT / 'platform/linux/sdr.py'), 'clients'],
+        cwd=str(ROOT),
+        env=env,
+    )
+    led_bin = ROOT / LED_BINARY
+    if led_bin.is_file():
+        print(f'    {led_bin.name}: {led_bin.stat().st_size:,} B')
+
+
 def cmd_build(names, with_tx=False):
     active = SERVICES if with_tx else RX_SERVICES
-    default_targets = (['firmware'] if (ROOT / 'firmware/build.py').is_file() else []) + [
-        k for k in active if (ROOT / active[k][0]).is_file()
-    ]
+    default_targets = (
+        (['firmware'] if (ROOT / 'firmware/build.py').is_file() else [])
+        + (['led'] if (ROOT / 'platform/linux/sdr.py').is_file() else [])
+        + [k for k in active if (ROOT / active[k][0]).is_file()]
+    )
     targets = names or default_targets
-    valid_choices = ['firmware', *SERVICES]
+    valid_choices = ['firmware', 'led', 'clients', *SERVICES]
     for name in targets:
         if name == 'firmware':
             build_firmware(with_tx=with_tx)
+            continue
+        if name in ('led', 'clients'):
+            build_led()
             continue
         if name not in SERVICES:
             raise SystemExit(f'Unknown target "{name}". Choices: {", ".join(valid_choices)}')
@@ -381,6 +404,13 @@ def cmd_pack(scratch, with_tx=False):
                 dst = unit_dir / 'usr/sbin' / src.name
                 shutil.copy2(src, dst)
                 dst.chmod(0o755)
+
+    # Copy rebuilt front status LED daemon if present
+    led_src = ROOT / LED_BINARY
+    if led_src.is_file():
+        led_dst = unit_dir / 'usr/sbin/w1700k-led'
+        shutil.copy2(led_src, led_dst)
+        led_dst.chmod(0o755)
 
     # Copy overlay scripts, configs, and inittab (never overwriting unit's network.conf / sniffer.conf / SSH keys)
     ov = ROOT / 'platform/rootfs/overlay'

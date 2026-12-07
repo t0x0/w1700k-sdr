@@ -111,3 +111,24 @@ costs under 1 % of one core.
 The rainbow's turn was chosen on a unit from 4, 6 and 8 seconds. When it breathes (a reduced
 320 Msps stream), a breath takes 2.5 s rather than the fixed colours' 3: half the turn would dim
 the same two colours every time, and at 2.5 s each colour has its turn at full brightness.
+
+## Tactical Mode (`LED_MODE=tactical`)
+
+By default, `w1700k-led` runs in `LED_MODE=sdr` (`/etc/w1700k/led.conf`), strictly preserving the
+receiver vocabulary above. For headless field deployments, switch live between `sdr` and `tactical`
+via the Control Hub (`LED` selector / `POST /api/led`) or by writing `tactical` to
+`/run/w1700k-led/mode` (zero restart, zero NAND writes).
+
+In `tactical` mode, `w1700k-led` evaluates bounded atomic tmpfs hint files under
+`/run/w1700k-led-hints/<source>` on its existing 0.25 s tick and displays the highest active
+non-expired priority (TTL expiry guarantees a crashed daemon can never stick the LED):
+
+| Priority | Hint State | Look | Meaning |
+| :-: | --- | --- | --- |
+| **5** | `fault` | **Rapid red strobe** (0.25 s) | Thermal failsafe (`w1700k-hubd`) or critical fault |
+| **4** | `alert` | **Red strobe** (0.60 s) | SigWatch `ALERT`, GNSS jamming, or GNSS spoofing |
+| **3** | `caution` | **Amber pulse** (1.20 s, hue 35°) | SigWatch `CAUTION` or active DroneID contact |
+| **2** | `ok_gps` | **Breathing green** (3.00 s) | Valid GPS 3D fix with active sniffer/sensor feed |
+| **1** | `searching` | **Slow cyan** (4.00 s) | Searching for GPS fix / idle tactical fallback |
+
+The paperclip reset button still overlays both `sdr` and `tactical` modes whenever pressed.

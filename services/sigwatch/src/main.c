@@ -81,6 +81,9 @@ int main(int argc, char **argv)
 	int dfs_dwell = 500;
 	const char *rules_path = "/durable/sigwatch/rules.jsonl";
 	const char *status_path = "/run/w1700k-sigwatch/status.json";
+	const char *led_hints_dir = "/run/w1700k-led-hints";
+	const char *webhook_url = "";
+	uint64_t webhook_cooldown_ms = SW_WEBHOOK_COOLDOWN_MIN_MS;
 	const char *gps_url = "http://127.0.0.1:57019/events";
 	const char *events_sock = "/tmp/w1700k-events.sock";
 	const char *pcap_replay = NULL;
@@ -126,6 +129,18 @@ int main(int argc, char **argv)
 			rules_path = argv[++i];
 		} else if (!strcmp(a, "--status") && i + 1 < argc) {
 			status_path = argv[++i];
+		} else if (!strcmp(a, "--led-hints-dir") && i + 1 < argc) {
+			led_hints_dir = argv[++i];
+		} else if (!strcmp(a, "--webhook-url") && i + 1 < argc) {
+			webhook_url = argv[++i];
+		} else if (!strcmp(a, "--webhook-cooldown-ms") && i + 1 < argc) {
+			long v = strtol(argv[++i], NULL, 10);
+
+			if (v < (long)SW_WEBHOOK_COOLDOWN_MIN_MS)
+				v = (long)SW_WEBHOOK_COOLDOWN_MIN_MS;
+			if (v > 300000l)
+				v = 300000l;
+			webhook_cooldown_ms = (uint64_t)v;
 		} else if (!strcmp(a, "--pcap-replay") && i + 1 < argc) {
 			pcap_replay = argv[++i];
 		} else {
@@ -152,6 +167,20 @@ int main(int argc, char **argv)
 		return rc;
 	}
 
+	struct sw_webhook webhook;
+	char wh_err[128] = "";
+
+	sw_webhook_init(&webhook, webhook_cooldown_ms);
+	if (webhook_url[0] && sw_webhook_set_url(&webhook, webhook_url, wh_err, sizeof(wh_err)) != 0) {
+		fprintf(stderr, "w1700k-sigwatchd: invalid --webhook-url: %s\n", wh_err);
+		sw_webhook_stop(&webhook);
+		sw_engine_destroy(engine);
+		free(engine);
+		return 2;
+	}
+	sw_webhook_attach(engine, &webhook);
+	sw_webhook_start(&webhook, &g_stopping);
+
 	struct sw_wifi_thread wt = { 0 };
 	struct sw_ble_thread bt = { 0 };
 	struct sw_dfs_thread dt = { 0 };
@@ -176,6 +205,7 @@ int main(int argc, char **argv)
 		.listen = listen_addr,
 		.port = port,
 		.status_path = status_path,
+		.led_hints_dir = led_hints_dir,
 		.wifi_src = enable_wifi ? wifi_src : "disabled",
 		.ble_dev = enable_ble ? ble_dev : "disabled",
 		.dfs_dev = enable_dfs ? dfs_dev : "disabled",
@@ -189,6 +219,8 @@ int main(int argc, char **argv)
 	sw_dfs_stop(&dt);
 	sw_gnss_stop(&gt);
 	sw_bus_stop(&bust);
+	sw_webhook_attach(engine, NULL);
+	sw_webhook_stop(&webhook);
 	sw_engine_destroy(engine);
 	free(engine);
 	return rc == 0 ? 0 : 1;

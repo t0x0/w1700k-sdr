@@ -55,6 +55,7 @@ settings() {
 	fi
 	events_en=${SIGWATCH_EVENTS:-1}
 	events_sock=${SIGWATCH_EVENTS_SOCK:-/tmp/w1700k-events.sock}
+	webhook_url=${SIGWATCH_WEBHOOK_URL:-}
 	rules=${SIGWATCH_RULES:-/tmp/w1700k-sigwatch-rules.jsonl}
 }
 
@@ -86,6 +87,9 @@ arguments() {
 		printf '%s\n' --events-sock "$events_sock"
 	else
 		printf '%s\n' --no-events
+	fi
+	if [ -n "$webhook_url" ]; then
+		printf '%s\n' --webhook-url "$webhook_url"
 	fi
 	if [ -n "${SIGWATCH_EXTRA:-}" ]; then
 		set -f

@@ -17,6 +17,7 @@
     "w1700k-radio-claim"
   ],
   "base_overlay_confs": [
+    "led.conf",
     "radio-owners.list",
     "thermal.conf"
   ],

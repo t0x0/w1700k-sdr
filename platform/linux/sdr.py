@@ -63,11 +63,12 @@ def module():
 
 def clients():
     compiler, extra = cbuild.cross_compiler(HOST_BIN / 'aarch64-buildroot-linux-musl-', unit_cflags=())
-    flags = [*CFLAGS, *extra, f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}']
+    flags = [*CFLAGS, *extra, f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "include"}', *cbuild.words('CFLAGS')]
+    ldflags = ['-static', *cbuild.words('LDFLAGS')]
     built = []
     for source, name in {**SDR_CLIENTS, **UNIT_PROGRAMS}.items():
         cbuild.program(compiler, flags, [SDR / f'{source}.c'], SDR / 'build' / name, libs=['-lpthread', '-lm'],
-                       ldflags=['-static'], objdir=SDR / 'build/obj')
+                       ldflags=ldflags, objdir=SDR / 'build/obj')
         built.append(SDR / 'build' / name)
     return built
 

@@ -11,7 +11,7 @@ echo 5 > /proc/sys/kernel/printk
 mkdir -p /run /tmp /var/tmp /work /durable /dev/pts
 . /etc/w1700k/storage.conf
 mount -t tmpfs -o size="$RUN_SIZE",mode=0755 tmpfs /run
-mkdir -p /run/w1700k-logs
+mkdir -p /run/w1700k-logs /run/w1700k-led /run/w1700k-led-hints
 mount -t tmpfs -o size="$TMP_SIZE",mode=1777 tmpfs /tmp
 mount -t tmpfs -o size="$VAR_TMP_SIZE",mode=1777 tmpfs /var/tmp
 mount -t tmpfs -o size="$WORK_SIZE",mode=0755 tmpfs /work

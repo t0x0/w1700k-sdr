@@ -592,4 +592,251 @@ static inline struct hsb led_key_over(struct hsb look, const struct led_key *k, 
 	return own <= 0 ? look : own >= 1 ? c : hsb_blend(look, c, own);
 }
 
+/* ---- tactical mode (LED_MODE=sdr|tactical) ----
+ *
+ * Default is LED_MODE_SDR, strictly preserving the upstream receiver LED vocabulary above.
+ * When switched to LED_MODE_TACTICAL (/etc/w1700k/led.conf or live /run/w1700k-led/mode),
+ * daemons emit bounded atomic tmpfs hint files under /run/w1700k-led-hints/<source> with a
+ * monotonic timestamp and TTL so crashed daemons never stick the LED forever.
+ *
+ * Priority arbitration (highest wins; idle fallback is Priority 1 searching):
+ *   5  fault      thermal failsafe / critical fault          rapid red strobe (0.25 s)
+ *   4  alert      SigWatch ALERT / GNSS jam / spoof          red strobe (0.60 s)
+ *   3  caution    DroneID active / SigWatch CAUTION          amber pulse (1.20 s)
+ *   2  ok_gps     GPS 3D fix + active sniffer/service        breathing green (3.00 s)
+ *   1  searching  searching GPS / idle tactical              slow cyan (4.00 s)
+ */
+#define LED_TAC_TTL_DEFAULT	15.0
+#define LED_TAC_TTL_MAX		300.0
+#define LED_TAC_MAX_HINTS	32
+
+enum led_mode {
+	LED_MODE_SDR = 0,
+	LED_MODE_TACTICAL = 1,
+};
+
+enum led_tactical_state {
+	LED_TAC_NONE = 0,
+	LED_TAC_SEARCHING = 1,
+	LED_TAC_OK_GPS = 2,
+	LED_TAC_CAUTION = 3,
+	LED_TAC_ALERT = 4,
+	LED_TAC_FAULT = 5,
+};
+
+struct led_tactical_hint {
+	enum led_tactical_state state;
+	int priority;
+	int active;
+};
+
+static inline const char *led_mode_name(enum led_mode mode)
+{
+	return mode == LED_MODE_TACTICAL ? "tactical" : "sdr";
+}
+
+static inline int led_mode_word(const char *val, enum led_mode *out)
+{
+	if (!val || !out)
+		return 0;
+	if (!strcmp(val, "sdr")) {
+		*out = LED_MODE_SDR;
+		return 1;
+	}
+	if (!strcmp(val, "tactical")) {
+		*out = LED_MODE_TACTICAL;
+		return 1;
+	}
+	return 0;
+}
+
+/* Parse either bare "sdr"/"tactical" or a shell-style config containing LED_MODE=sdr|tactical.
+ * Returns 1 if a valid mode was parsed and written to *out, 0 otherwise. */
+static inline int led_mode_parse(const char *text, enum led_mode *out)
+{
+	const char *p = text;
+	int found = 0;
+
+	if (!text || !out)
+		return 0;
+	while (*p) {
+		char line[128];
+		size_t len = 0;
+		char *s, *e, *eq;
+
+		while (*p && *p != '\n' && *p != '\r') {
+			if (len + 1 < sizeof(line))
+				line[len++] = *p;
+			p++;
+		}
+		while (*p == '\n' || *p == '\r')
+			p++;
+		line[len] = '\0';
+		s = line;
+		while (*s == ' ' || *s == '\t')
+			s++;
+		if (!*s || *s == '#')
+			continue;
+		e = s + strlen(s);
+		while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
+			*--e = '\0';
+		eq = strchr(s, '=');
+		if (eq) {
+			char *k_end = eq;
+			char *v = eq + 1;
+
+			*eq = '\0';
+			while (k_end > s && (k_end[-1] == ' ' || k_end[-1] == '\t'))
+				*--k_end = '\0';
+			if (strcmp(s, "LED_MODE") != 0)
+				continue;
+			while (*v == ' ' || *v == '\t')
+				v++;
+			e = v + strlen(v);
+			while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
+				*--e = '\0';
+			if (e - v >= 2 && ((v[0] == '"' && e[-1] == '"') || (v[0] == '\'' && e[-1] == '\''))) {
+				v++;
+				*--e = '\0';
+			}
+			if (led_mode_word(v, out))
+				found = 1;
+		} else if (led_mode_word(s, out)) {
+			found = 1;
+		}
+	}
+	return found;
+}
+
+static inline const char *led_tactical_state_name(enum led_tactical_state st)
+{
+	switch (st) {
+	case LED_TAC_SEARCHING: return "searching";
+	case LED_TAC_OK_GPS:    return "ok_gps";
+	case LED_TAC_CAUTION:   return "caution";
+	case LED_TAC_ALERT:     return "alert";
+	case LED_TAC_FAULT:     return "fault";
+	case LED_TAC_NONE:
+	default:                return "none";
+	}
+}
+
+static inline enum led_tactical_state led_tactical_state_parse(const char *word)
+{
+	if (!word)
+		return LED_TAC_NONE;
+	if (!strcmp(word, "fault"))
+		return LED_TAC_FAULT;
+	if (!strcmp(word, "alert"))
+		return LED_TAC_ALERT;
+	if (!strcmp(word, "caution"))
+		return LED_TAC_CAUTION;
+	if (!strcmp(word, "ok_gps"))
+		return LED_TAC_OK_GPS;
+	if (!strcmp(word, "searching"))
+		return LED_TAC_SEARCHING;
+	return LED_TAC_NONE;
+}
+
+/* Parse one hint line:
+ *   "<state> <priority> <written_mono_s> <ttl_s>"   (daemon atomic write)
+ *   "<state> <ttl_s>"                               (file-age fallback)
+ *   "<state>"                                       (file-age default TTL)
+ * Returns 1 if the hint is valid and not expired, 0 otherwise. */
+static inline int led_tactical_hint_parse(const char *text, double now_mono, double file_age_s,
+					  struct led_tactical_hint *out)
+{
+	char word[24] = "";
+	int prio = 0;
+	double written = 0.0, ttl = LED_TAC_TTL_DEFAULT;
+	enum led_tactical_state st;
+	int n;
+
+	memset(out, 0, sizeof(*out));
+	if (!text)
+		return 0;
+	n = sscanf(text, "%23s %d %lf %lf", word, &prio, &written, &ttl);
+	if (n < 1)
+		return 0;
+	st = led_tactical_state_parse(word);
+	if (st == LED_TAC_NONE)
+		return 0;
+
+	if (n >= 4) {
+		double age;
+
+		if (!isfinite(written) || !isfinite(ttl) || ttl <= 0.0)
+			return 0;
+		if (ttl > LED_TAC_TTL_MAX)
+			ttl = LED_TAC_TTL_MAX;
+		age = now_mono - written;
+		if (age < -2.0 || age > ttl)
+			return 0;
+		if (prio <= 0)
+			prio = (int)st;
+	} else {
+		double fttl = LED_TAC_TTL_DEFAULT;
+
+		if (n >= 2) {
+			double parsed_ttl = 0.0;
+
+			if (sscanf(text, "%23s %lf", word, &parsed_ttl) == 2)
+				fttl = parsed_ttl;
+		}
+		if (!isfinite(fttl) || fttl <= 0.0)
+			return 0;
+		if (fttl > LED_TAC_TTL_MAX)
+			fttl = LED_TAC_TTL_MAX;
+		if (!isfinite(file_age_s) || file_age_s < -2.0 || file_age_s > fttl)
+			return 0;
+		prio = (int)st;
+	}
+
+	if (prio < 1)
+		prio = 1;
+	if (prio > 5)
+		prio = 5;
+	out->state = st;
+	out->priority = prio;
+	out->active = 1;
+	return 1;
+}
+
+static inline enum led_tactical_state led_tactical_arbitrate(const struct led_tactical_hint *hints, size_t count)
+{
+	enum led_tactical_state best_st = LED_TAC_SEARCHING;
+	int best_prio = 0;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (!hints[i].active || hints[i].state == LED_TAC_NONE)
+			continue;
+		if (hints[i].priority > best_prio ||
+		    (hints[i].priority == best_prio && (int)hints[i].state > (int)best_st)) {
+			best_prio = hints[i].priority;
+			best_st = hints[i].state;
+		}
+	}
+	return best_st;
+}
+
+static inline struct led_look led_look_for_tactical(enum led_tactical_state st)
+{
+	static const struct led_look fault     = { LED_BLINK,   {   0, 1, 1.00f }, 0.25f, 0.50f, 0 };
+	static const struct led_look alert     = { LED_BLINK,   {   0, 1, 1.00f }, 0.60f, 0.45f, 0 };
+	static const struct led_look caution   = { LED_BREATHE, {  35, 1, 0.95f }, 1.20f, 0.85f, 0 };
+	static const struct led_look ok_gps    = { LED_BREATHE, { 120, 1, 0.75f }, 3.00f, 0.45f, 0 };
+	static const struct led_look searching = { LED_BREATHE, { 180, 1, 0.70f }, 4.00f, 0.75f, 0 };
+
+	switch (st) {
+	case LED_TAC_FAULT:     return fault;
+	case LED_TAC_ALERT:     return alert;
+	case LED_TAC_CAUTION:   return caution;
+	case LED_TAC_OK_GPS:    return ok_gps;
+	case LED_TAC_SEARCHING:
+	case LED_TAC_NONE:
+	default:                return searching;
+	}
+}
+
 #endif

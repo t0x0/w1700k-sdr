@@ -29,6 +29,8 @@
  * that goes with it, and leaves the LED alone.
  */
 #include "client.h"
+#include <dirent.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -84,11 +86,103 @@ static int read_text(const char *path, char *text, size_t size)
 struct watch {
 	char carrier[96], tx_bytes[96];
 	const char *state, *done, *key;
+	const char *mode_conf, *mode_run, *hints_dir, *hint_file;
 	unsigned long long last_tx;
 	time_t state_mtime, key_mtime;
 	long state_nsec, key_nsec;
 	int seen_state;
+	enum led_mode mode;
+	enum led_tactical_state tactical_state;
+	char tactical_source[32];
 };
+
+static double wall_now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_REALTIME, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void look_mode(struct watch *w)
+{
+	char text[512];
+	enum led_mode m = LED_MODE_SDR;
+
+	if (w->mode_conf && !read_text(w->mode_conf, text, sizeof(text)))
+		led_mode_parse(text, &m);
+	if (w->mode_run && !read_text(w->mode_run, text, sizeof(text)))
+		led_mode_parse(text, &m);
+	w->mode = m;
+}
+
+static void eval_hint_file(const char *path, const char *source, double now_mono, double now_wall,
+			   struct led_tactical_hint *hints, char sources[][32], size_t *count, size_t max_count)
+{
+	struct stat st;
+	char text[128];
+	struct led_tactical_hint h;
+	double file_age;
+
+	if (!path || *count >= max_count)
+		return;
+	if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return;
+	if (read_text(path, text, sizeof(text)) != 0)
+		return;
+	file_age = now_wall - ((double)st.st_mtim.tv_sec + (double)st.st_mtim.tv_nsec / 1e9);
+	if (led_tactical_hint_parse(text, now_mono, file_age, &h)) {
+		hints[*count] = h;
+		snprintf(sources[*count], 32, "%.31s", source ? source : "");
+		(*count)++;
+	}
+}
+
+static void look_tactical(struct watch *w, double now_mono)
+{
+	struct led_tactical_hint hints[LED_TAC_MAX_HINTS + 1];
+	char sources[LED_TAC_MAX_HINTS + 1][32];
+	size_t count = 0;
+	double now_wall = wall_now();
+	DIR *dir;
+	struct dirent *de;
+	enum led_tactical_state best_st = LED_TAC_SEARCHING;
+	int best_prio = 0;
+	const char *best_src = "";
+	size_t i;
+
+	if (w->hint_file)
+		eval_hint_file(w->hint_file, "hint", now_mono, now_wall, hints, sources, &count, LED_TAC_MAX_HINTS + 1);
+
+	dir = w->hints_dir ? opendir(w->hints_dir) : NULL;
+	if (dir) {
+		while (count < LED_TAC_MAX_HINTS + 1 && (de = readdir(dir)) != NULL) {
+			char full[PATH_MAX];
+			int n;
+
+			if (de->d_name[0] == '.' || strchr(de->d_name, '/'))
+				continue;
+			n = snprintf(full, sizeof(full), "%s/%s", w->hints_dir, de->d_name);
+			if (n < 0 || (size_t)n >= sizeof(full))
+				continue;
+			eval_hint_file(full, de->d_name, now_mono, now_wall, hints, sources, &count, LED_TAC_MAX_HINTS + 1);
+		}
+		closedir(dir);
+	}
+
+	best_st = led_tactical_arbitrate(hints, count);
+	for (i = 0; i < count; i++) {
+		if (!hints[i].active)
+			continue;
+		if (hints[i].priority > best_prio ||
+		    (hints[i].priority == best_prio && hints[i].state == best_st)) {
+			best_prio = hints[i].priority;
+			best_src = sources[i];
+		}
+	}
+	w->tactical_state = best_st;
+	snprintf(w->tactical_source, sizeof(w->tactical_source), "%.31s", best_src);
+}
 
 /* What the button is doing: looked at every frame, read when it has changed. */
 static void look_key(struct watch *w, struct led_key *k)
@@ -141,12 +235,23 @@ static int report(struct watch *w)
 	struct led_status s = { 0 };
 	struct led_look l;
 
+	look_mode(w);
 	look(w, &s);
 	nanosleep(&quarter, NULL);	/* whether bytes leave the port takes two readings */
 	w->seen_state = 0;
 	look(w, &s);
-	l = led_look_for(&s);
-	printf("{\"at\":\"led\",\"link\":%d,\"loaded\":%d,\"streaming\":%d,\"ended\":%d,\"unlocked\":%d"
+	if (w->mode == LED_MODE_TACTICAL) {
+		look_tactical(w, now());
+		l = led_look_for_tactical(w->tactical_state);
+	} else {
+		w->tactical_state = LED_TAC_NONE;
+		w->tactical_source[0] = '\0';
+		l = led_look_for(&s);
+	}
+	printf("{\"at\":\"led\",\"mode\":\"%s\",\"tactical_state\":\"%s\",\"tactical_source\":",
+	       led_mode_name(w->mode), led_tactical_state_name(w->tactical_state));
+	client_json_string(stdout, w->tactical_source);
+	printf(",\"link\":%d,\"loaded\":%d,\"streaming\":%d,\"ended\":%d,\"unlocked\":%d"
 	       ",\"flowing\":%d,\"reduced\":%d,\"rate_msps\":%d,\"look\":\"%s\",\"hue\":%.0f"
 	       ",\"saturation\":%.2f,\"brightness\":%.2f,\"rainbow_seconds\":%.0f}\n",
 	       s.link, s.loaded, s.streaming, s.ended, s.unlocked, s.flowing, s.reduced, s.rate_msps,
@@ -176,12 +281,24 @@ static void run(struct led_engine *e, struct watch *w, const struct led_key *sho
 	while (!stopping && (!until || now() < until)) {
 		t = now();
 		if (w && t - looked >= LOOK_EVERY) {
+			int spoke;
+
 			looked = t;
-			if (look(w, &status))
-				led_engine_heard(e, t);
-			if (t - e->started >= LED_BOOT_SECONDS) {	/* after the greeting */
-				target = led_look_for(&status);
-				led_engine_show(e, &target, t);
+			look_mode(w);
+			spoke = look(w, &status);
+			if (w->mode == LED_MODE_TACTICAL) {
+				look_tactical(w, t);
+				if (t - e->started >= LED_BOOT_SECONDS) {
+					target = led_look_for_tactical(w->tactical_state);
+					led_engine_show(e, &target, t);
+				}
+			} else {
+				if (spoke)
+					led_engine_heard(e, t);
+				if (t - e->started >= LED_BOOT_SECONDS) {	/* after the greeting */
+					target = led_look_for(&status);
+					led_engine_show(e, &target, t);
+				}
 			}
 		}
 		if (w)
@@ -280,7 +397,8 @@ static void demo(float brightness, double seconds)
 
 static int usage(void)
 {
-	fprintf(stderr, "usage: w1700k-led DEVICE [--state FILE] [--done FILE] [--key FILE] [--iface IF] [--brightness B]\n"
+	fprintf(stderr, "usage: w1700k-led DEVICE [--state FILE] [--done FILE] [--key FILE] [--iface IF]\n"
+		"       [--mode-conf FILE] [--mode-run FILE] [--hints-dir DIR] [--hint-file FILE] [--brightness B]\n"
 		"       [--demo [SECONDS] | --show H S B | --status]\n");
 	return 2;
 }
@@ -288,8 +406,15 @@ static int usage(void)
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
-	static struct watch w = { .state = "/tmp/w1700k-state.json", .done = "/tmp/w1700k-stream.done",
-				  .key = "/run/w1700k-key" };
+	static struct watch w = {
+		.state = "/tmp/w1700k-state.json",
+		.done = "/tmp/w1700k-stream.done",
+		.key = "/run/w1700k-key",
+		.mode_conf = "/etc/w1700k/led.conf",
+		.mode_run = "/run/w1700k-led/mode",
+		.hints_dir = "/run/w1700k-led-hints",
+		.hint_file = "/run/w1700k-led-hint",
+	};
 	const char *iface = "eth1";
 	float brightness = 0.8f;
 	struct led_engine e;
@@ -297,7 +422,7 @@ int main(int argc, char **argv)
 	double demo_seconds = 0;
 	int i, fd, show = 0, status = 0;
 
-	if (argc < 2 || argv[1][0] == '-')
+	if (argc < 2 || (argv[1][0] == '-' && argv[1][1] != '\0'))
 		return usage();
 	device = argv[1];
 	for (i = 2; i < argc; i++) {
@@ -307,6 +432,14 @@ int main(int argc, char **argv)
 			w.done = argv[++i];
 		} else if (!strcmp(argv[i], "--key") && i + 1 < argc) {
 			w.key = argv[++i];
+		} else if (!strcmp(argv[i], "--mode-conf") && i + 1 < argc) {
+			w.mode_conf = argv[++i];
+		} else if (!strcmp(argv[i], "--mode-run") && i + 1 < argc) {
+			w.mode_run = argv[++i];
+		} else if (!strcmp(argv[i], "--hints-dir") && i + 1 < argc) {
+			w.hints_dir = argv[++i];
+		} else if (!strcmp(argv[i], "--hint-file") && i + 1 < argc) {
+			w.hint_file = argv[++i];
 		} else if (!strcmp(argv[i], "--iface") && i + 1 < argc) {
 			iface = argv[++i];
 		} else if (!strcmp(argv[i], "--brightness") && i + 1 < argc) {
@@ -323,10 +456,12 @@ int main(int argc, char **argv)
 			return usage();
 		}
 	}
-	fd = client_open(device, O_RDWR, W1700K_SDR_CAP_LED);	/* the driver, and that it has the LED */
-	if (fd < 0)
-		return 1;
-	close(fd);
+	if (!(status && !strcmp(device, "-"))) {
+		fd = client_open(device, O_RDWR, W1700K_SDR_CAP_LED);	/* the driver, and that it has the LED */
+		if (fd < 0)
+			return 1;
+		close(fd);
+	}
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	if (show)

@@ -113,6 +113,13 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
       <option value="max">Max</option>
     </select>
   </span>
+  <span id="hub-led-ctrl" class="fan-ctrl" style="display:none" title="Front status LED mode (SDR upstream vocabulary / Tactical priority alerts)">
+    <span>LED</span>
+    <select id="sel-led-mode" aria-label="LED mode">
+      <option value="sdr">SDR</option>
+      <option value="tactical">Tactical</option>
+    </select>
+  </span>
   <span id="hub-eco" class="pill dim" style="display:none"></span>
   <span id="hub-net" class="nic-list" style="display:none" aria-label="Network interfaces"></span>
   <span id="hub-mem" class="pill dim" style="display:none"></span>
@@ -669,6 +676,29 @@ function renderInterfaces(sys) {
 }
 
 let thermalBusy = false;
+let ledBusy = false;
+
+async function setLedMode(mode) {
+  const sel = $('sel-led-mode');
+  ledBusy = true;
+  if (sel) sel.disabled = true;
+  try {
+    const r = await fetch('/api/led', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mode}),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    toast('Front LED mode set to ' + String(j.mode || mode).toUpperCase(), false);
+  } catch (e) {
+    toast('LED mode failed: ' + e.message, true);
+  } finally {
+    ledBusy = false;
+    if (sel) sel.disabled = false;
+    await poll();
+  }
+}
 
 async function setFanProfile(profile) {
   const sel = $('sel-fan-profile');
@@ -724,6 +754,16 @@ function renderHealth(sys) {
     any = true;
   } else if (fanCtrl) {
     fanCtrl.style.display = 'none';
+  }
+
+  const ledCtrl = $('hub-led-ctrl');
+  const ledSel = $('sel-led-mode');
+  if (sys && typeof sys.led_mode === 'string' && ledCtrl && ledSel) {
+    ledCtrl.style.display = '';
+    if (!ledBusy && ledSel.value !== sys.led_mode) ledSel.value = sys.led_mode;
+    any = true;
+  } else if (ledCtrl) {
+    ledCtrl.style.display = 'none';
   }
 
   if (sys && sys.radio_eco_sleep === true) {
@@ -1535,6 +1575,7 @@ $('btn-refresh').addEventListener('click', poll);
 $('btn-stop-all').addEventListener('click', () => doAction('all', 'stop'));
 $('btn-ota-confirm').addEventListener('click', confirmOta);
 $('sel-fan-profile').addEventListener('change', e => setFanProfile(e.target.value));
+$('sel-led-mode').addEventListener('change', e => setLedMode(e.target.value));
 $('btn-cfg-close').addEventListener('click', closeConfigDrawer);
 $('cfg-modal').addEventListener('click', e => { if (e.target === $('cfg-modal')) closeConfigDrawer(); });
 document.addEventListener('keydown', e => {

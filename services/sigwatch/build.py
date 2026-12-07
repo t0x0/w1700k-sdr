@@ -21,7 +21,7 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-sigwatchd'
 SOURCES = ('main.c', 'engine.c', 'rid.c', 'wifi_ingest.c', 'ble_ingest.c',
-           'dfs_ingest.c', 'gnss_ingest.c', 'event_bus.c', 'http.c')
+           'dfs_ingest.c', 'gnss_ingest.c', 'event_bus.c', 'webhook.c', 'http.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)

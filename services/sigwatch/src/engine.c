@@ -670,6 +670,24 @@ static void record_alert_src_locked(struct sw_engine *e, uint64_t ts_ms, const u
 	e->alert_head = (e->alert_head + 1) % SW_MAX_ALERTS;
 	if (e->alert_count < SW_MAX_ALERTS)
 		e->alert_count++;
+
+	uint64_t now_mono = sw_now_ms();
+
+	if (cat == SW_CAT_DRONE_RID || (source && strcmp(source, "droneid") == 0))
+		e->last_droneid_ms = now_mono;
+
+	if (e->webhook && e->webhook_enqueue_fn) {
+		const char *sev = "INFO";
+
+		if (tier == SW_TIER_HIGH || e->st.threat_level == SW_THREAT_ALERT ||
+		    cat == SW_CAT_GNSS_JAM || cat == SW_CAT_GNSS_SPOOF)
+			sev = "ALERT";
+		else if (tier == SW_TIER_MEDIUM || e->st.threat_level == SW_THREAT_CAUTION ||
+			 cat == SW_CAT_DRONE_RID)
+			sev = "CAUTION";
+		e->webhook_enqueue_fn(e->webhook, cat, sev, a->rule_name,
+				      e->st.total_alerts, a->source, now_mono, a->ts_ms, 0);
+	}
 }
 
 static void record_alert_locked(struct sw_engine *e, uint64_t ts_ms, const uint8_t mac[6], int is_ble,
@@ -1337,6 +1355,7 @@ void sw_engine_on_gnss(struct sw_engine *e, const struct sw_gnss_sample *g)
 
 	gs->have_sample = 1;
 	gs->last_sample_ms = g->ts_ms;
+	gs->fix_3d = (g->fix_valid && g->fix_dims >= 3) ? 1 : 0;
 	snprintf(gs->rf_status, sizeof(gs->rf_status), "%s",
 		 g->rf_status[0] ? g->rf_status : "unknown");
 	gs->sats_used = g->sats_used;
@@ -1681,9 +1700,46 @@ void sw_engine_clear(struct sw_engine *e)
 	e->dfs_last_radar_freq = 0;
 	memset(&e->gnss, 0, sizeof(e->gnss));
 	e->gnss.prev_utc_sec = -1;
+	e->last_droneid_ms = 0;
 	memset(e->bus_rl, 0, sizeof(e->bus_rl));
 	e->n_bus_rl = 0;
 	pthread_mutex_unlock(&e->lock);
+}
+
+void sw_engine_tactical_hint(struct sw_engine *e, uint64_t now_ms, const char **out_state, int *out_prio)
+{
+	const char *st = "searching";
+	int prio = 1;
+
+	pthread_mutex_lock(&e->lock);
+	apply_decay_locked(e, now_ms);
+	enum sw_threat_level lvl = score_to_level(e->threat_score);
+	int gnss_recent = (e->gnss.have_sample && now_ms >= e->gnss.last_sample_ms &&
+			   now_ms - e->gnss.last_sample_ms <= 30000u);
+	int gps_recent = (e->last_gps.valid && e->last_gps_ms > 0u &&
+			  now_ms >= e->last_gps_ms && now_ms - e->last_gps_ms <= 30000u);
+	int drone_recent = (e->last_droneid_ms > 0u && now_ms >= e->last_droneid_ms &&
+			    now_ms - e->last_droneid_ms <= 30000u);
+	int any_active = atomic_load(&e->wifi_connected) || atomic_load(&e->ble_connected) ||
+			 atomic_load(&e->dfs_connected) || atomic_load(&e->gnss_connected) ||
+			 (e->st.wifi_frames > 0u && gps_recent);
+
+	if (lvl == SW_THREAT_ALERT || e->gnss.jamming_active || e->gnss.spoofing_active) {
+		st = "alert";
+		prio = 4;
+	} else if (lvl == SW_THREAT_CAUTION || drone_recent) {
+		st = "caution";
+		prio = 3;
+	} else if (((gnss_recent && e->gnss.fix_3d) || gps_recent) && any_active) {
+		st = "ok_gps";
+		prio = 2;
+	}
+	pthread_mutex_unlock(&e->lock);
+
+	if (out_state)
+		*out_state = st;
+	if (out_prio)
+		*out_prio = prio;
 }
 
 /* ---- Simple Line/JSON Rule Persistence (custom rules + allowlist) ----------------------------- */
@@ -2165,6 +2221,17 @@ static void json_status_locked(struct sw_engine *e, struct sw_sb *sb, const char
 			     e->last_gps.lat, e->last_gps.lon, e->last_gps.alt_m);
 	else
 		sw_sb_puts(sb, "{\"valid\":false}");
+	int wh_en = 0;
+	char wh_target[160] = "";
+	uint64_t wh_sent = 0, wh_errs = 0;
+
+	if (e->webhook && e->webhook_snap_fn)
+		e->webhook_snap_fn(e->webhook, &wh_en, wh_target, sizeof(wh_target),
+				   &wh_sent, &wh_errs, NULL, NULL, NULL);
+	sw_sb_printf(sb, ",\"webhook_enabled\":%s,\"webhook_target\":", wh_en ? "true" : "false");
+	sw_sb_put_json_str(sb, wh_target);
+	sw_sb_printf(sb, ",\"webhook_sent\":%llu,\"webhook_errors\":%llu",
+		     (unsigned long long)wh_sent, (unsigned long long)wh_errs);
 	sw_sb_puts(sb, "}");
 }
 

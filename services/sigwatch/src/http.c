@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "sigwatch.h"
@@ -114,6 +115,203 @@ static void write_status_file(struct sw_engine *e, const struct sw_http_cfg *cfg
 		rename(tmp, cfg->status_path);
 	else
 		unlink(tmp);
+}
+
+static void write_led_hint(struct sw_engine *e, const struct sw_http_cfg *cfg, uint64_t now_ms)
+{
+	if (!cfg->led_hints_dir || !cfg->led_hints_dir[0])
+		return;
+	const char *state = "searching";
+	int prio = 1;
+
+	sw_engine_tactical_hint(e, now_ms, &state, &prio);
+	(void)mkdir(cfg->led_hints_dir, 0755);
+
+	char dst[512], tmp[576];
+	int dn = snprintf(dst, sizeof(dst), "%s/sigwatch", cfg->led_hints_dir);
+	int tn = snprintf(tmp, sizeof(tmp), "%s/.sigwatch.tmp.%ld", cfg->led_hints_dir, (long)getpid());
+
+	if (dn < 0 || (size_t)dn >= sizeof(dst) || tn < 0 || (size_t)tn >= sizeof(tmp))
+		return;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return;
+	char buf[64];
+	double mono_s = (double)now_ms / 1000.0;
+	int len = snprintf(buf, sizeof(buf), "%s %d %.3f 10.0\n", state, prio, mono_s);
+	int ok = (len > 0 && (size_t)len < sizeof(buf) && write(fd, buf, (size_t)len) == (ssize_t)len);
+
+	if (close(fd) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, dst) != 0)
+		unlink(tmp);
+}
+
+static void clear_led_hint(const struct sw_http_cfg *cfg)
+{
+	if (!cfg->led_hints_dir || !cfg->led_hints_dir[0])
+		return;
+	char dst[512];
+
+	if (snprintf(dst, sizeof(dst), "%s/sigwatch", cfg->led_hints_dir) < (int)sizeof(dst))
+		unlink(dst);
+}
+
+static int hex_val(char ch)
+{
+	if (ch >= '0' && ch <= '9') return ch - '0';
+	if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+	if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+	return -1;
+}
+
+/* Strict JSON string extractor that decodes escape sequences (\r, \n, \uXXXX) so
+ * control-character injection attempts cannot smuggle past URL validation.
+ * Returns 1 if key found and decoded, 0 if key absent, -1 on syntax/overflow error. */
+static int post_get_str_strict(const char *body, const char *key, char *out, size_t cap)
+{
+	char pat[64];
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(body, pat);
+
+	if (!p)
+		return 0;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != ':')
+		return -1;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '"')
+		return -1;
+	p++;
+	size_t o = 0;
+
+	while (*p && *p != '"') {
+		unsigned char ch;
+
+		if (*p == '\\') {
+			p++;
+			if (!*p)
+				return -1;
+			if (*p == '"' || *p == '\\' || *p == '/')
+				ch = (unsigned char)*p++;
+			else if (*p == 'r') { ch = '\r'; p++; }
+			else if (*p == 'n') { ch = '\n'; p++; }
+			else if (*p == 't') { ch = '\t'; p++; }
+			else if (*p == 'b') { ch = '\b'; p++; }
+			else if (*p == 'f') { ch = '\f'; p++; }
+			else if (*p == 'u') {
+				int d0 = hex_val(p[1]), d1 = hex_val(p[2]),
+				    d2 = hex_val(p[3]), d3 = hex_val(p[4]);
+				if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0)
+					return -1;
+				unsigned cp = (unsigned)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
+				ch = (cp < 0x80u) ? (unsigned char)cp : 0x7fu;
+				p += 5;
+			} else {
+				return -1;
+			}
+		} else {
+			ch = (unsigned char)*p++;
+		}
+		if (o + 1u >= cap)
+			return -1;
+		out[o++] = (char)ch;
+	}
+	if (*p != '"')
+		return -1;
+	out[o] = '\0';
+	return 1;
+}
+
+static void send_webhook_status(struct sw_engine *e, struct sw_client *c)
+{
+	int en = 0;
+	char target[160] = "";
+	uint64_t sent = 0, errs = 0, dropped = 0, rl = 0, cd = SW_WEBHOOK_COOLDOWN_MIN_MS;
+
+	if (e->webhook && e->webhook_snap_fn)
+		e->webhook_snap_fn(e->webhook, &en, target, sizeof(target),
+				   &sent, &errs, &dropped, &rl, &cd);
+	char buf[384];
+	struct sw_sb sb;
+
+	sw_sb_init(&sb, buf, sizeof(buf));
+	sw_sb_printf(&sb, "{\"ok\":true,\"enabled\":%s,\"target\":", en ? "true" : "false");
+	sw_sb_put_json_str(&sb, target);
+	sw_sb_printf(&sb, ",\"sent\":%llu,\"errors\":%llu,\"dropped\":%llu,"
+		     "\"rate_limited\":%llu,\"cooldown_ms\":%llu}",
+		     (unsigned long long)sent, (unsigned long long)errs,
+		     (unsigned long long)dropped, (unsigned long long)rl,
+		     (unsigned long long)cd);
+	send_resp(c, 200, "OK", "application/json", sb.buf, sb.len, 1);
+}
+
+static void handle_webhook(struct sw_engine *e, struct sw_client *c, const char *method, const char *body)
+{
+	if (!strcmp(method, "GET")) {
+		send_webhook_status(e, c);
+		return;
+	}
+	if (!strcmp(method, "POST")) {
+		if (!e->webhook) {
+			send_resp(c, 503, "Service Unavailable", "application/json",
+				  "{\"ok\":false,\"error\":\"webhook unavailable\"}", 42, 1);
+			return;
+		}
+		char action[24] = "";
+
+		if (post_get_str_strict(body, "action", action, sizeof(action)) == 1 &&
+		    !strcmp(action, "test")) {
+			int en = 0;
+
+			e->webhook_snap_fn(e->webhook, &en, NULL, 0, NULL, NULL, NULL, NULL, NULL);
+			if (!en) {
+				send_resp(c, 400, "Bad Request", "application/json",
+					  "{\"ok\":false,\"error\":\"webhook is disabled\"}", 42, 1);
+				return;
+			}
+			uint64_t total = 0;
+
+			pthread_mutex_lock(&e->lock);
+			total = e->st.total_alerts;
+			pthread_mutex_unlock(&e->lock);
+			sw_webhook_enqueue(e->webhook, SW_CAT_NONE, "INFO", "SigWatch test alert",
+					   total, "sigwatch", sw_now_ms(), sw_wall_ms(), 1);
+			send_webhook_status(e, c);
+			return;
+		}
+		char url[300] = "";
+		int got = post_get_str_strict(body, "url", url, sizeof(url));
+
+		if (got <= 0) {
+			send_resp(c, 400, "Bad Request", "application/json",
+				  "{\"ok\":false,\"error\":\"missing or invalid url field\"}", 51, 1);
+			return;
+		}
+		char err[128] = "";
+
+		if (sw_webhook_set_url(e->webhook, url, err, sizeof(err)) != 0) {
+			char resp[224];
+			struct sw_sb sb;
+
+			sw_sb_init(&sb, resp, sizeof(resp));
+			sw_sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sw_sb_put_json_str(&sb, err[0] ? err : "invalid webhook URL");
+			sw_sb_puts(&sb, "}");
+			send_resp(c, 400, "Bad Request", "application/json", sb.buf, sb.len, 1);
+			return;
+		}
+		send_webhook_status(e, c);
+		return;
+	}
+	send_resp(c, 405, "Method Not Allowed", "application/json",
+		  "{\"ok\":false,\"error\":\"method not allowed\"}", 41, 1);
 }
 
 /* Simple flat JSON field extractor for POST /api/rules & /api/allow */
@@ -408,7 +606,12 @@ static void handle_request(struct sw_engine *e, const struct sw_http_cfg *cfg,
 	}
 	if (!strcmp(method, "POST") && !strcmp(path, "/api/clear")) {
 		sw_engine_clear(e);
+		write_led_hint(e, cfg, sw_now_ms());
 		send_resp(c, 200, "OK", "application/json", "{\"ok\":true}", 11, 1);
+		return;
+	}
+	if (!strcmp(path, "/api/webhook")) {
+		handle_webhook(e, c, method, body);
 		return;
 	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/events")) {
@@ -525,8 +728,10 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 		clients[i].fd = -1;
 
 	uint64_t last_tick_ms = 0;
+	uint64_t last_hint_seq = 0;
 
 	write_status_file(e, cfg, work_buf, RESP_BUF_SZ, 0);
+	write_led_hint(e, cfg, sw_now_ms());
 
 	while (!atomic_load(stopping)) {
 		struct pollfd pfds[HTTP_MAX_CLIENTS + 1];
@@ -656,15 +861,26 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 				client_close(&clients[i]);
 		}
 		int do_status = (now - last_tick_ms >= (sse_cnt > 0 ? 1000u : 2000u));
+		uint64_t cur_seq;
+
+		pthread_mutex_lock(&e->lock);
+		cur_seq = e->alert_seq;
+		pthread_mutex_unlock(&e->lock);
 
 		if (do_status) {
 			last_tick_ms = now;
 			sw_engine_tick(e, now);
 			write_status_file(e, cfg, work_buf, RESP_BUF_SZ, sse_cnt);
+			write_led_hint(e, cfg, now);
+			last_hint_seq = cur_seq;
+		} else if (cur_seq != last_hint_seq) {
+			write_led_hint(e, cfg, now);
+			last_hint_seq = cur_seq;
 		}
 		sse_push_updates(e, cfg, clients, work_buf, RESP_BUF_SZ, sse_cnt, do_status);
 	}
 
+	clear_led_hint(cfg);
 	for (int i = 0; i < HTTP_MAX_CLIENTS; i++)
 		client_close(&clients[i]);
 	free(clients);

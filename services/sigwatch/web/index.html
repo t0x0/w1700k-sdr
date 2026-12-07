@@ -75,8 +75,18 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
     <span id="p-gnss" class="pill dim">GNSS: —</span>
     <span id="p-bus" class="pill dim">Bus: —</span>
     <span id="p-gps" class="pill dim">GPS: —</span>
+    <span id="p-webhook" class="pill dim">Webhook: Off</span>
   </div>
   <div class="row">
+    <div class="row" style="gap:5px" title="Opt-in browser WebAudio alert chime (muted by default)">
+      <select id="audio-mode" aria-label="Audio alert mode">
+        <option value="off" selected>Audio: Off</option>
+        <option value="alert">Audio: Alert Only</option>
+        <option value="caution">Audio: Caution + Alert</option>
+      </select>
+      <input id="audio-vol" type="range" min="0" max="100" value="50" aria-label="Audio alert volume" style="width:68px;padding:0">
+      <button id="btn-audio-test" type="button" class="sm">Test Chime</button>
+    </div>
     <div class="tabs">
       <button class="tab active" id="tab-scope">Live Scope</button>
       <button class="tab" id="tab-dfs">DFS / RDD</button>
@@ -254,6 +264,22 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
         </div>
       </div>
     </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-head">
+        <h2>Webhook Alert Forwarding (Opt-In, Non-Blocking)</h2>
+        <span id="wh-meta" class="dim">Disabled</span>
+      </div>
+      <div class="form-grid">
+        <label style="grid-column:span 2">Receiver URL (plain HTTP only; blank disables)
+          <input id="wh-url" type="text" placeholder="10.77.0.10:8080/alert (include scheme)" autocomplete="off">
+        </label>
+        <label style="justify-content:flex-end"><button id="btn-wh-save" type="button" class="primary">Save Webhook</button></label>
+        <label style="justify-content:flex-end"><button id="btn-wh-disable" type="button" class="danger">Disable</button></label>
+        <label style="justify-content:flex-end"><button id="btn-wh-test" type="button">Send Test POST</button></label>
+        <label style="justify-content:flex-end"><span id="wh-msg" class="dim"></span></label>
+      </div>
+    </div>
   </section>
 </main>
 <script>
@@ -262,11 +288,66 @@ const CATS = ['ALL','ALPR','LE_GEAR','GLASSES_CAM','TRACKER','DRONE_RID','SKIMME
 let curCat = 'ALL';
 let lastStatus = null;
 let alertsBuf = [];
+let audioMode = 'off';
+let audioCtx = null;
+let lastChimeMs = 0;
 
 $('hub-link').href = location.pathname.startsWith('/svc/') ? '/' : ('http://' + (window.location.hostname || '10.77.0.1') + '/');
 
-function esc(s) {
-  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = String(text);
+  return node;
+}
+
+function ensureAudioUnlocked() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!audioCtx) audioCtx = new AC();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function playChime(level, force) {
+  const mode = force ? 'caution' : audioMode;
+  if (mode === 'off') return;
+  if (mode === 'alert' && level !== 'alert') return;
+  const now = Date.now();
+  if (!force && now - lastChimeMs < 1500) return;
+  const ctx = audioCtx;
+  if (!ctx || ctx.state !== 'running') return;
+  const vol = Math.max(0, Math.min(1, Number($('audio-vol').value || 50) / 100));
+  if (vol <= 0) return;
+  lastChimeMs = now;
+  const t0 = ctx.currentTime;
+  const tones = level === 'alert' ? [[880, 0, 0.11], [1320, 0.13, 0.14]] : [[660, 0, 0.14]];
+  tones.forEach(([freq, off, dur]) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = level === 'alert' ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(freq, t0 + off);
+    gain.gain.setValueAtTime(0.0001, t0 + off);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.001, vol * 0.25), t0 + off + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + off + dur);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0 + off);
+    osc.stop(t0 + off + dur + 0.01);
+  });
+}
+
+function chimeForAlerts(list) {
+  if (audioMode === 'off' || !list || !list.length) return;
+  let want = null;
+  for (const a of list) {
+    if (a.tier === 'HIGH' || a.category === 'GNSS_JAM' || a.category === 'GNSS_SPOOF') {
+      want = 'alert';
+      break;
+    }
+    if (a.tier === 'MEDIUM' || a.category === 'DRONE_RID') want = 'caution';
+  }
+  if (want) playChime(want, false);
 }
 
 function rssiPct(r) {
@@ -342,6 +423,17 @@ function renderStatus(st) {
     gp.className = 'pill dim';
   }
 
+  const whp = $('p-webhook');
+  if (whp) {
+    if (st.webhook_enabled) {
+      whp.textContent = 'Webhook: ' + (st.webhook_target || 'On') + ' (' + (st.webhook_sent ?? 0) + '/' + (st.webhook_errors ?? 0) + ')';
+      whp.className = 'pill ' + ((st.webhook_errors ?? 0) > 0 && (st.webhook_sent ?? 0) === 0 ? 'warn' : 'ok');
+    } else {
+      whp.textContent = 'Webhook: Off';
+      whp.className = 'pill dim';
+    }
+  }
+
   $('s-matched').textContent = st.matched_sightings ?? 0;
   $('s-active').textContent = st.active_sightings ?? 0;
   $('s-wifi').textContent = (st.wifi_2g ?? 0) + ' / ' + (st.wifi_5g ?? 0) + ' / ' + (st.wifi_6g ?? 0);
@@ -394,37 +486,74 @@ async function refreshSightings() {
     return a.age_s - b.age_s;
   });
   $('scope-count').textContent = rows.length + ' shown';
-  $('tbody-sightings').innerHTML = rows.slice(0, 250).map(s => {
-    const tierCls = s.category === 'AMBIENT' ? 'tag-AMBIENT' : ('tag-' + s.tier);
-    let ridHtml = '';
+  const tb = $('tbody-sightings');
+  tb.textContent = '';
+  rows.slice(0, 250).forEach(s => {
+    const tr = document.createElement('tr');
+    const tier = (s.tier === 'HIGH' || s.tier === 'MEDIUM' || s.tier === 'LOW') ? s.tier : 'LOW';
+    const tierCls = s.category === 'AMBIENT' ? 'tag-AMBIENT' : ('tag-' + tier);
+
+    const tdCat = document.createElement('td');
+    tdCat.appendChild(el('span', 'tag ' + tierCls, s.category || 'AMBIENT'));
+    if (s.allowlisted) {
+      tdCat.appendChild(document.createTextNode(' '));
+      tdCat.appendChild(el('span', 'tag tag-AMBIENT', 'ALLOW'));
+    }
+    if (s.persistent) {
+      tdCat.appendChild(document.createTextNode(' '));
+      tdCat.appendChild(el('span', 'tag tag-HIGH', 'PERSIST'));
+    }
+    tr.appendChild(tdCat);
+
+    const tdDev = document.createElement('td');
+    tdDev.appendChild(el('b', null, s.mac || ''));
+    tdDev.appendChild(el('div', 'dim', (s.band || '') + ' · ch ' + (s.channel ?? 0) + ' · ' + (s.freq_mhz ?? 0) + 'M'));
+    tr.appendChild(tdDev);
+
+    const tdRssi = document.createElement('td');
+    const bar = el('span', 'rssi-bar');
+    const fill = el('span', 'rssi-fill');
+    fill.style.width = rssiPct(s.rssi) + '%';
+    bar.appendChild(fill);
+    tdRssi.appendChild(bar);
+    tdRssi.appendChild(document.createTextNode(s.rssi > -128 ? (s.rssi + ' dBm') : '—'));
+    tr.appendChild(tdRssi);
+
+    const tdId = document.createElement('td');
+    if (s.rule_name) tdId.appendChild(el('b', null, s.rule_name));
+    else tdId.appendChild(el('span', 'dim', 'ambient'));
+    if (s.label) tdId.appendChild(el('div', 'dim', s.label));
     if (s.rid) {
       const parts = ['RID (' + s.rid.transport + ')'];
       if (s.rid.uas_id) parts.push('UAS: ' + s.rid.uas_id);
       if (s.rid.lat != null) parts.push(s.rid.lat.toFixed(5) + ',' + s.rid.lon.toFixed(5) + ' ' + s.rid.alt_m.toFixed(0) + 'm');
       if (s.rid.pilot_lat != null) parts.push('Pilot: ' + s.rid.pilot_lat.toFixed(5) + ',' + s.rid.pilot_lon.toFixed(5));
-      ridHtml = `<div class="rid-box">${esc(parts.join(' · '))}</div>`;
+      tdId.appendChild(el('div', 'rid-box', parts.join(' · ')));
     }
-    const allowTag = s.allowlisted ? ' <span class="tag tag-AMBIENT">ALLOW</span>' : '';
-    const persTag = s.persistent ? ' <span class="tag tag-HIGH">PERSIST</span>' : '';
-    return `<tr>
-      <td><span class="tag ${tierCls}">${esc(s.category)}</span>${allowTag}${persTag}</td>
-      <td><b>${esc(s.mac)}</b><div class="dim">${esc(s.band)} · ch ${s.channel} · ${s.freq_mhz}M</div></td>
-      <td><span class="rssi-bar"><span class="rssi-fill" style="width:${rssiPct(s.rssi)}%"></span></span>${s.rssi > -128 ? s.rssi + ' dBm' : '—'}</td>
-      <td>${s.rule_name ? `<b>${esc(s.rule_name)}</b>` : '<span class="dim">ambient</span>'}${s.label ? `<div class="dim">${esc(s.label)}</div>` : ''}${ridHtml}</td>
-      <td>${s.hits} hits<div class="dim">${s.age_s.toFixed(0)}s ago (${s.duration_s.toFixed(0)}s)</div></td>
-      <td>${!s.allowlisted ? `<button class="sm" data-allow="${esc(s.mac)}">Allow</button>` : ''}</td>
-    </tr>`;
-  }).join('');
-  $('tbody-sightings').querySelectorAll('button[data-allow]').forEach(b => {
-    b.onclick = async () => {
-      await fetch('./api/rules', {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({action:'add_allow', value:b.dataset.allow, note:'Allowed from scope'})
-      });
-      refreshSightings();
-      refreshRules();
-    };
+    tr.appendChild(tdId);
+
+    const tdHits = document.createElement('td');
+    tdHits.appendChild(document.createTextNode((s.hits ?? 0) + ' hits'));
+    tdHits.appendChild(el('div', 'dim', Number(s.age_s || 0).toFixed(0) + 's ago (' + Number(s.duration_s || 0).toFixed(0) + 's)'));
+    tr.appendChild(tdHits);
+
+    const tdAct = document.createElement('td');
+    if (!s.allowlisted && s.mac) {
+      const b = el('button', 'sm', 'Allow');
+      b.type = 'button';
+      b.onclick = async () => {
+        await fetch('./api/rules', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({action:'add_allow', value:s.mac, note:'Allowed from scope'})
+        });
+        refreshSightings();
+        refreshRules();
+      };
+      tdAct.appendChild(b);
+    }
+    tr.appendChild(tdAct);
+    tb.appendChild(tr);
   });
 }
 
@@ -509,32 +638,73 @@ async function refreshRules() {
   const allow = d.allowlist || [];
   $('rules-count').textContent = rules.length + ' rules';
   $('allow-count').textContent = allow.length + ' entries';
-  $('tbody-rules').innerHTML = rules.map(x => `<tr>
-    <td><span class="tag tag-${esc(x.tier)}">${esc(x.category)}</span></td>
-    <td>${esc(x.tier)} (+${x.weight})</td>
-    <td class="dim">${esc(x.kind)}</td>
-    <td><code>${esc(x.value)}</code></td>
-    <td>${esc(x.name)}</td>
-    <td>${x.custom ? `<button class="sm danger" data-del-rule="${esc(x.id)}">Del</button>` : '<span class="dim">built-in</span>'}</td>
-  </tr>`).join('');
-  $('tbody-rules').querySelectorAll('button[data-del-rule]').forEach(b => {
-    b.onclick = async () => {
-      await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_rule', id:b.dataset.delRule})});
-      refreshRules();
-    };
+  const tbRules = $('tbody-rules');
+  tbRules.textContent = '';
+  rules.forEach(x => {
+    const tr = document.createElement('tr');
+    const tier = (x.tier === 'HIGH' || x.tier === 'MEDIUM' || x.tier === 'LOW') ? x.tier : 'LOW';
+    const tdCat = document.createElement('td');
+    tdCat.appendChild(el('span', 'tag tag-' + tier, x.category || ''));
+    tr.appendChild(tdCat);
+    tr.appendChild(el('td', null, tier + ' (+' + (x.weight ?? 0) + ')'));
+    tr.appendChild(el('td', 'dim', x.kind || ''));
+    const tdVal = document.createElement('td');
+    tdVal.appendChild(el('code', null, x.value || ''));
+    tr.appendChild(tdVal);
+    tr.appendChild(el('td', null, x.name || ''));
+    const tdAct = document.createElement('td');
+    if (x.custom) {
+      const b = el('button', 'sm danger', 'Del');
+      b.type = 'button';
+      b.onclick = async () => {
+        await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_rule', id:x.id})});
+        refreshRules();
+      };
+      tdAct.appendChild(b);
+    } else {
+      tdAct.appendChild(el('span', 'dim', 'built-in'));
+    }
+    tr.appendChild(tdAct);
+    tbRules.appendChild(tr);
   });
-  $('tbody-allow').innerHTML = allow.map(x => `<tr>
-    <td><code>${esc(x.value)}</code></td>
-    <td class="dim">${esc(x.note)}</td>
-    <td><button class="sm danger" data-del-allow="${x.idx}">Del</button></td>
-  </tr>`).join('') || '<tr><td colspan="3" class="dim">Allowlist empty</td></tr>';
-  $('tbody-allow').querySelectorAll('button[data-del-allow]').forEach(b => {
-    b.onclick = async () => {
-      await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_allow', idx:Number(b.dataset.delAllow)})});
-      refreshRules();
-      refreshSightings();
-    };
-  });
+
+  const tbAllow = $('tbody-allow');
+  tbAllow.textContent = '';
+  if (!allow.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', 'dim', 'Allowlist empty');
+    td.colSpan = 3;
+    tr.appendChild(td);
+    tbAllow.appendChild(tr);
+  } else {
+    allow.forEach(x => {
+      const tr = document.createElement('tr');
+      const tdVal = document.createElement('td');
+      tdVal.appendChild(el('code', null, x.value || ''));
+      tr.appendChild(tdVal);
+      tr.appendChild(el('td', 'dim', x.note || ''));
+      const tdAct = document.createElement('td');
+      const b = el('button', 'sm danger', 'Del');
+      b.type = 'button';
+      b.onclick = async () => {
+        await fetch('./api/rules', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'del_allow', idx:Number(x.idx)})});
+        refreshRules();
+        refreshSightings();
+      };
+      tdAct.appendChild(b);
+      tr.appendChild(tdAct);
+      tbAllow.appendChild(tr);
+    });
+  }
+}
+
+async function refreshWebhook() {
+  const r = await fetch('./api/webhook', {cache:'no-store'});
+  if (!r.ok) return;
+  const d = await r.json();
+  $('wh-meta').textContent = d.enabled
+    ? ('Active -> ' + (d.target || '') + ' · sent ' + (d.sent ?? 0) + ' · err ' + (d.errors ?? 0) + ' · rl ' + (d.rate_limited ?? 0))
+    : 'Disabled (opt-in)';
 }
 
 async function refreshDfs() {
@@ -548,20 +718,39 @@ async function refreshDfs() {
     ' · pulses ' + (d.pulses ?? 0) + ' · radar ' + (d.radar_events ?? 0) +
     ' · test ' + (d.test_pulses ?? 0) + ' · hops ' + (d.hops ?? 0);
   const evs = (d.events || []).slice().reverse();
-  $('tbody-dfs').innerHTML = evs.map(ev => {
+  const tbDfs = $('tbody-dfs');
+  tbDfs.textContent = '';
+  if (!evs.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', 'dim', 'No DFS / RDD pulses captured yet — monitoring Band-0 WF4 passively...');
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tbDfs.appendChild(tr);
+    return;
+  }
+  evs.forEach(ev => {
+    const tr = document.createElement('tr');
     const t = new Date(ev.ts_ms).toLocaleTimeString();
     const cls = ev.is_radar ? 'tag-HIGH' : (ev.is_test ? 'tag-LOW' : 'tag-AMBIENT');
     const pri = ev.pri_us ? (ev.pri_us + ' us (x' + ev.pulse_count + ')') : '—';
-    return `<tr>
-      <td class="dim">${esc(t)}</td>
-      <td><span class="tag ${cls}">${esc(ev.kind)}</span></td>
-      <td><b>${ev.freq_mhz} MHz</b> <span class="dim">ch ${ev.channel}</span></td>
-      <td>${esc(pri)}</td>
-      <td class="dim">w=${ev.width_raw} · pwr=${ev.power_raw}</td>
-      <td>${ev.rssi > -128 ? ev.rssi + ' dBm' : '—'}</td>
-      <td class="dim"><code>${esc(ev.w0)} ${esc(ev.w1)}</code></td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="7" class="dim">No DFS / RDD pulses captured yet — monitoring Band-0 WF4 passively...</td></tr>';
+    tr.appendChild(el('td', 'dim', t));
+    const tdKind = document.createElement('td');
+    tdKind.appendChild(el('span', 'tag ' + cls, ev.kind || ''));
+    tr.appendChild(tdKind);
+    const tdFreq = document.createElement('td');
+    tdFreq.appendChild(el('b', null, (ev.freq_mhz ?? 0) + ' MHz'));
+    tdFreq.appendChild(document.createTextNode(' '));
+    tdFreq.appendChild(el('span', 'dim', 'ch ' + (ev.channel ?? 0)));
+    tr.appendChild(tdFreq);
+    tr.appendChild(el('td', null, pri));
+    tr.appendChild(el('td', 'dim', 'w=' + (ev.width_raw ?? 0) + ' · pwr=' + (ev.power_raw ?? 0)));
+    tr.appendChild(el('td', null, ev.rssi > -128 ? (ev.rssi + ' dBm') : '—'));
+    const tdRaw = document.createElement('td');
+    tdRaw.className = 'dim';
+    tdRaw.appendChild(el('code', null, (ev.w0 || '') + ' ' + (ev.w1 || '')));
+    tr.appendChild(tdRaw);
+    tbDfs.appendChild(tr);
+  });
 }
 
 function setTab(which) {
@@ -570,11 +759,41 @@ function setTab(which) {
     $('view-' + k).classList.toggle('hidden', k !== which);
   });
   if (which === 'dfs') refreshDfs();
-  if (which === 'rules') refreshRules();
+  if (which === 'rules') { refreshRules(); refreshWebhook(); }
 }
 $('tab-scope').onclick = () => setTab('scope');
 $('tab-dfs').onclick = () => setTab('dfs');
 $('tab-rules').onclick = () => setTab('rules');
+$('audio-mode').onchange = () => {
+  audioMode = $('audio-mode').value;
+  if (audioMode !== 'off') ensureAudioUnlocked();
+};
+$('audio-vol').oninput = () => {
+  if (audioMode !== 'off') ensureAudioUnlocked();
+};
+$('btn-audio-test').onclick = () => {
+  const ctx = ensureAudioUnlocked();
+  if (ctx) playChime(audioMode === 'caution' ? 'caution' : 'alert', true);
+};
+$('btn-wh-save').onclick = async () => {
+  const url = $('wh-url').value.trim();
+  const r = await fetch('./api/webhook', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url})});
+  const j = await r.json().catch(() => ({}));
+  $('wh-msg').textContent = r.ok ? (j.enabled ? ('Saved: ' + j.target) : 'Webhook disabled') : ('Error: ' + (j.error || r.status));
+  if (r.ok) $('wh-url').value = '';
+  refreshWebhook();
+};
+$('btn-wh-disable').onclick = async () => {
+  const r = await fetch('./api/webhook', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url:''})});
+  $('wh-msg').textContent = r.ok ? 'Webhook disabled' : 'Disable failed';
+  refreshWebhook();
+};
+$('btn-wh-test').onclick = async () => {
+  const r = await fetch('./api/webhook', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'test'})});
+  const j = await r.json().catch(() => ({}));
+  $('wh-msg').textContent = r.ok ? 'Test POST queued' : ('Error: ' + (j.error || r.status));
+  setTimeout(refreshWebhook, 500);
+};
 $('btn-dfs-tune').onclick = async () => {
   const freq = Number($('dfs-freq').value || 0);
   const r = await fetch('./api/dfs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'tune', freq_mhz:freq})});
@@ -625,6 +844,7 @@ $('f-q').oninput = refreshSightings;
     if (d.alerts && d.alerts.length) {
       alertsBuf.push(...d.alerts);
       if (alertsBuf.length > 256) alertsBuf = alertsBuf.slice(-256);
+      chimeForAlerts(d.alerts);
       renderAlerts();
       refreshSightings();
     }

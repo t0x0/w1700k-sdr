@@ -118,6 +118,9 @@ struct hub_cfg {
 	const char *thermal_run_conf;
 	const char *reset_bin;
 	const char *radio_dev;
+	const char *led_etc_conf;
+	const char *led_run_mode;
+	const char *led_hints_dir;
 	uint64_t health_interval_ms;
 	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
@@ -234,6 +237,8 @@ struct hub_server {
 	struct cpu_meter cpu;
 	struct sys_health health;
 	struct thermal_state thermal;
+	int led_mode;
+	int led_fault_hint_written;
 	struct ota_probe ota_probe;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
@@ -1315,6 +1320,175 @@ static int any_radio_service_active(const struct hub_server *h)
 	return 0;
 }
 
+static const char *led_mode_str(int m)
+{
+	return m ? "tactical" : "sdr";
+}
+
+static int led_parse_mode_word(const char *v, int *out)
+{
+	if (!v || !out)
+		return 0;
+	if (!strcmp(v, "sdr")) {
+		*out = 0;
+		return 1;
+	}
+	if (!strcmp(v, "tactical")) {
+		*out = 1;
+		return 1;
+	}
+	return 0;
+}
+
+static void led_parse_mode_file(const char *path, int *mode)
+{
+	if (!path || !*path)
+		return;
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return;
+	char line[128];
+
+	while (fgets(line, sizeof(line), f)) {
+		char *s = line;
+
+		while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+			s++;
+		if (!*s || *s == '#')
+			continue;
+		char *e = s + strlen(s);
+
+		while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+			*--e = '\0';
+		char *eq = strchr(s, '=');
+
+		if (eq) {
+			char *ke = eq;
+			char *v = eq + 1;
+
+			*eq = '\0';
+			while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t'))
+				*--ke = '\0';
+			if (strcmp(s, "LED_MODE") != 0)
+				continue;
+			while (*v == ' ' || *v == '\t')
+				v++;
+			e = v + strlen(v);
+			while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
+				*--e = '\0';
+			if (e - v >= 2 && ((v[0] == '"' && e[-1] == '"') ||
+					   (v[0] == '\'' && e[-1] == '\''))) {
+				v++;
+				*--e = '\0';
+			}
+			led_parse_mode_word(v, mode);
+		} else {
+			led_parse_mode_word(s, mode);
+		}
+	}
+	fclose(f);
+}
+
+static void led_load_mode(struct hub_server *h)
+{
+	int m = 0;
+
+	led_parse_mode_file(h->cfg.led_etc_conf, &m);
+	led_parse_mode_file(h->cfg.led_run_mode, &m);
+	h->led_mode = m;
+}
+
+static int led_write_run_mode(const char *path, int mode)
+{
+	if (!path || !*path)
+		return -1;
+	const char *sl = strrchr(path, '/');
+
+	if (sl && sl > path) {
+		char dir[512];
+		size_t dlen = (size_t)(sl - path);
+
+		if (dlen < sizeof(dir)) {
+			memcpy(dir, path, dlen);
+			dir[dlen] = '\0';
+			(void)mkdir(dir, 0755);
+		}
+	}
+	char tmp[576];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+
+	if (tn < 0 || (size_t)tn >= sizeof(tmp))
+		return -1;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return -1;
+	char buf[32];
+	int len = snprintf(buf, sizeof(buf), "%s\n", led_mode_str(mode));
+	int ok = (len > 0 && (size_t)len < sizeof(buf) && write(fd, buf, (size_t)len) == (ssize_t)len);
+
+	if (close(fd) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static void led_emit_hub_hint(struct hub_server *h)
+{
+	const char *dir = h->cfg.led_hints_dir;
+
+	if (!dir || !*dir)
+		return;
+	char dst[512];
+	int dn = snprintf(dst, sizeof(dst), "%s/hub", dir);
+
+	if (dn < 0 || (size_t)dn >= sizeof(dst))
+		return;
+	if (!h->thermal.thermal_failsafe) {
+		if (h->led_fault_hint_written) {
+			unlink(dst);
+			h->led_fault_hint_written = 0;
+		}
+		return;
+	}
+	(void)mkdir(dir, 0755);
+	char tmp[576];
+	int tn = snprintf(tmp, sizeof(tmp), "%s/.hub.tmp.%ld", dir, (long)getpid());
+
+	if (tn < 0 || (size_t)tn >= sizeof(tmp))
+		return;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return;
+	char buf[64];
+	double mono_s = (double)now_ms() / 1000.0;
+	int len = snprintf(buf, sizeof(buf), "fault 5 %.3f 15.0\n", mono_s);
+	int ok = (len > 0 && (size_t)len < sizeof(buf) && write(fd, buf, (size_t)len) == (ssize_t)len);
+
+	if (close(fd) != 0)
+		ok = 0;
+	if (ok && rename(tmp, dst) == 0)
+		h->led_fault_hint_written = 1;
+	else
+		unlink(tmp);
+}
+
+static void led_clear_hub_hint(struct hub_server *h)
+{
+	if (!h->led_fault_hint_written || !h->cfg.led_hints_dir || !*h->cfg.led_hints_dir)
+		return;
+	char dst[512];
+
+	if (snprintf(dst, sizeof(dst), "%s/hub", h->cfg.led_hints_dir) < (int)sizeof(dst))
+		unlink(dst);
+	h->led_fault_hint_written = 0;
+}
+
 static void health_tick(struct hub_server *h, uint64_t now)
 {
 	uint64_t iv = h->cfg.health_interval_ms ? h->cfg.health_interval_ms : HEALTH_SAMPLE_MS;
@@ -1324,6 +1498,7 @@ static void health_tick(struct hub_server *h, uint64_t now)
 		health_sample(&h->cfg.health, &h->health, now);
 		thermal_step_fan(&h->thermal, h->cfg.health.hwmon_dir,
 				 h->health.have_temp, h->health.temp_c);
+		led_emit_hub_hint(h);
 		thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
 				 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now);
 	} else if (h->thermal.reset_active) {
@@ -1700,14 +1875,16 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_printf(&sb, ",\"uptime_s\":%llu", (unsigned long long)h->health.uptime_s);
 	else
 		sb_puts(&sb, ",\"uptime_s\":null");
+	led_load_mode(h);
 	sb_printf(&sb, ",\"ota_pending\":%s,\"fan_profile\":\"%s\",\"pwm_pct\":%d,"
-		  "\"thermal_failsafe\":%s,\"idle_sleep_s\":%d,\"radio_eco_sleep\":%s}",
+		  "\"thermal_failsafe\":%s,\"idle_sleep_s\":%d,\"radio_eco_sleep\":%s,\"led_mode\":\"%s\"}",
 		  h->health.ota_pending ? "true" : "false",
 		  thermal_profile_name(h->thermal.profile),
 		  h->thermal.pwm_pct,
 		  h->thermal.thermal_failsafe ? "true" : "false",
 		  h->thermal.idle_sleep_s,
-		  h->thermal.radio_eco_sleep ? "true" : "false");
+		  h->thermal.radio_eco_sleep ? "true" : "false",
+		  led_mode_str(h->led_mode));
 	gps_hw_poll(h, 0);
 	if (h->gps_hw.available && h->gps_hw.valid) {
 		sb_puts(&sb, ",\"gps_hw\":{\"available\":true,\"gps\":");
@@ -2787,6 +2964,7 @@ static void handle_thermal(struct hub_server *h, int cidx, const char *body)
 
 	thermal_set_config(&h->thermal, h->cfg.health.hwmon_dir, p, idle,
 			   h->health.have_temp, h->health.temp_c);
+	led_emit_hub_hint(h);
 	if (have_idle) {
 		if (idle == 0)
 			h->thermal.idle_since_ms = 0u;
@@ -2807,6 +2985,129 @@ static void handle_thermal(struct hub_server *h, int cidx, const char *body)
 		  h->thermal.idle_sleep_s,
 		  h->thermal.radio_eco_sleep ? "true" : "false");
 	set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+}
+
+static int parse_led_mode_json(const char *body, int *out_mode)
+{
+	if (!body || !out_mode)
+		return -1;
+	const char *p = body;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return -1;
+	p++;
+	int got_mode = 0;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	while (*p && *p != '}') {
+		if (*p != '"')
+			return -1;
+		p++;
+		const char *ks = p;
+
+		while (*p && *p != '"') {
+			if (*p == '\\')
+				return -1;
+			p++;
+		}
+		if (*p != '"')
+			return -1;
+		size_t klen = (size_t)(p - ks);
+
+		p++;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (*p != ':')
+			return -1;
+		p++;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (klen != 4 || memcmp(ks, "mode", 4) != 0)
+			return -1;
+		if (*p != '"')
+			return -1;
+		p++;
+		char val[24];
+		size_t vlen = 0;
+
+		while (*p && *p != '"') {
+			if (*p == '\\' || vlen + 1 >= sizeof(val))
+				return -1;
+			val[vlen++] = *p++;
+		}
+		if (*p != '"')
+			return -1;
+		val[vlen] = '\0';
+		p++;
+		if (!led_parse_mode_word(val, out_mode))
+			return -1;
+		got_mode = 1;
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (*p == ',') {
+			p++;
+			while (*p && isspace((unsigned char)*p))
+				p++;
+			if (*p == '}')
+				return -1;
+		} else if (*p != '}') {
+			return -1;
+		}
+	}
+	if (*p != '}' || !got_mode)
+		return -1;
+	p++;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	return *p == '\0' ? 0 : -1;
+}
+
+static void handle_led(struct hub_server *h, int cidx, const char *method, const char *body)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (!strcmp(method, "GET")) {
+		led_load_mode(h);
+		char resp[128];
+		int n = snprintf(resp, sizeof(resp),
+				 "{\"ok\":true,\"mode\":\"%s\",\"modes\":[\"sdr\",\"tactical\"]}\n",
+				 led_mode_str(h->led_mode));
+
+		set_response(c, 200, "OK", "application/json", (const uint8_t *)resp, n > 0 ? (size_t)n : 0);
+		return;
+	}
+	if (!strcmp(method, "POST")) {
+		int mode = 0;
+
+		if (parse_led_mode_json(body, &mode) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"mode must be sdr or tactical\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return;
+		}
+		if (led_write_run_mode(h->cfg.led_run_mode, mode) != 0) {
+			const char *err = "{\"ok\":false,\"error\":\"failed to write runtime led mode\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json",
+				     (const uint8_t *)err, strlen(err));
+			return;
+		}
+		h->led_mode = mode;
+		char resp[128];
+		int n = snprintf(resp, sizeof(resp),
+				 "{\"ok\":true,\"mode\":\"%s\",\"modes\":[\"sdr\",\"tactical\"]}\n",
+				 led_mode_str(h->led_mode));
+
+		set_response(c, 200, "OK", "application/json", (const uint8_t *)resp, n > 0 ? (size_t)n : 0);
+		return;
+	}
+	const char *ma = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+	set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)ma, strlen(ma));
 }
 
 /* ---- Runtime Config Drawer API (/api/config/<id>, /api/config/<id>/durable) ------------------ */
@@ -3724,6 +4025,11 @@ static void handle_request(struct hub_server *h, int cidx, size_t body_len)
 		return;
 	}
 
+	if (!strcmp(path, "/api/led")) {
+		handle_led(h, cidx, method, hdr_end + 4);
+		return;
+	}
+
 	if (strncmp(path, "/api/config/", 12) == 0) {
 		handle_config_route(h, cidx, method, path + 12, hdr_end + 4);
 		return;
@@ -3982,6 +4288,12 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->reset_bin = v;
 		} else if (!strcmp(a, "--radio-dev")) {
 			c->radio_dev = v;
+		} else if (!strcmp(a, "--led-etc")) {
+			c->led_etc_conf = v;
+		} else if (!strcmp(a, "--led-run-mode")) {
+			c->led_run_mode = v;
+		} else if (!strcmp(a, "--led-hints-dir")) {
+			c->led_hints_dir = v;
 		} else if (!strcmp(a, "--health-ms")) {
 			char *end = NULL;
 
@@ -4115,6 +4427,9 @@ int main(int argc, char **argv)
 		.thermal_run_conf = THERMAL_RUN_CONF_DEFAULT,
 		.reset_bin = THERMAL_RESET_BIN_DEFAULT,
 		.radio_dev = THERMAL_RADIO_DEV_DEFAULT,
+		.led_etc_conf = "/etc/w1700k/led.conf",
+		.led_run_mode = "/run/w1700k-led/mode",
+		.led_hints_dir = "/run/w1700k-led-hints",
 		.health_interval_ms = HEALTH_SAMPLE_MS,
 		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
 		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
@@ -4279,9 +4594,11 @@ int main(int argc, char **argv)
 
 	thermal_init(&h->thermal);
 	thermal_load_conf(&h->thermal, h->cfg.thermal_etc_conf, h->cfg.thermal_run_conf);
+	led_load_mode(h);
 	cpu_meter_sample(&h->cpu, last_bind_ms);
 	health_sample(&h->cfg.health, &h->health, last_bind_ms);
 	thermal_step_fan(&h->thermal, h->cfg.health.hwmon_dir, h->health.have_temp, h->health.temp_c);
+	led_emit_hub_hint(h);
 	thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
 			 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, last_bind_ms);
 	ota_probe_tick(h, last_bind_ms);
@@ -4327,6 +4644,7 @@ int main(int argc, char **argv)
 
 	job_abort(h);
 	ota_probe_abort(h);
+	led_clear_hub_hint(h);
 	thermal_shutdown(&h->thermal, h->cfg.health.hwmon_dir);
 	for (int i = 0; i < HTTP_CLIENTS_MAX; i++)
 		if (h->clients[i].fd >= 0)

@@ -72,7 +72,10 @@ static u64 now(void *ctx)
 	return t;
 }
 
-static const struct sdr_pump_ops ops = { next, stop, service, interrupted, now };
+static const struct sdr_pump_ops ops = {
+	.next = next, .stop = stop, .service = service,
+	.interrupted = interrupted, .now = now,
+};
 
 static struct w1700k_sdr_stream_rx request(u32 timeout_ms, u32 idle_ms, bool stop_word)
 {

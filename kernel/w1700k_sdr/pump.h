@@ -21,6 +21,10 @@ struct sdr_pump_ops {
 	 */
 	bool (*interrupted)(void *ctx, bool *fatal);
 	u64 (*now)(void *ctx);
+	/* Optional adaptive coalescing hooks (all optional; NULL disables sleep). */
+	int (*coalesce_param)(void *ctx);
+	bool (*sleep)(void *ctx, u32 usec);
+	void (*coalesce_update)(void *ctx, u32 active_us, u64 sleeps);
 };
 
 /*

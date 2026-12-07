@@ -209,14 +209,21 @@ struct w1700k_sdr_export_header {
  * Times are CLOCK_MONOTONIC ns.
  */
 #define W1700K_SDR_STREAM_TIMEOUT_MAX 604800000U	/* 7 days */
-#define W1700K_SDR_STREAM_FLAGS 0x0U	/* none defined */
+/*
+ * W1700K_SDR_STREAM_NO_COALESCE: force legacy pure-poll pumping (0 us idle
+ * sleep) for this stream, overriding the driver's adaptive pump coalescing
+ * policy. Zero-copy UDP export and >= 320 Msps streams always stay pure-poll
+ * automatically regardless of this flag.
+ */
+#define W1700K_SDR_STREAM_NO_COALESCE (1U << 0)
+#define W1700K_SDR_STREAM_FLAGS W1700K_SDR_STREAM_NO_COALESCE
 #define W1700K_SDR_STREAM_WORD_FIRST 0x0090b000U
 #define W1700K_SDR_STREAM_WORD_LAST 0x0090fffcU
 
 struct w1700k_sdr_stream_rx {
 	__u32 timeout_ms;	/* in: 0..W1700K_SDR_STREAM_TIMEOUT_MAX */
 	__u32 idle_ms;		/* in: 0 = no idle end */
-	__u32 flags;		/* in: 0 (no flags are defined) */
+	__u32 flags;		/* in: W1700K_SDR_STREAM_* (0 = default) */
 	__u32 reserved;
 	__u32 go_address, go_value;	/* in: 0 = no go word */
 	__u32 stop_address, stop_value;	/* in: 0 = no stop word */

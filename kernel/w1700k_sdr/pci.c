@@ -13,6 +13,7 @@
  * and the mm's mmap lock and guards the stream mappings. ctl_lock (a
  * spinlock, innermost) hands CTL requests to a running pump.
  */
+#include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/completion.h>
 #include <linux/compat.h>
@@ -41,6 +42,7 @@
 #include "mmio.h"
 #include "ownership.h"
 #include "pump.h"
+#include "pump_coalesce.h"
 #include "wfdma.h"
 #include "hw/mt7996/conn.h"
 #include "hw/mt7996/host.h"
@@ -49,6 +51,11 @@
 #define SDR_BAR_MIN (MT7996_HOST_L1_REMAP + 4U)
 #define SDR_RINGS 3
 #define SDR_CTL_TIMEOUT_MAX 10000U
+
+static int pump_coalesce_us = SDR_PUMP_COALESCE_AUTO;
+module_param(pump_coalesce_us, int, 0644);
+MODULE_PARM_DESC(pump_coalesce_us,
+		 "Stream pump idle coalescing in us (-1=adaptive, 0=pure poll, 1..500=cap; always 0 for export or >=320 Msps)");
 
 struct sdr_device {
 	struct pci_dev *pdev;
@@ -76,6 +83,9 @@ struct sdr_device {
 	struct completion ctl_done;
 	struct w1700k_sdr_ctl *ctl_req;
 	bool ctl_pumping;
+	/* Live pump coalescing observability (lockless for sdr_read). */
+	u32 pump_coalesce_us;
+	atomic64_t pump_sleeps;
 };
 
 static DEFINE_IDA(sdr_ids);
@@ -291,12 +301,14 @@ static ssize_t sdr_read(struct file *file, char __user *buf, size_t count, loff_
 	int size;
 
 	size = scnprintf(status, sizeof(status),
-			 "{\"abi\":%u,\"driver\":\"w1700k_sdr\",\"pci\":\"%s\",\"online\":%s,\"suspended\":%s,\"dma_exposed\":%s,\"streaming\":%s}\n",
+			 "{\"abi\":%u,\"driver\":\"w1700k_sdr\",\"pci\":\"%s\",\"online\":%s,\"suspended\":%s,\"dma_exposed\":%s,\"streaming\":%s,\"pump_coalesce_us\":%u,\"pump_sleeps\":%llu}\n",
 			 W1700K_SDR_ABI_VERSION, sdr->bdf,
 			 sdr_json_bool(READ_ONCE(sdr->online)),
 			 sdr_json_bool(READ_ONCE(sdr->suspended)),
 			 sdr_json_bool(READ_ONCE(sdr->dma_exposed)),
-			 sdr_json_bool(READ_ONCE(sdr->ctl_pumping)));
+			 sdr_json_bool(READ_ONCE(sdr->ctl_pumping)),
+			 READ_ONCE(sdr->pump_coalesce_us),
+			 (unsigned long long)atomic64_read(&sdr->pump_sleeps));
 	return simple_read_from_buffer(buf, count, pos, status, size);
 }
 
@@ -737,6 +749,7 @@ static int sdr_stream_start_locked(struct sdr_device *sdr,
 struct sdr_pump_ctx {
 	struct sdr_device *sdr;
 	struct sdr_dma_ring *rx;
+	u64 sleeps_reported;
 };
 
 static int sdr_pump_next(void *ctx, u32 *ctrl, u64 *seq)
@@ -776,9 +789,41 @@ static u64 sdr_pump_now(void *ctx)
 	return ktime_get_ns();
 }
 
+static int sdr_pump_coalesce_param(void *ctx)
+{
+	return READ_ONCE(pump_coalesce_us);
+}
+
+static bool sdr_pump_sleep(void *ctx, u32 usec)
+{
+	struct sdr_pump_ctx *p = ctx;
+
+	if (!usec || signal_pending(current) || READ_ONCE(p->sdr->removing) ||
+	    READ_ONCE(p->sdr->ctl_req))
+		return false;
+	/* Interruptible usleep_range so stop signals wake the pump immediately. */
+	usleep_range_state(usec, usec + SDR_PUMP_COALESCE_SLACK_US,
+			   TASK_INTERRUPTIBLE);
+	return true;
+}
+
+static void sdr_pump_coalesce_update(void *ctx, u32 active_us, u64 sleeps)
+{
+	struct sdr_pump_ctx *p = ctx;
+
+	WRITE_ONCE(p->sdr->pump_coalesce_us, active_us);
+	if (sleeps > p->sleeps_reported) {
+		atomic64_add((s64)(sleeps - p->sleeps_reported),
+			     &p->sdr->pump_sleeps);
+		p->sleeps_reported = sleeps;
+	}
+}
+
 static const struct sdr_pump_ops sdr_pump_ops = {
 	.next = sdr_pump_next, .stop = sdr_pump_stop, .service = sdr_pump_service,
 	.interrupted = sdr_pump_interrupted, .now = sdr_pump_now,
+	.coalesce_param = sdr_pump_coalesce_param, .sleep = sdr_pump_sleep,
+	.coalesce_update = sdr_pump_coalesce_update,
 };
 
 static long sdr_do_stream_rx(struct sdr_device *sdr, void __user *user)
@@ -827,10 +872,11 @@ static long sdr_do_stream_rx(struct sdr_device *sdr, void __user *user)
 	if (!ret)
 		ret = sdr_stream_start_locked(sdr, &req);
 	if (!ret) {
-		struct sdr_pump_ctx pump = { sdr, rx };
+		struct sdr_pump_ctx pump = { .sdr = sdr, .rx = rx };
 
 		ret = sdr_pump_run(&sdr_pump_ops, &pump, &req);
 	}
+	WRITE_ONCE(sdr->pump_coalesce_us, 0);
 	req.end_ns = ktime_get_ns();
 	sdr_ctl_pumping(sdr, false);
 	sdr_ctl_service(sdr);
@@ -1097,6 +1143,7 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&sdr->ctl_lock);
 	mutex_init(&sdr->ctl_serial);
 	init_completion(&sdr->ctl_done);
+	atomic64_set(&sdr->pump_sleeps, 0);
 	sdr->pdev = pdev;
 	sdr->regs = pci_iomap(pdev, 0, 0);
 	if (!sdr->regs) {

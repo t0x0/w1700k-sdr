@@ -13,7 +13,7 @@ receiver controls. The MT7996 runs only our firmware.
 | --- | --- | --- |
 | AN7581 NAND | U-Boot loader | boots the system FIT from UBI; recovery prompt |
 | AN7581 | Linux kernel and root filesystem | minimal musl/BusyBox system; 10 GbE |
-| AN7581 | `w1700k_sdr` kernel module | owns the MT7996: firmware download, the DRAM stream ring, the zero-copy UDP export, the firmware's command mailbox |
+| AN7581 | `w1700k_sdr` kernel module | owns the MT7996: firmware download, the DRAM stream ring (with adaptive idle coalescing for 40–160 Msps local RX), the zero-copy UDP export, the firmware's command mailbox |
 | AN7581 | `mt7996-*` clients | small static programs the host drives over ssh |
 | AN7581 | `services/` on-unit daemons | `w1700k-hubd` (Control Hub + 5 s CPU/hardware health strip, single-origin `/svc/<id>/*` reverse proxy, runtime Config Drawer & one-click OTA confirm), `w1700k-sdrd` (Wideband SDR launcher), `w1700k-sniffd` (tri-band 802.11 Wi-Fi), `w1700k-sigwatchd` (Wi-Fi + passive EFR32 BLE + WF4 DFS/RDD + AG3352Q GNSS jamming/spoofing + `/tmp/w1700k-events.sock` cross-service fusion counter-surveillance), `w1700k-gpsd` (AG3352Q GNSS, WAAS/RTK RTCM3, 240-epoch cm/mm RTK baseline & drift scope, and opt-in continuous 3-band L1 RF waterfall SPA on `:57019`), `w1700k-elrsd` (ExpressLRS 2.4 GHz), `w1700k-esbd` (126-ch nRF24/ESB/XN297 with OOB-safe adaptive `320→160 MHz` filter, `wide|ism|oob|sweep160` band modes, `±2..4 MHz` skirt-bypass + local OS-CFAR weak-signal detector, 64-tap `fir20` `>= 72 dB` @ `±2 MHz` channelizer, and selective Blind 2-RX `w_⊥` IRC directional interference nulling), `w1700k-esb-videod` (optional native C11 ESB 4:2:0 JPEG video monitor with Selective ARQ retransmission harvesting & `2 pps` JPEG marker bypass over `unix:///tmp/esb.sock`), `w1700k-droneidd` (DJI OcuSync DroneID), `w1700k-specd` (on-unit 2.4/5/6 GHz RF Spectrum & Waterfall Analyzer on `:57022`), `w1700k-radard` (passive dual-RX 2.4/5/6 GHz Wi-Fi/OFDM CSI Micro-Doppler Radar, interactive "through-wall" room floorplan & Fresnel corridors, PC1 respiration oscilloscope `breath_wave`, and opt-in WebAudio acoustic Doppler sonar on `:57023`), and opt-in `--with-tx` `w1700k-txd` (3-band arbitrary-IQ TX SDR + embedded RV32 DSP/WM firmware); all on-unit services are native C11 and share `services/common/` (`radio`, `cal`, `gps`, `server`, `viterbi`, `kissfft`, `minmea`); see [services.md](services.md), [ag3352.md](ag3352.md), and [tx-sdr.md](tx-sdr.md) |
 | MT7996 ROM patch | our hooks | firmware loading, the SYSRAM pool layout (1 MiB for capture), a start without MediaTek's DSP image |
@@ -115,6 +115,24 @@ Throughput. 320 Msps × 32 bits is 1.28 GB/s from the radio. One 10 GbE link
 carries about 1.24 GB/s of payload, so half of the chunks are packed on the
 MT7996 (8 KiB → 7 KiB), which puts the link at about 97 %. The 1 GiB ring
 absorbs short stalls (about 0.8 s at full rate).
+
+Adaptive stream pump coalescing (`kernel/w1700k_sdr/pump_coalesce.h`, `pump.c`,
+`pci.c`). The 1536 WFDMA0 RX0 descriptors span 19.7 ms at 160 Msps and 78.6 ms
+at 40 Msps. To avoid burning an entire Cortex-A53 core busy-spinning during
+40–160 Msps on-unit services (`sniffer`, `esb`, `elrs`, `droneid`, `radar`),
+the driver exposes a runtime-tunable module parameter `pump_coalesce_us`
+(default `-1` = adaptive: `0 µs` pure poll whenever zero-copy UDP export or
+`>= 320 Msps` is active, `50 µs` for 160 Msps local RX keeping descriptor fill
+`< 0.5%`, `100 µs` for `<= 80 Msps` local RX; `0` = force legacy pure poll;
+`1..500` = explicit cap clamped to `<= 500 µs` so fill stays `< 3%`; per-stream
+override via `W1700K_SDR_STREAM_NO_COALESCE` with UAPI ABI v5 unchanged). The
+pump only sleeps (`usleep_range_state(us, us + 25, TASK_INTERRUPTIBLE)`) on
+empty sweeps (0 descriptors reaped) when prior sweep backlog is `< 12.5%` of
+the ring and no stop/signal/CTL request is pending, and publishes live
+`pump_coalesce_us` and `pump_sleeps` counters in `read(/dev/w1700k-sdr)` (also
+surfaced in Hub `GET /api/diag`). Rebuilding `w1700k_sdr.ko` (and the kernel,
+optionally with `CONFIG_HIGH_RES_TIMERS=y` for exact 50–100 µs wakeups) via
+`uv run build.py` is required to activate coalescing on a unit.
 
 Slower links. The packing follows the speed the unit's egress port negotiates (capped by `export.link_mbps` / `SDR_LINK_MBPS` when a downstream switch or host NIC is slower, with link-down and unknown-speed guards preventing silent 10 GbE fallback, plus automatic piece fragmentation on non-jumbo MTU 1500 links). Every
 chunk packed carries 160 Msps on 5 Gbit/s, lossless and still zero-copy. Below

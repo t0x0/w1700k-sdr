@@ -227,6 +227,11 @@ __attribute__((used)) void producer(uint32_t packing)
 				if (fn)
 					((void (*)(int))(uintptr_t)fn)(ctl.active);
 			}
+			if (R32(MT7996_PROBE_TRIBAND_ENABLE)) {
+				uint32_t fn = R32(MT7996_PROBE_TRIBAND_STEP_FN);
+				if (fn)
+					((void (*)(int, uint32_t, int))(uintptr_t)fn)(ctl.active, (uint32_t)chunks, 1);
+			}
 		}
 		if (wm_mask) {
 			if ((int32_t)(wc - inval_at) >= (int32_t)INVAL_EVERY) {
@@ -265,6 +270,9 @@ __attribute__((used)) void producer(uint32_t packing)
 	mac_mon_stop(&mm);
 	{
 		uint32_t fn = R32(MT7996_PROBE_RDD_SETTLE_FN);
+		if (fn)
+			((void (*)(void))(uintptr_t)fn)();
+		fn = R32(MT7996_PROBE_TRIBAND_SETTLE_FN);
 		if (fn)
 			((void (*)(void))(uintptr_t)fn)();
 	}

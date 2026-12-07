@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "triband_occ.h"
+
 #define SW_MAX_RULES 192
 #define SW_MAX_ALLOW 128
 #define SW_MAX_SIGHTINGS 1024
@@ -483,6 +485,9 @@ struct sw_engine {
 	void (*webhook_snap_fn)(struct sw_webhook *wh, int *enabled, char *target, size_t target_cap,
 				uint64_t *sent, uint64_t *errors, uint64_t *dropped,
 				uint64_t *rate_limited, uint64_t *cooldown_ms);
+
+	/* Tri-band background DSP occupancy snapshot (read-only W1700K_SDR_CTL) */
+	struct triband_occ_snapshot triband_occ;
 };
 
 /* Helpers */
@@ -506,6 +511,7 @@ void sw_sb_put_json_str(struct sw_sb *sb, const char *s);
 void sw_engine_init(struct sw_engine *e, const char *rules_path);
 void sw_engine_destroy(struct sw_engine *e);
 void sw_engine_tick(struct sw_engine *e, uint64_t now_ms);
+void sw_engine_set_triband(struct sw_engine *e, const struct triband_occ_snapshot *snap);
 void sw_engine_on_wifi(struct sw_engine *e, const struct sw_wifi_frame *f);
 void sw_engine_on_ble(struct sw_engine *e, const struct sw_ble_adv *a);
 void sw_engine_on_dfs(struct sw_engine *e, const struct sw_dfs_pulse *p);

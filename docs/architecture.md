@@ -163,8 +163,19 @@ Because the MT7996 has a single capture DMA ring, radio-owning services (`sniffe
 
 The MT7996's three processor types (WM, WA, DSP) are RISC-V. The ROM
 authenticates neither the patch's hook table nor, behind our CRC hook, the RAM
-images, so our code runs from the patch onward. See
-[platform-and-firmware.md](platform-and-firmware.md#5-mt7996-risc-v-firmware-firmware).
+images, so our code runs from the patch onward. All three DSP cores (`DSP0`,
+`DSP1`, `DSP2`) run `firmware/dsp/occ.c` and emit an immediate per-snapshot
+compact summary (`OCC_FAST_SUMMARY` at DTCM `+0x8600`) alongside the full
+64-snapshot `occ_report`. A non-blocking WM CRAM scheduler
+(`firmware/radio/triband_occ.c`, stepped from `wm_main()` and `producer.c` via
+function pointers when streaming lag is low and yielding to host `CTL`,
+`OCC_PERIOD`, and `--with-tx` `TXBR`) feeds `DSP0`/`DSP1`/`DSP2` via `MEM_DMA`
+from either the active `ICAP0` UMAC pool or non-blocking one-shot SYSRAM window
+snapshots (`ICAP1`/`ICAP2` while streaming, `ICAP0` when idle) and publishes
+seqlock-protected 2.4 / 5 / 6 GHz occupancy and 64-bin spectrum summaries at
+`MT7996_PROBE_TRIBAND_BASE` (`0x0090f100`), read by `w1700k-hubd` and
+`w1700k-sigwatchd` via read-only `W1700K_SDR_CTL` with zero stream ownership.
+See [platform-and-firmware.md](platform-and-firmware.md#5-mt7996-risc-v-firmware-firmware).
 
 ## Hardware reference
 

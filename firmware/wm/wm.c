@@ -20,6 +20,7 @@
 #include "../radio/radio_cmd.h"
 #include "../radio/rdd_mon.h"
 #include "../radio/stream_arm.h"
+#include "../radio/triband_occ.h"
 #include "../wa/wa.h"
 #include "wm.h"
 #ifdef WM_WITH_TX
@@ -193,6 +194,7 @@ void wm_main(void)
 	for (uint32_t i = 0; i < MT7996_PROBE_MACMON_HDR_WORDS; i++)
 		R32(MT7996_PROBE_MACMON_BASE + 4u * i) = 0;
 	rdd_mon_init();
+	triband_occ_init();
 	ST(WM_DENIED) = 0;
 	ST(WM_RADIO_STATE) = 0;
 	ST(WM_RADIO_ACK) = ST(WM_RADIO_REQ);
@@ -213,12 +215,15 @@ void wm_main(void)
 	asm volatile("fence" ::: "memory");
 	ST(WM_MAGIC_AT) = WM_MAGIC;
 	for (;;) {
+		if (!c.active && R32(MT7996_PROBE_CTL_REQ) != c.req)
+			triband_occ_settle();
 		ctl_step(&c);
 #ifdef WM_WITH_TX
 		if (!c.active)
 			tx_bridge_step();
 #endif
 		rdd_mon_step(c.active);
+		triband_occ_step(c.active, 0u, 0);
 		if (!(++n & 1023))
 			ST(WM_BEATS_AT) = n >> 10;
 		/* The ROM starts only us; the WA image is in its ILM (the ROM's download put it there). */
@@ -228,6 +233,7 @@ void wm_main(void)
 		}
 		if (!c.active && ST(WM_RADIO_REQ) != ST(WM_RADIO_ACK)) {
 			rdd_mon_settle();
+			triband_occ_settle();
 			radio_serve();
 			/* A stream's producer served the mailbox meanwhile. */
 			ctl_init(&c);
@@ -236,6 +242,7 @@ void wm_main(void)
 			uint32_t at = ST(WM_CALL);
 			uint32_t (*fn)(uint32_t, uint32_t, uint32_t, uint32_t) = (void *)(uintptr_t)at;
 
+			triband_occ_settle();
 			ST(WM_CALL) = 0;
 			/* Locked, a call goes into our own image and nowhere else: the ROM is callable
 			 * code too, an eFuse writer among it, and so is whatever a host wrote somewhere.

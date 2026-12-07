@@ -35,6 +35,10 @@
 
 #define OCC_DATA	0x0100
 #define OCC_REPORT	0x8000
+#define OCC_FAST_SUMMARY 0x8600		/* compact per-snapshot summary for tri-band occupancy */
+#define OCC_FAST_MAGIC	0x5346434fu	/* 'OCFS' */
+#define OCC_FAST_WORDS	21u
+#define OCC_FAST_FLAG_LEARNED 1u
 #define OCC_SAMPLE_AT	0xd000
 #define OCC_STACK_TOP	0x10000
 
@@ -73,6 +77,22 @@ struct occ_report {
 					 * its skirts */
 };
 _Static_assert(sizeof(struct occ_report) == 4 * OCC_REPORT_WORDS, "struct occ_report");
+
+/* Compact per-snapshot summary written at OCC_FAST_SUMMARY on every snapshot (including during
+ * the initial OCC_LEARN warmup), read by WM CRAM triband_occ to publish tri-band activity into
+ * patch SRAM without waiting 64 snapshots. Bins are FFT-shifted [-fs/2 .. +fs/2), 0.5 dB steps
+ * from -128.0 dBFS. */
+struct occ_fast_summary {
+	uint32_t magic;			/* OCC_FAST_MAGIC */
+	uint32_t seq;			/* increments by 1 on every snapshot */
+	uint32_t flags;			/* OCC_FAST_FLAG_* */
+	uint32_t levels;		/* int16 noise_floor_db_x10 | (int16 peak_db_x10 << 16) */
+	uint32_t occ;			/* uint16 busy_pct_x10 | (uint16 strong_pct_x10 << 16) */
+	uint32_t bins[OCC_BINS / 4];	/* 64 packed uint8_t dBFS bytes */
+};
+_Static_assert(sizeof(struct occ_fast_summary) == 4 * OCC_FAST_WORDS, "struct occ_fast_summary");
+_Static_assert(OCC_REPORT + sizeof(struct occ_report) <= OCC_FAST_SUMMARY, "fast summary overlaps report");
+_Static_assert(OCC_FAST_SUMMARY + sizeof(struct occ_fast_summary) <= OCC_SAMPLE_AT, "fast summary overlaps samples");
 #endif
 
 #endif

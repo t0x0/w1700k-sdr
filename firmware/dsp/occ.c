@@ -72,6 +72,7 @@ static inline uint32_t cycles(void) { uint32_t v; __asm__ volatile("rdcycle %0" 
 #define W(off) (*(volatile uint32_t *)(DTCM + (off)))
 #define F(off) (*(volatile float *)(DTCM + (off)))
 #define REPORT ((volatile struct occ_report *)(DTCM + OCC_REPORT))
+#define FAST ((volatile struct occ_fast_summary *)(DTCM + OCC_FAST_SUMMARY))
 #define SAMPLES ((const volatile uint32_t *)(DTCM + OCC_SAMPLE_AT))
 
 #define N OCC_BINS
@@ -86,7 +87,7 @@ static inline uint32_t cycles(void) { uint32_t v; __asm__ volatile("rdcycle %0" 
 static float re[N], im[N], power[N], sorted[N > OCC_LEARN ? N : OCC_LEARN], sum[N], most[N], shape[N];
 static float kept[OCC_LEARN][N], kept_scale[OCC_LEARN], found[N];
 static unsigned char kept_group[OCC_LEARN], leader[OCC_LEARN], members[OCC_LEARN];
-static uint32_t busy[N], strong[N], count, total, peak, reports, quiet, filled;
+static uint32_t busy[N], strong[N], count, total, peak, reports, quiet, filled, fast_seq;
 static float levels, level_min, level_max;
 
 static inline int sext14(uint32_t v) { return (int)(v << 18) >> 18; }
@@ -317,34 +318,155 @@ static void report(uint32_t took)
 	clear();
 }
 
+/* Fast IEEE-754 log2(x) for x > 0 (max error < 0.009 -> < 0.03 dB, zero libm dependency). */
+static float fast_log2f(float x)
+{
+	union { float f; uint32_t u; } v;
+	int e;
+	float m;
+
+	v.f = x;
+	e = (int)((v.u >> 23) & 0xffu) - 127;
+	v.u = (v.u & 0x007fffffu) | 0x3f800000u;
+	m = v.f - 1.0f;
+	return (float)e + m * (1.442695f + m * (-0.721348f + m * 0.278653f));
+}
+
+/* Power of a Hann-windowed 64-pt FFT bin -> dBFS in [-128.0, 0.0], full-scale = (8191 * 32)^2. */
+static float pwr_to_dbfs(float p)
+{
+	float db;
+
+	if (p <= LEAST)
+		return -128.0f;
+	db = fast_log2f(p) * 3.01029996f - 108.369406f;
+	if (db < -128.0f)
+		return -128.0f;
+	if (db > 0.0f)
+		return 0.0f;
+	return db;
+}
+
+static int16_t db_to_x10(float db)
+{
+	float scaled = db * 10.0f;
+	int v = (int)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+
+	if (v < -1280)
+		v = -1280;
+	if (v > 0)
+		v = 0;
+	return (int16_t)v;
+}
+
+static uint8_t db_to_u8(float db)
+{
+	int v = (int)((db + 128.0f) * 2.0f + 0.5f);
+
+	if (v < 0)
+		return 0u;
+	if (v > 255)
+		return 255u;
+	return (uint8_t)v;
+}
+
+/* Write compact per-snapshot summary at OCC_FAST_SUMMARY without disturbing occ_report state. */
+static void write_fast_summary(const float *p, float threshold)
+{
+	volatile struct occ_fast_summary *fs = FAST;
+	float thr = threshold > 1.0f ? threshold : 4.0f;
+	float ref_l, top_p = LEAST, top_busy = 0.0f;
+	unsigned busy_bins = 0, strong_bins = 0;
+	int use_shape = quiet >= OCC_QUIET_LEAST;
+	int16_t nf_x10, pk_x10;
+	uint16_t busy_x10, strong_x10;
+
+	if (use_shape) {
+		ref_l = level(p);
+	} else {
+		for (unsigned k = 0; k < N; k++)
+			sorted[k] = p[k];
+		ref_l = smallest(N, LOWEST);
+	}
+	for (unsigned k = 0; k < N; k++) {
+		float fk = use_shape ? shape[k] * ref_l : ref_l;
+
+		if (p[k] > top_p)
+			top_p = p[k];
+		if (p[k] > fk * thr) {
+			busy_bins++;
+			if (p[k] > top_busy)
+				top_busy = p[k];
+		}
+	}
+	if (busy_bins) {
+		for (unsigned k = 0; k < N; k++) {
+			float fk = use_shape ? shape[k] * ref_l : ref_l;
+
+			if (p[k] > fk * thr && p[k] * (float)OCC_STRONG >= top_busy)
+				strong_bins++;
+		}
+	}
+	nf_x10 = db_to_x10(pwr_to_dbfs(ref_l));
+	pk_x10 = db_to_x10(pwr_to_dbfs(top_p));
+	busy_x10 = (uint16_t)((busy_bins * 1000u + N / 2u) / N);
+	strong_x10 = (uint16_t)((strong_bins * 1000u + N / 2u) / N);
+
+	for (unsigned w = 0; w < N / 4u; w++) {
+		uint32_t packed = 0u;
+
+		for (unsigned j = 0; j < 4u; j++) {
+			unsigned k = ((w * 4u + j) + N / 2u) & (N - 1u);
+			uint8_t b = db_to_u8(pwr_to_dbfs(p[k]));
+
+			packed |= (uint32_t)b << (8u * j);
+		}
+		fs->bins[w] = packed;
+	}
+	fs->flags = use_shape ? OCC_FAST_FLAG_LEARNED : 0u;
+	fs->levels = (uint32_t)(uint16_t)nf_x10 | ((uint32_t)(uint16_t)pk_x10 << 16);
+	fs->occ = (uint32_t)busy_x10 | ((uint32_t)strong_x10 << 16);
+	fs->magic = OCC_FAST_MAGIC;
+	fs->seq = ++fast_seq;
+}
+
 /* One request served. */
 void occ_serve(uint32_t req)
 {
 	uint32_t flags = W(OCC_FLAGS), every = W(OCC_EVERY), t0 = cycles(), took;
 	float threshold = F(OCC_THRESHOLD);
+	const float *cur_p;
 
 	if (flags & OCC_FLAG_RESET) {
 		clear();
 		total = filled = quiet = 0;
 	}
 	if (total < OCC_LEARN) {			/* the first round: accounted for once there is a shape */
-		snapshot(kept[filled++]);
+		unsigned slot = filled++;
+
+		snapshot(kept[slot]);
+		cur_p = kept[slot];
 		if (++total == OCC_LEARN) {
 			learned();
 			for (unsigned t = 0; t < OCC_LEARN; t++)
 				account(kept[t], threshold, 0);
 		}
 	} else if (quiet < OCC_QUIET_LEAST) {		/* still looking: accounted for under the shape so far */
-		snapshot(kept[filled]);
-		account(kept[filled], threshold, 0);
+		unsigned slot = filled;
+
+		snapshot(kept[slot]);
+		account(kept[slot], threshold, 0);
+		cur_p = kept[slot];
 		total++;
 		if (++filled == OCC_LEARN)
 			learned();
 	} else {
 		snapshot(power);
 		account(power, threshold, 1);
+		cur_p = power;
 		total++;
 	}
+	write_fast_summary(cur_p, threshold);
 	took = cycles() - t0;
 	if (count && count >= every)
 		report(took);

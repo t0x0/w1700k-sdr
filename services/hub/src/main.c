@@ -46,6 +46,7 @@
 #include "health.h"
 #include "logs.h"
 #include "thermal.h"
+#include "triband_occ.h"
 
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
@@ -242,6 +243,9 @@ struct hub_server {
 	struct ota_probe ota_probe;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
+	struct triband_occ_tracker triband_tracker;
+	struct triband_occ_snapshot triband_occ;
+	uint64_t triband_last_ms;
 	uint64_t requests;
 	char *radio_buf;
 	char *svc_buf;
@@ -1489,6 +1493,18 @@ static void led_clear_hub_hint(struct hub_server *h)
 	h->led_fault_hint_written = 0;
 }
 
+static void triband_occ_poll(struct hub_server *h, uint64_t now, uint64_t min_iv_ms)
+{
+	if (h->thermal.radio_eco_sleep || h->thermal.reset_active) {
+		h->triband_occ.available = 0;
+		return;
+	}
+	if (h->triband_last_ms && now >= h->triband_last_ms && now - h->triband_last_ms < min_iv_ms)
+		return;
+	h->triband_last_ms = now ? now : 1u;
+	(void)triband_occ_read_device(h->cfg.radio_dev, &h->triband_tracker, &h->triband_occ);
+}
+
 static void health_tick(struct hub_server *h, uint64_t now)
 {
 	uint64_t iv = h->cfg.health_interval_ms ? h->cfg.health_interval_ms : HEALTH_SAMPLE_MS;
@@ -1501,6 +1517,7 @@ static void health_tick(struct hub_server *h, uint64_t now)
 		led_emit_hub_hint(h);
 		thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
 				 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now);
+		triband_occ_poll(h, now, 1000u);
 	} else if (h->thermal.reset_active) {
 		thermal_eco_tick(&h->thermal, any_radio_service_active(h), h->job.active,
 				 h->cfg.state_file, h->cfg.reset_bin, h->cfg.radio_dev, now);
@@ -1908,6 +1925,14 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_puts(&sb, "}");
 	} else {
 		sb_puts(&sb, ",\"efr32_hw\":{\"available\":false}");
+	}
+	{
+		char tb_json[2560];
+
+		triband_occ_poll(h, now_ms(), 500u);
+		triband_occ_format_json(&h->triband_occ, 16u, tb_json, sizeof(tb_json));
+		sb_puts(&sb, ",\"triband_occ\":");
+		sb_puts(&sb, tb_json);
 	}
 	sb_printf(&sb, ",\"requests\":%llu}\n", (unsigned long long)h->requests);
 
@@ -3155,7 +3180,7 @@ static void handle_config_route(struct hub_server *h, int cidx, const char *meth
 			set_response(c, 404, "Not Found", "application/json", (const uint8_t *)nf, strlen(nf));
 			return;
 		}
-		snprintf(svc_id, sizeof(svc_id), "%s", sub);
+		snprintf(svc_id, sizeof(svc_id), "%.31s", sub);
 	}
 
 	int idx = find_service_idx(h, svc_id);

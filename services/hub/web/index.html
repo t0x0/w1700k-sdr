@@ -81,6 +81,19 @@ button:disabled,a.btn.disabled{opacity:.45;cursor:not-allowed;pointer-events:non
 .drawer-err{color:var(--bad);font-size:12px;display:none}
 .diag-pre{margin:0;padding:10px;background:#0b0f14;border:1px solid #21262d;border-radius:6px;max-height:40vh;overflow:auto;font-size:11.5px;white-space:pre;color:#c9d1d9}
 .diag-wide{max-width:720px}
+.triband-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
+@media(max-width:860px){.triband-strip{grid-template-columns:1fr}}
+.tb-card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:9px 12px;display:flex;flex-direction:column;gap:5px}
+.tb-card.streaming{border-color:rgba(88,166,255,.55)}
+.tb-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px}
+.tb-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--dim)}
+.tb-bar{height:6px;background:#0b0f14;border:1px solid #21262d;border-radius:4px;overflow:hidden}
+.tb-fill{height:100%;width:0;transition:width .25s ease;background:var(--ok)}
+.tb-fill.warn{background:var(--warn)}
+.tb-fill.bad{background:var(--bad)}
+.tb-spark{display:flex;align-items:flex-end;gap:2px;height:20px;padding-top:2px}
+.tb-spark-bin{flex:1;background:rgba(88,166,255,.45);border-radius:1px 1px 0 0;min-height:2px}
+.tb-spark-bin.hot{background:var(--warn)}
 footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);font-size:11px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
 </style>
 </head>
@@ -142,6 +155,7 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
     </div>
     <span id="banner-host" class="dim"></span>
   </div>
+  <div id="triband-strip" class="triband-strip" style="display:none" aria-label="Tri-band DSP occupancy"></div>
   <div id="cards" class="grid"></div>
   <datalist id="sdr-link-presets">
     <option value="1000"></option>
@@ -857,6 +871,78 @@ function collectTxPayload() {
   };
 }
 
+function renderTriband(tb) {
+  const host = $('triband-strip');
+  if (!host) return;
+  if (!tb || !tb.available || !Array.isArray(tb.bands) || tb.bands.length === 0) {
+    host.style.display = 'none';
+    host.textContent = '';
+    return;
+  }
+  host.style.display = '';
+  host.textContent = '';
+  for (const b of tb.bands) {
+    const card = document.createElement('div');
+    card.className = 'tb-card' + (b.streaming ? ' streaming' : '');
+    const head = document.createElement('div');
+    head.className = 'tb-head';
+    const title = document.createElement('strong');
+    title.textContent = (b.name || ('Band ' + b.band)) + (b.lo_mhz ? (' · ' + b.lo_mhz + ' MHz') : '');
+    const badge = document.createElement('span');
+    if (b.fresh && b.streaming) {
+      badge.className = 'pill ok';
+      badge.textContent = 'DSP' + b.dsp_core + ' STREAM';
+    } else if (b.fresh) {
+      badge.className = 'pill ok';
+      badge.textContent = 'DSP' + b.dsp_core + ' BG';
+    } else if (b.valid && b.stale) {
+      badge.className = 'pill warn';
+      badge.textContent = 'DSP' + b.dsp_core + ' STALE';
+    } else {
+      badge.className = 'pill dim';
+      badge.textContent = 'DSP' + b.dsp_core + ' IDLE';
+    }
+    head.appendChild(title);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    const pct = b.valid && typeof b.busy_pct === 'number' ? Math.max(0, Math.min(100, b.busy_pct)) : 0;
+    const bar = document.createElement('div');
+    bar.className = 'tb-bar';
+    const fill = document.createElement('div');
+    fill.className = 'tb-fill' + (pct >= 65 ? ' bad' : pct >= 25 ? ' warn' : '');
+    fill.style.width = pct.toFixed(1) + '%';
+    bar.appendChild(fill);
+    card.appendChild(bar);
+
+    const meta = document.createElement('div');
+    meta.className = 'tb-meta';
+    const occTxt = document.createElement('span');
+    occTxt.textContent = b.valid ? ('Busy ' + pct.toFixed(1) + '%' + (b.bw_mhz ? (' · ' + b.bw_mhz + ' MHz') : '')) : 'No snapshot';
+    const lvlTxt = document.createElement('span');
+    lvlTxt.textContent = b.valid ? ('NF ' + Number(b.noise_floor_db).toFixed(1) + ' / Pk ' + Number(b.peak_db).toFixed(1) + ' dBFS') : '—';
+    meta.appendChild(occTxt);
+    meta.appendChild(lvlTxt);
+    card.appendChild(meta);
+
+    if (b.valid && Array.isArray(b.bins) && b.bins.length > 0) {
+      const spark = document.createElement('div');
+      spark.className = 'tb-spark';
+      const nf = typeof b.noise_floor_db === 'number' ? b.noise_floor_db : -100;
+      for (const db of b.bins) {
+        const seg = document.createElement('div');
+        const rel = Math.max(0, Math.min(45, (typeof db === 'number' ? db : -128) - nf));
+        const hPct = Math.max(10, Math.round((rel / 45) * 100));
+        seg.className = 'tb-spark-bin' + (rel >= 12 ? ' hot' : '');
+        seg.style.height = hPct + '%';
+        spark.appendChild(seg);
+      }
+      card.appendChild(spark);
+    }
+    host.appendChild(card);
+  }
+}
+
 function render(data) {
   // Avoid clobbering an active form field while the operator is editing SDR or TX controls.
   const activeEl = document.activeElement;
@@ -864,6 +950,7 @@ function render(data) {
 
   const host = unitHost();
   $('banner-host').textContent = 'Host: ' + host + (data.listen ? ' (hub ' + data.listen + ')' : '');
+  renderTriband(data.triband_occ);
 
   const radioPill = $('hub-radio');
   const detail = $('banner-detail');

@@ -733,7 +733,12 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 
 	uint64_t last_tick_ms = 0;
 	uint64_t last_hint_seq = 0;
+	struct triband_occ_tracker tb_tracker;
+	struct triband_occ_snapshot tb_snap;
 
+	memset(&tb_tracker, 0, sizeof(tb_tracker));
+	(void)triband_occ_read_device(NULL, &tb_tracker, &tb_snap);
+	sw_engine_set_triband(e, &tb_snap);
 	write_status_file(e, cfg, work_buf, RESP_BUF_SZ, 0);
 	write_led_hint(e, cfg, sw_now_ms());
 
@@ -874,6 +879,8 @@ int sw_http_run(struct sw_engine *e, const struct sw_http_cfg *cfg, atomic_int *
 		if (do_status) {
 			last_tick_ms = now;
 			sw_engine_tick(e, now);
+			(void)triband_occ_read_device(NULL, &tb_tracker, &tb_snap);
+			sw_engine_set_triband(e, &tb_snap);
 			write_status_file(e, cfg, work_buf, RESP_BUF_SZ, sse_cnt);
 			write_led_hint(e, cfg, now);
 			last_hint_seq = cur_seq;

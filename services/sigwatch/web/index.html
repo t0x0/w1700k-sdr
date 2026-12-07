@@ -60,6 +60,19 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
 .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;padding:10px 12px;border-bottom:1px solid var(--bd);background:#11161d}
 .form-grid label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--dim)}
 .rid-box{margin-top:3px;padding:3px 6px;background:#0b1320;border:1px solid #1f3a5f;border-radius:4px;font-size:10.5px;color:#9ecbff}
+.triband-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:10px}
+@media(max-width:860px){.triband-strip{grid-template-columns:1fr}}
+.tb-card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:7px 10px;display:flex;flex-direction:column;gap:4px}
+.tb-card.streaming{border-color:rgba(88,166,255,.55)}
+.tb-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px}
+.tb-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;color:var(--dim)}
+.tb-bar{height:5px;background:#0b0f14;border:1px solid #21262d;border-radius:3px;overflow:hidden}
+.tb-fill{height:100%;width:0;transition:width .25s ease;background:var(--ok)}
+.tb-fill.warn{background:var(--warn)}
+.tb-fill.bad{background:var(--bad)}
+.tb-spark{display:flex;align-items:flex-end;gap:2px;height:16px;padding-top:2px}
+.tb-spark-bin{flex:1;background:rgba(88,166,255,.45);border-radius:1px 1px 0 0;min-height:2px}
+.tb-spark-bin.hot{background:var(--warn)}
 .hidden{display:none}
 </style>
 </head>
@@ -106,6 +119,7 @@ th{color:var(--dim);font-weight:600;background:#11161d;position:sticky;top:0}
     <div class="stat"><b id="s-alerts">0</b><span>Alerts / RID</span></div>
     <div class="stat"><b id="s-spam">0</b><span>Deauth / Spam Damped</span></div>
   </div>
+  <div id="triband-strip" class="triband-strip" style="display:none" aria-label="Tri-band DSP occupancy"></div>
   <div id="ble-hint" style="display:none;margin-bottom:10px;padding:8px 12px;border:1px solid #3d2e00;background:#1c1604;color:#d29922;border-radius:6px;font-size:12px">
     <b>BLE passive scanner is off:</b> The onboard EFR32MG21 radio (<code>/dev/ttyS1</code>) is hardware-off at boot by default. Enable <b>EFR32 BLE (Auto-on at boot)</b> on the <a id="ble-hub-link" href="/" style="color:#58a6ff">Control Hub</a> or run <code>w1700k-efr32 on --keep &amp;&amp; reboot</code>.
   </div>
@@ -355,6 +369,78 @@ function rssiPct(r) {
   return Math.max(4, Math.min(100, Math.round((r + 100) * 1.6)));
 }
 
+function renderTriband(tb) {
+  const host = $('triband-strip');
+  if (!host) return;
+  if (!tb || !tb.available || !Array.isArray(tb.bands) || tb.bands.length === 0) {
+    host.style.display = 'none';
+    host.textContent = '';
+    return;
+  }
+  host.style.display = '';
+  host.textContent = '';
+  tb.bands.forEach(b => {
+    const card = document.createElement('div');
+    card.className = 'tb-card' + (b.streaming ? ' streaming' : '');
+    const head = document.createElement('div');
+    head.className = 'tb-head';
+    const title = document.createElement('strong');
+    title.textContent = (b.name || ('Band ' + b.band)) + (b.lo_mhz ? (' · ' + b.lo_mhz + ' MHz') : '');
+    const badge = document.createElement('span');
+    if (b.fresh && b.streaming) {
+      badge.className = 'pill ok';
+      badge.textContent = 'DSP' + b.dsp_core + ' STREAM';
+    } else if (b.fresh) {
+      badge.className = 'pill ok';
+      badge.textContent = 'DSP' + b.dsp_core + ' BG';
+    } else if (b.valid && b.stale) {
+      badge.className = 'pill warn';
+      badge.textContent = 'DSP' + b.dsp_core + ' STALE';
+    } else {
+      badge.className = 'pill dim';
+      badge.textContent = 'DSP' + b.dsp_core + ' IDLE';
+    }
+    head.appendChild(title);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    const pct = b.valid && typeof b.busy_pct === 'number' ? Math.max(0, Math.min(100, b.busy_pct)) : 0;
+    const bar = document.createElement('div');
+    bar.className = 'tb-bar';
+    const fill = document.createElement('div');
+    fill.className = 'tb-fill' + (pct >= 65 ? ' bad' : pct >= 25 ? ' warn' : '');
+    fill.style.width = pct.toFixed(1) + '%';
+    bar.appendChild(fill);
+    card.appendChild(bar);
+
+    const meta = document.createElement('div');
+    meta.className = 'tb-meta';
+    const occTxt = document.createElement('span');
+    occTxt.textContent = b.valid ? ('Busy ' + pct.toFixed(1) + '%' + (b.bw_mhz ? (' · ' + b.bw_mhz + ' MHz') : '')) : 'No snapshot';
+    const lvlTxt = document.createElement('span');
+    lvlTxt.textContent = b.valid ? ('NF ' + Number(b.noise_floor_db).toFixed(1) + ' / Pk ' + Number(b.peak_db).toFixed(1) + ' dBFS') : '—';
+    meta.appendChild(occTxt);
+    meta.appendChild(lvlTxt);
+    card.appendChild(meta);
+
+    if (b.valid && Array.isArray(b.bins) && b.bins.length > 0) {
+      const spark = document.createElement('div');
+      spark.className = 'tb-spark';
+      const nf = typeof b.noise_floor_db === 'number' ? b.noise_floor_db : -100;
+      b.bins.forEach(db => {
+        const seg = document.createElement('div');
+        const rel = Math.max(0, Math.min(45, (typeof db === 'number' ? db : -128) - nf));
+        const hPct = Math.max(10, Math.round((rel / 45) * 100));
+        seg.className = 'tb-spark-bin' + (rel >= 12 ? ' hot' : '');
+        seg.style.height = hPct + '%';
+        spark.appendChild(seg);
+      });
+      card.appendChild(spark);
+    }
+    host.appendChild(card);
+  });
+}
+
 function renderStatus(st) {
   lastStatus = st;
   const tp = $('p-threat');
@@ -442,6 +528,8 @@ function renderStatus(st) {
   $('s-fusion').textContent = (st.gnss_jam_events ?? 0) + ' / ' + (st.gnss_spoof_events ?? 0) + ' / ' + (st.bus_events ?? 0);
   $('s-alerts').textContent = (st.alerts ?? 0) + ' / ' + (st.rid_decoded ?? 0);
   $('s-spam').textContent = (st.deauth_frames ?? 0) + ' / ' + (st.spam_suppressed ?? 0);
+
+  renderTriband(st.triband_occ);
 
   const cats = st.categories || {};
   const bar = $('cat-bar');

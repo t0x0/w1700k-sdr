@@ -298,6 +298,73 @@
 #define MT7996_PROBE_CHUNK_BYTES          8192u
 
 /* ------------------------------------------------------------------------
+ * 0x0090f100: Tri-band background DSP occupancy (firmware/radio/triband_occ.c)
+ *
+ * Uses DSP0 (2.4 GHz), DSP1 (5 GHz), and DSP2 (6 GHz) to maintain a lock-free
+ * per-band occupancy and 64-bin spectrum summary in non-cacheable ULM1 patch
+ * SRAM (0x0090f100..0x0090f24f, 84 words; plus dedicated uncached MEM_DMA
+ * descriptor rings at 0x0090f280..0x0090f2ff), readable via W1700K_SDR_CTL
+ * with zero stream ownership.
+ *
+ * Each band slot is protected by an even/odd seqlock at +0x00 (odd while WM
+ * writes, even when consistent). Bins are 64 uint8_t values in FFT-shifted
+ * order [-fs/2 .. +fs/2), encoded as 0.5 dB steps from -128.0 dBFS:
+ *   dbfs = (byte * 0.5f) - 128.0f.
+ * ------------------------------------------------------------------------ */
+#define MT7996_PROBE_TRIBAND_BASE         0x0090f100u
+#define MT7996_PROBE_TRIBAND_MAGIC        (MT7996_PROBE_TRIBAND_BASE + 0x00u)	/* WM: 'TBOC' */
+#define   MT7996_PROBE_TRIBAND_MAGIC_VAL  0x434f4254u
+#define MT7996_PROBE_TRIBAND_VERSION      (MT7996_PROBE_TRIBAND_BASE + 0x04u)	/* WM: 1 */
+#define   MT7996_PROBE_TRIBAND_VER_VAL    1u
+#define MT7996_PROBE_TRIBAND_ENABLE       (MT7996_PROBE_TRIBAND_BASE + 0x08u)	/* host: bit0=on, bit1=pause */
+#define   MT7996_PROBE_TRIBAND_EN_ON      HW_BIT(0)
+#define   MT7996_PROBE_TRIBAND_EN_PAUSE   HW_BIT(1)
+#define MT7996_PROBE_TRIBAND_STATE        (MT7996_PROBE_TRIBAND_BASE + 0x0cu)	/* WM: 0=off,1=run,2=pause,3=nodsp */
+#define   MT7996_PROBE_TRIBAND_ST_OFF     0u
+#define   MT7996_PROBE_TRIBAND_ST_RUNNING 1u
+#define   MT7996_PROBE_TRIBAND_ST_PAUSED  2u
+#define   MT7996_PROBE_TRIBAND_ST_NO_DSP  3u
+#define MT7996_PROBE_TRIBAND_ACTIVE_BAND  (MT7996_PROBE_TRIBAND_BASE + 0x10u)	/* WM: 0..2 or 0xffffffff */
+#define MT7996_PROBE_TRIBAND_DSP_MASK     (MT7996_PROBE_TRIBAND_BASE + 0x14u)	/* WM: bit b = DSP core b ready */
+#define MT7996_PROBE_TRIBAND_PERIOD_MS    (MT7996_PROBE_TRIBAND_BASE + 0x18u)	/* host: refresh ms per band */
+#define MT7996_PROBE_TRIBAND_STEP_FN      (MT7996_PROBE_TRIBAND_BASE + 0x1cu)	/* WM: CRAM step fn ptr */
+#define MT7996_PROBE_TRIBAND_SETTLE_FN    (MT7996_PROBE_TRIBAND_BASE + 0x20u)	/* WM: CRAM settle fn ptr */
+#define MT7996_PROBE_TRIBAND_CYCLES       (MT7996_PROBE_TRIBAND_BASE + 0x24u)	/* WM: last update cycles */
+#define MT7996_PROBE_TRIBAND_UPDATES      (MT7996_PROBE_TRIBAND_BASE + 0x28u)	/* WM: total band updates */
+#define MT7996_PROBE_TRIBAND_ERRORS       (MT7996_PROBE_TRIBAND_BASE + 0x2cu)	/* WM: capture/DMA/DSP errors */
+#define MT7996_PROBE_TRIBAND_HDR_WORDS    12u
+#define MT7996_PROBE_TRIBAND_BANDS        3u
+#define MT7996_PROBE_TRIBAND_BINS         64u
+#define MT7996_PROBE_TRIBAND_BIN_WORDS    16u
+#define MT7996_PROBE_TRIBAND_BAND_WORDS   24u
+#define MT7996_PROBE_TRIBAND_BAND_BYTES   (MT7996_PROBE_TRIBAND_BAND_WORDS * 4u)
+#define MT7996_PROBE_TRIBAND_BAND_BASE(b) (MT7996_PROBE_TRIBAND_BASE + 0x30u + \
+					   MT7996_PROBE_TRIBAND_BAND_BYTES * (unsigned int)(b))
+#define MT7996_PROBE_TRIBAND_B_SEQ        0x00u	/* odd=writing, even=consistent */
+#define MT7996_PROBE_TRIBAND_B_FLAGS      0x04u	/* MT7996_PROBE_TRIBAND_BF_* */
+#define MT7996_PROBE_TRIBAND_B_LO_MHZ     0x08u	/* uint32 center LO MHz */
+#define MT7996_PROBE_TRIBAND_B_BW_MHZ     0x0cu	/* uint32 bandwidth MHz */
+#define MT7996_PROBE_TRIBAND_B_LEVELS     0x10u	/* int16 noise_db_x10 | (int16 peak_db_x10 << 16) */
+#define MT7996_PROBE_TRIBAND_B_OCC        0x14u	/* uint16 busy_pct_x10 | (uint16 strong_pct_x10 << 16) */
+#define MT7996_PROBE_TRIBAND_B_SNAPSHOTS  0x18u	/* uint32 total DSP snapshots on this band */
+#define MT7996_PROBE_TRIBAND_B_TICKS_MS   0x1cu	/* uint32 WM monotonic ms at last publish */
+#define MT7996_PROBE_TRIBAND_B_BINS       0x20u	/* 16 u32 words = 64 u8 bins (0.5 dB from -128 dBFS) */
+#define   MT7996_PROBE_TRIBAND_BF_VALID     HW_BIT(0)
+#define   MT7996_PROBE_TRIBAND_BF_ACTIVE    HW_BIT(1)
+#define   MT7996_PROBE_TRIBAND_BF_STREAMING HW_BIT(2)
+#define   MT7996_PROBE_TRIBAND_BF_WINDOW    HW_BIT(3)
+#define   MT7996_PROBE_TRIBAND_BF_STALE     HW_BIT(4)
+#define   MT7996_PROBE_TRIBAND_BF_LEARNED   HW_BIT(5)
+#define   MT7996_PROBE_TRIBAND_BF_TIMEOUT   HW_BIT(6)
+#define   MT7996_PROBE_TRIBAND_BF_DSP_CORE  HW_GENMASK(9, 8)
+#define   MT7996_PROBE_TRIBAND_BF_ICAP_SRC  HW_GENMASK(11, 10)
+#define MT7996_PROBE_TRIBAND_TOTAL_WORDS  (MT7996_PROBE_TRIBAND_HDR_WORDS + \
+					   MT7996_PROBE_TRIBAND_BANDS * MT7996_PROBE_TRIBAND_BAND_WORDS) /* 84 */
+#define MT7996_PROBE_TRIBAND_DMA_TX       0x0090f280u	/* 4 MEM_DMA TX descriptors (64 B) */
+#define MT7996_PROBE_TRIBAND_DMA_RX       0x0090f2c0u	/* 4 MEM_DMA RX descriptors (64 B) */
+#define MT7996_PROBE_TRIBAND_END          0x0090f300u	/* right before OWN_WM_STATUS */
+
+/* ------------------------------------------------------------------------
  * 0x0090f300: our WM's status block (firmware/wm/wm.h)
  *
  * Written by our own WM, when it runs instead of the vendor WM. Words: magic

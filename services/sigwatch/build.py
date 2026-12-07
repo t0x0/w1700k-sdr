@@ -48,8 +48,15 @@ def build(kind):
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     web_c = out / 'web_assets.c'
     cbuild.write_if_changed(web_c, web_assets(HERE / 'web/index.html'))
-    flags = [*CFLAGS, f'-I{ROOT / "include"}', *extra, *cbuild.words('CFLAGS')]
-    sources = [HERE / 'src' / name for name in SOURCES] + [web_c]
+    flags = [
+        *CFLAGS,
+        f'-I{ROOT / "include"}',
+        f'-I{ROOT / "include/uapi"}',
+        f'-I{ROOT / "services/common/src"}',
+        *extra,
+        *cbuild.words('CFLAGS'),
+    ]
+    sources = [HERE / 'src' / name for name in SOURCES] + [ROOT / 'services/common/src/triband_occ.c', web_c]
     objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
     target = cbuild.exe_path(out / NAME, kind)
     cbuild.link(compiler, [*ldflags, *cbuild.words('LDFLAGS')], objects, ['-lpthread', '-lm'], target)

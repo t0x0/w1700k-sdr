@@ -1664,6 +1664,15 @@ void sw_engine_tick(struct sw_engine *e, uint64_t now_ms)
 	pthread_mutex_unlock(&e->lock);
 }
 
+void sw_engine_set_triband(struct sw_engine *e, const struct triband_occ_snapshot *snap)
+{
+	if (!e || !snap)
+		return;
+	pthread_mutex_lock(&e->lock);
+	e->triband_occ = *snap;
+	pthread_mutex_unlock(&e->lock);
+}
+
 void sw_engine_clear(struct sw_engine *e)
 {
 	pthread_mutex_lock(&e->lock);
@@ -2232,6 +2241,13 @@ static void json_status_locked(struct sw_engine *e, struct sw_sb *sb, const char
 	sw_sb_put_json_str(sb, wh_target);
 	sw_sb_printf(sb, ",\"webhook_sent\":%llu,\"webhook_errors\":%llu",
 		     (unsigned long long)wh_sent, (unsigned long long)wh_errs);
+	{
+		char tb_json[2560];
+
+		triband_occ_format_json(&e->triband_occ, 16u, tb_json, sizeof(tb_json));
+		sw_sb_puts(sb, ",\"triband_occ\":");
+		sw_sb_puts(sb, tb_json);
+	}
 	sw_sb_puts(sb, "}");
 }
 

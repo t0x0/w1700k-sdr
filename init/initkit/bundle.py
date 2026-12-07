@@ -18,14 +18,20 @@ def read(path):
     """(manifest, {name: bytes}) of the archive at `path`."""
     try:
         with tarfile.open(path, mode='r:') as archive:
-            members = {m.name: m for m in archive.getmembers()}
+            members = {}
+            for m in archive.getmembers():
+                if m.name in members:
+                    raise StepFailed(f'{path}: duplicate archive member {m.name!r}')
+                members[m.name] = m
             required = {'manifest.json', LOADER, ROOT}
             allowed = required | {SIG}
             if not (required <= set(members) <= allowed) or not all(m.isfile() for m in members.values()):
                 raise StepFailed(f'{path} is not a W1700K update archive: it holds {sorted(members)}')
-            if any(m.size > LIMIT for m in members.values()):
+            if any(m.size < 0 or m.size > LIMIT for m in members.values()):
                 raise StepFailed(f'{path}: a member is larger than any image of a unit')
             data = {name: archive.extractfile(member).read() for name, member in members.items()}
+    except StepFailed:
+        raise
     except (OSError, tarfile.TarError) as error:
         raise StepFailed(f'{path} cannot be read as an update archive: {error}') from None
     try:

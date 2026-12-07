@@ -50,11 +50,24 @@ class AdoptResult:
     dry_run: bool
 
 
+def _known_hosts_host(host: str, port: int) -> str:
+    """OpenSSH known_hosts host entry (`[host]:port` when port != 22, else `host`)."""
+    return f'[{host}]:{port}' if port != 22 else host
+
+
+def _validate_host_port(host: str, port: int) -> None:
+    if not host or host.startswith('-') or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) >= 0x7f for ch in host):
+        raise StepFailed(f'invalid host: {host!r}')
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        raise StepFailed(f'invalid SSH port: {port!r} (expected 1..65535)')
+
+
 class SshRunner:
     """Real OpenSSH transport for unit adoption (injectable for unit tests)."""
 
     def __init__(self, host: str, key_path: Path | None = None, known_hosts: Path | None = None,
                  port: int = 22):
+        _validate_host_port(host, port)
         self.host = host
         self.key_path = Path(key_path).expanduser() if key_path else None
         self.known_hosts = Path(known_hosts).expanduser() if known_hosts else None
@@ -63,15 +76,16 @@ class SshRunner:
 
     def scan_host_key(self) -> str:
         """Return an `ssh-ed25519 <base64>` host public key line for `self.host`."""
+        kh_host = _known_hosts_host(self.host, self.port)
         if self.known_hosts and self.known_hosts.is_file():
             for line in self.known_hosts.read_text(encoding='utf-8').splitlines():
                 line = line.strip()
                 if not line or line.startswith('#'):
                     continue
                 parts = line.split()
-                if len(parts) >= 3 and self.host in parts[0].split(',') and parts[1] == 'ssh-ed25519':
+                if len(parts) >= 3 and kh_host in parts[0].split(',') and parts[1] == 'ssh-ed25519':
                     return f'{parts[1]} {parts[2]}'
-        argv = ['ssh-keyscan', '-T', '5', '-p', str(self.port), '-t', 'ed25519', self.host]
+        argv = ['ssh-keyscan', '-T', '5', '-p', str(self.port), '-t', 'ed25519', '--', self.host]
         try:
             res = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         except FileNotFoundError:
@@ -182,13 +196,14 @@ def adopt_unit(
     runner=None,
 ) -> AdoptResult:
     """Inspect a running W1700K unit over read-only SSH and initialize its local unit directory."""
-    if not host or any(ch.isspace() for ch in host):
-        raise StepFailed(f'invalid host: {host!r}')
+    _validate_host_port(host, port)
     if expected_serial is not None and not backup.SERIAL_FORM.match(expected_serial):
         raise StepFailed(f'invalid --unit serial {expected_serial!r}')
 
     if runner is None:
         runner = SshRunner(host, key_path=key_path, known_hosts=known_hosts, port=port)
+
+    kh_host = _known_hosts_host(host, port)
 
     # 1. Verify SSH host key before running any remote command.
     host_pub = runner.scan_host_key().strip()
@@ -205,7 +220,7 @@ def adopt_unit(
 
     with tempfile.TemporaryDirectory(prefix='w1700k-adopt-') as tmp:
         tmp_kh = Path(tmp) / 'known_hosts'
-        tmp_kh.write_text(f'{host} {host_pub_norm}\n', encoding='utf-8', newline='\n')
+        tmp_kh.write_text(f'{kh_host} {host_pub_norm}\n', encoding='utf-8', newline='\n')
         if hasattr(runner, 'set_pinned_known_hosts'):
             runner.set_pinned_known_hosts(tmp_kh)
 
@@ -287,11 +302,25 @@ def adopt_unit(
     # 5. Check conflict against existing local unit directory before writing anything.
     udir = config.unit_dir(data_dir, serial)
     existing_hk = udir / provision.HOST_KEY
-    if existing_hk.is_file() and not force:
-        try:
-            existing_pub = provision.host_public_key(existing_hk.read_bytes()).decode('ascii')
-        except provision.ProvisionError:
-            existing_pub = None
+    existing_kh = udir / provision.KNOWN_HOSTS
+    if not force:
+        existing_pub: str | None = None
+        if existing_hk.is_file():
+            try:
+                existing_pub = provision.host_public_key(existing_hk.read_bytes()).decode('ascii')
+            except provision.ProvisionError:
+                existing_pub = None
+        elif existing_kh.is_file():
+            for line in existing_kh.read_text(encoding='utf-8').splitlines():
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                kparts = line.split()
+                if len(kparts) >= 3 and kparts[1] == 'ssh-ed25519':
+                    cand = f'{kparts[1]} {kparts[2]}'
+                    if cand != host_pub_norm:
+                        existing_pub = cand
+                        break
         if existing_pub is not None and existing_pub != host_pub_norm:
             raise StepFailed(
                 f'{udir} already exists with a different SSH host key '
@@ -311,7 +340,7 @@ def adopt_unit(
         udir.mkdir(parents=True, exist_ok=True, mode=0o700)
         if dropbear_key is not None:
             private_file(udir / provision.HOST_KEY, dropbear_key)
-        provision.write_known_hosts(udir, host_pub_norm, (host, '192.168.1.1', export_addr or '10.77.0.1'))
+        provision.write_known_hosts(udir, host_pub_norm, (kh_host, '192.168.1.1', export_addr or '10.77.0.1'))
         if net_conf_text is not None:
             (udir / provision.NETWORK).write_text(net_conf_text, encoding='utf-8', newline='\n')
         if auth_bytes is not None:

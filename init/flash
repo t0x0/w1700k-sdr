@@ -92,6 +92,8 @@ def main():
         parser.error('--no-rollback applies only to network rootfs updates (--rootfs --ssh, --ssh, or --bundle)')
     if args.sig and not args.verify_key:
         parser.error('--sig requires --verify-key')
+    if args.verify_key and not (args.bundle or args.recovery or args.rootfs or args.system or args.fit or args.loader):
+        parser.error('--verify-key requires an image target (--bundle, --rootfs, --system, --fit, --loader, or --recovery)')
     settings = session.settings_from(args)
     try:
         if args.detect_only:
@@ -110,14 +112,17 @@ def main():
                               verify_key=args.verify_key, sig_path=args.sig)
         if args.verify_key:
             to_verify = []
+            if args.recovery:
+                to_verify.append(config.RECOVERY_FIT)
             if args.rootfs or args.system:
                 to_verify.append(config.ROOTFS)
             if args.fit or args.system:
                 to_verify.append(config.SYSTEM_FIT)
             if args.loader:
                 to_verify.append(config.LOADER)
-            if to_verify:
-                remote.verify_release_images(args.verify_key, files=to_verify, sig_path=args.sig)
+            if not to_verify:
+                raise StepFailed('--verify-key requested but no verifiable image target was selected')
+            remote.verify_release_images(args.verify_key, files=to_verify, sig_path=args.sig)
         return update.run(settings, args.unit, fit=args.fit or args.system,
                           rootfs=args.rootfs or args.system, durable=args.durable,
                           loader=args.loader, recovery=args.recovery,

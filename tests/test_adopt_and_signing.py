@@ -108,6 +108,54 @@ class Ed25519AndReleaseSigningTest(unittest.TestCase):
             malleable = sig[:32] + (s_val + release_sign._L).to_bytes(32, 'little')
             self.assertFalse(release_sign.ed25519_verify(pub, msg, malleable))
 
+        # Small-order public keys (identity point + order-2 point) must be rejected everywhere
+        identity = bytes([1]) + bytes(31)
+        order2 = (release_sign._P - 1).to_bytes(32, 'little')
+        for weak in (identity, order2):
+            self.assertFalse(release_sign.ed25519_verify(weak, b'anything', weak + bytes(32)))
+            self.assertFalse(release_sign.ed25519_verify(weak, b'anything', identity + bytes(32)))
+            with self.assertRaises(release_sign.SignatureError):
+                release_sign.load_public_key(release_sign.format_public_key(weak))
+            with self.assertRaises(release_sign.SignatureError):
+                release_sign.load_public_key(weak.hex())
+
+    def test_duplicate_tar_members_and_oversized_member_rejected(self):
+        seed, pub = release_sign.generate_keypair()
+        tar_path = self.tmp / 'dup.tar'
+        loader_bytes = b'LOADER_DATA'
+        root_bytes = b'hsqsROOT_DATA'
+        bundle.write(tar_path, loader_bytes, root_bytes, config.partitions.GEOMETRY)
+        release_sign.sign_artifacts(seed, [tar_path], embed=True)
+
+        # Inject a duplicate rootfs.squashfs member (before the signed one)
+        with tarfile.open(tar_path, 'r:') as src:
+            members = [(m.name, src.extractfile(m).read()) for m in src.getmembers()]
+        dup_tar = self.tmp / 'crafted-dup.tar'
+        with tarfile.open(dup_tar, 'w', format=tarfile.USTAR_FORMAT) as dst:
+            evil = tarfile.TarInfo('rootfs.squashfs')
+            evil.size = 8
+            evil.mode = 0o644
+            dst.addfile(evil, io.BytesIO(b'EVILROOT'))
+            for name, blob in members:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(blob)
+                ti.mode = 0o644
+                dst.addfile(ti, io.BytesIO(blob))
+
+        with self.assertRaises(release_sign.SignatureError) as cm_sig:
+            release_sign.verify_bundle(dup_tar, pub)
+        self.assertIn('duplicate', str(cm_sig.exception).lower())
+
+        with self.assertRaises(StepFailed) as cm_b:
+            bundle.read(dup_tar)
+        self.assertIn('duplicate', str(cm_b.exception).lower())
+
+        # Oversized member (> BUNDLE_MEMBER_LIMIT) rejected before .read()
+        with mock.patch.object(release_sign, 'BUNDLE_MEMBER_LIMIT', 16):
+            with self.assertRaises(release_sign.SignatureError) as cm_sz:
+                release_sign.verify_bundle(tar_path, pub)
+            self.assertIn('limit', str(cm_sz.exception).lower())
+
     def test_cli_keygen_sign_verify_bundle_embedded_and_sidecar(self):
         key_prefix = self.tmp / 'relkey'
         other_prefix = self.tmp / 'otherkey'
@@ -266,6 +314,32 @@ class Ed25519AndReleaseSigningTest(unittest.TestCase):
                     flash_mod.main(['--bundle', str(tar_path), '--verify-key', str(pub_file),
                                     '--data-dir', str(self.tmp / 'data')])
                 self.assertIn('reached-after-verify', str(cm_ok.exception))
+
+        # Fail-closed --verify-key: --detect-only and standalone --durable rejected with exit 2
+        for bad_args in (
+            ['--detect-only', '--verify-key', str(pub_file)],
+            ['--durable', '--verify-key', str(pub_file)],
+        ):
+            with self.assertRaises(SystemExit) as cm_fc:
+                flash_mod.main(bad_args)
+            self.assertEqual(cm_fc.exception.code, 2, f'expected parser error for {bad_args}')
+
+        # --recovery --verify-key verifies RECOVERY_FIT before calling update.run()
+        rec_fit = img_dir / 'w1700k-recovery.itb'
+        rec_fit.write_bytes(b'\xd0\x0d\xfe\xedRECOVERY')
+        rec_sig, _ = release_sign.sign_artifacts(seed, [rec_fit], out_path=img_dir / 'rec.sig')
+        with mock.patch.object(config, 'RECOVERY_FIT', rec_fit), \
+                mock.patch.object(flash_mod.update, 'run', side_effect=RuntimeError('reached-recovery')) as m_run:
+            # Wrong pubkey fails BEFORE update.run
+            with self.assertRaises(SystemExit) as cm_rb:
+                flash_mod.main(['--recovery', '--verify-key', str(wrong_pub_file), '--sig', str(rec_sig)])
+            self.assertIn('signature verification failed', str(cm_rb.exception))
+            m_run.assert_not_called()
+
+            # Valid pubkey passes verification and reaches update.run
+            with self.assertRaises(SystemExit) as cm_ro:
+                flash_mod.main(['--recovery', '--verify-key', str(pub_file), '--sig', str(rec_sig)])
+            self.assertIn('reached-recovery', str(cm_ro.exception))
 
 
 class FakeSshRunner:
@@ -455,6 +529,57 @@ class UnitAdoptionTest(unittest.TestCase):
                                      runner=self._make_runner(host_pub=new_pub, dropbear_key=new_dk))
         self.assertEqual(res_force.host_public_key, new_pub)
         self.assertEqual((config.unit_dir(self.data_dir, self.serial) / provision.HOST_KEY).read_bytes(), new_dk)
+
+        # 5. known_hosts-only conflict check (prior adoption had NO dropbear private key)
+        data_kh_only = self.tmp / 'data-kh-only'
+        adopt.adopt_unit(host='10.77.0.1', data_dir=data_kh_only,
+                         runner=self._make_runner(dropbear_key=b''))
+        udir_kh = config.unit_dir(data_kh_only, self.serial)
+        self.assertFalse((udir_kh / provision.HOST_KEY).exists())
+        self.assertTrue((udir_kh / provision.KNOWN_HOSTS).is_file())
+        with self.assertRaises(StepFailed) as cm_khc:
+            adopt.adopt_unit(host='10.77.0.1', data_dir=data_kh_only,
+                             runner=self._make_runner(host_pub=new_pub, dropbear_key=b''))
+        self.assertIn('--force', str(cm_khc.exception))
+
+    def test_adopt_nonstandard_port_known_hosts_and_host_option_injection(self):
+        # Reject option-injected host and invalid port numbers
+        for bad_host in ('-oProxyCommand=evil', '--help', '10.77.0.1 bad', ''):
+            with self.assertRaises(StepFailed):
+                adopt.adopt_unit(host=bad_host, data_dir=self.data_dir, runner=self._make_runner())
+        for bad_port in (0, -1, 65536, 99999):
+            with self.assertRaises(StepFailed):
+                adopt.adopt_unit(host='10.77.0.1', port=bad_port, data_dir=self.data_dir,
+                                 runner=self._make_runner())
+
+        # Non-22 port formats [host]:port in both pinned tmp known_hosts and saved known_hosts
+        captured_tmp_kh: list[str] = []
+        runner = self._make_runner()
+        orig_set_kh = runner.set_pinned_known_hosts
+
+        def capture_kh(p: Path) -> None:
+            captured_tmp_kh.append(p.read_text(encoding='utf-8'))
+            orig_set_kh(p)
+
+        runner.set_pinned_known_hosts = capture_kh
+        adopt.adopt_unit(host='10.77.0.1', port=2222, data_dir=self.data_dir, runner=runner)
+        self.assertTrue(captured_tmp_kh and f'[10.77.0.1]:2222 {self.host_pub}' in captured_tmp_kh[0])
+        saved_kh = (config.unit_dir(self.data_dir, self.serial) / provision.KNOWN_HOSTS).read_text()
+        self.assertIn(f'[10.77.0.1]:2222 {self.host_pub}', saved_kh)
+
+        # SshRunner uses '--' before host in ssh-keyscan and matches [host]:port in --known-hosts
+        kh_file = self.tmp / 'custom_kh'
+        kh_file.write_text(f'[10.77.0.1]:2222 {self.host_pub}\n', encoding='utf-8')
+        real_runner = adopt.SshRunner('10.77.0.1', port=2222, known_hosts=kh_file)
+        self.assertEqual(real_runner.scan_host_key(), self.host_pub)
+
+        real_runner2 = adopt.SshRunner('10.77.0.1', port=2222)
+        fake_res = subprocess.CompletedProcess([], 0, stdout=f'[10.77.0.1]:2222 {self.host_pub}\n', stderr='')
+        with mock.patch.object(subprocess, 'run', return_value=fake_res) as m_sub:
+            self.assertEqual(real_runner2.scan_host_key(), self.host_pub)
+            argv = m_sub.call_args[0][0]
+            self.assertIn('--', argv)
+            self.assertEqual(argv[argv.index('--') + 1], '10.77.0.1')
 
     def test_adopt_cli_entrypoint_dry_run(self):
         spec = importlib.util.spec_from_file_location('w1700k_adopt_cli', ROOT / 'init/adopt.py')

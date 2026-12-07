@@ -145,13 +145,25 @@ def ed25519_sign(seed: bytes, message: bytes) -> bytes:
     return r_enc + s.to_bytes(32, 'little')
 
 
+def _is_valid_ed25519_pubkey(public_key: bytes) -> bool:
+    """True iff `public_key` is a valid canonical, non-small-order Ed25519 curve point."""
+    if len(public_key) != 32:
+        return False
+    a_pt = _point_decode(public_key)
+    if a_pt is None:
+        return False
+    return not _point_equal(_scalar_mult(8, a_pt), _NEUTRAL)
+
+
 def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    """Verify a 64-byte RFC 8032 Ed25519 signature. Rejects non-canonical S >= L."""
+    """Verify a 64-byte RFC 8032 Ed25519 signature. Rejects non-canonical S >= L and small-order keys."""
     if len(public_key) != 32 or len(signature) != 64:
         return False
     a_pt = _point_decode(public_key)
     r_pt = _point_decode(signature[:32])
     if a_pt is None or r_pt is None:
+        return False
+    if _point_equal(_scalar_mult(8, a_pt), _NEUTRAL):
         return False
     s = int.from_bytes(signature[32:], 'little')
     if s >= _L:
@@ -169,6 +181,7 @@ PUB_PREFIX = 'w1700k-ed25519-pub-v1'
 SIG_DOMAIN = 'w1700k-release-v1'
 SIG_FORMAT = 1
 SIG_FILENAME = 'manifest.sig'
+BUNDLE_MEMBER_LIMIT = 64 << 20
 
 
 class SignatureError(ValueError):
@@ -256,6 +269,7 @@ def parse_public_key_text(text: str, label: str = '<key>') -> bytes:
     if not line:
         raise SignatureError(f'{label}: empty public key')
     parts = line.split()
+    pub: bytes | None = None
     if parts[0] == PUB_PREFIX and len(parts) >= 2:
         try:
             pub = base64.b64decode(parts[1], validate=True)
@@ -263,20 +277,23 @@ def parse_public_key_text(text: str, label: str = '<key>') -> bytes:
             raise SignatureError(f'{label}: invalid base64 public key: {exc}') from None
         if len(pub) != 32:
             raise SignatureError(f'{label}: public key must be 32 bytes')
-        return pub
-    if parts[0] == 'ssh-ed25519' and len(parts) >= 2:
+    elif parts[0] == 'ssh-ed25519' and len(parts) >= 2:
         try:
-            return _parse_openssh_ed25519_pub(parts[1])
+            pub = _parse_openssh_ed25519_pub(parts[1])
         except SignatureError:
             raise
         except Exception as exc:
             raise SignatureError(f'{label}: invalid OpenSSH Ed25519 key: {exc}') from None
-    if len(parts) == 1 and len(parts[0]) == 64:
+    elif len(parts) == 1 and len(parts[0]) == 64:
         try:
-            return bytes.fromhex(parts[0])
+            pub = bytes.fromhex(parts[0])
         except ValueError:
-            pass
-    raise SignatureError(f'{label}: unsupported public key format (expected {PUB_PREFIX} or ssh-ed25519)')
+            pub = None
+    if pub is None:
+        raise SignatureError(f'{label}: unsupported public key format (expected {PUB_PREFIX} or ssh-ed25519)')
+    if not _is_valid_ed25519_pubkey(pub):
+        raise SignatureError(f'{label}: invalid or small-order Ed25519 public key')
+    return pub
 
 
 def load_public_key(source: Path | str) -> bytes:
@@ -289,9 +306,11 @@ def load_public_key(source: Path | str) -> bytes:
         return parse_public_key_text(path.read_text(encoding='utf-8'), str(path))
     if len(s) == 64:
         try:
-            return bytes.fromhex(s)
+            bytes.fromhex(s)
         except ValueError:
             pass
+        else:
+            return parse_public_key_text(s, '<inline>')
     raise SignatureError(f'public key file not found: {path}')
 
 
@@ -328,12 +347,20 @@ def _bundle_manifest(path: Path) -> tuple[dict, dict[str, bytes]]:
     """Build deterministic signing manifest for a `w1700k-update.tar` bundle."""
     try:
         with tarfile.open(path, mode='r:') as archive:
-            members = {m.name: m for m in archive.getmembers()}
+            members: dict[str, tarfile.TarInfo] = {}
+            for m in archive.getmembers():
+                if m.name in members:
+                    raise SignatureError(f'{path}: duplicate archive member {m.name!r}')
+                members[m.name] = m
             required = {'manifest.json', 'w1700k-loader-b.itb', 'rootfs.squashfs'}
             allowed = required | {SIG_FILENAME}
             if not (required <= set(members) <= allowed) or not all(m.isfile() for m in members.values()):
                 raise SignatureError(f'{path}: unexpected archive members {sorted(members)}')
+            if any(m.size < 0 or m.size > BUNDLE_MEMBER_LIMIT for m in members.values()):
+                raise SignatureError(f'{path}: archive member exceeds {BUNDLE_MEMBER_LIMIT} byte limit')
             blobs = {name: archive.extractfile(m).read() for name, m in members.items()}
+    except SignatureError:
+        raise
     except (OSError, tarfile.TarError) as exc:
         raise SignatureError(f'{path}: cannot read update archive: {exc}') from None
 

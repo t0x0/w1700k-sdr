@@ -216,6 +216,15 @@ __attribute__((used)) void producer(uint32_t packing)
 		 */
 		ctl.chunk = (uint32_t)chunks;
 		if ((uint32_t)lag < MT7996_PROBE_CTL_LAG_CHUNKS * CHUNK) {
+			/* Settle triband_occ before ctl_step() if host OCC_PERIOD turned on or a
+			 * new CTL program (e.g. RF_BAND) is pending, preventing MEM_DMA/ICAP races. */
+			if (R32(MT7996_PROBE_TRIBAND_STATE) &&
+			    (R32(MT7996_PROBE_OCC_PERIOD) ||
+			     (!ctl.active && R32(MT7996_PROBE_CTL_REQ) != ctl.req))) {
+				uint32_t fn = R32(MT7996_PROBE_TRIBAND_SETTLE_FN);
+				if (fn)
+					((void (*)(void))(uintptr_t)fn)();
+			}
 			ctl_step(&ctl);
 			if (ctl.stalled) {	/* a slice so long that a lap may have gone uncounted (ctl.h) */
 				status = 3;
@@ -227,7 +236,7 @@ __attribute__((used)) void producer(uint32_t packing)
 				if (fn)
 					((void (*)(int))(uintptr_t)fn)(ctl.active);
 			}
-			if (R32(MT7996_PROBE_TRIBAND_ENABLE)) {
+			if (R32(MT7996_PROBE_TRIBAND_ENABLE) || R32(MT7996_PROBE_TRIBAND_STATE)) {
 				uint32_t fn = R32(MT7996_PROBE_TRIBAND_STEP_FN);
 				if (fn)
 					((void (*)(int, uint32_t, int))(uintptr_t)fn)(ctl.active, (uint32_t)chunks, 1);

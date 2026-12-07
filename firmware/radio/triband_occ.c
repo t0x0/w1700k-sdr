@@ -110,7 +110,7 @@ static inline uint32_t tb_rdcycle(void)
 {
 	uint32_t v;
 
-	__asm__ volatile("rdcycle %0" : "=r"(v));
+	__asm__ volatile("csrr %0, mcycle" : "=r"(v));
 	return v;
 }
 
@@ -192,7 +192,9 @@ static void tb_dma_stop(void)
 
 	if (!g_tb.dma_active)
 		return;
-	TB_R32(MT7996_MCU_DMA_GLO_CFG(TB_DMA_BASE)) = g_tb.dma_cfg_saved & ~dis;
+	/* Never turn off MEM_DMA TX/RX enables if host single-band occupancy owns the engine. */
+	if (TB_R32(MT7996_PROBE_OCC_STATE) != MT7996_PROBE_OCC_ST_RUNNING)
+		TB_R32(MT7996_MCU_DMA_GLO_CFG(TB_DMA_BASE)) = g_tb.dma_cfg_saved & ~dis;
 	g_tb.dma_active = 0u;
 }
 
@@ -423,18 +425,19 @@ static void tb_mark_band_stale_flags(uint32_t rstate, uint32_t period_ms, uint32
 			nf |= MT7996_PROBE_TRIBAND_BF_STALE;
 		if (bs->last_timeout)
 			nf |= MT7996_PROBE_TRIBAND_BF_TIMEOUT;
-		if (nf != flags) {
+		if (nf != flags)
 			TB_R32(base + MT7996_PROBE_TRIBAND_B_FLAGS) = nf;
-			if (radio_band[b].set) {
-				TB_R32(base + MT7996_PROBE_TRIBAND_B_LO_MHZ) = tb_hz_to_mhz(radio_band[b].lo_hz);
-				TB_R32(base + MT7996_PROBE_TRIBAND_B_BW_MHZ) = tb_bw_to_mhz(radio_band[b].bw);
-			}
-		}
 	}
 }
 
-static uint32_t tb_active_band(uint32_t rstate)
+static uint32_t tb_active_band(uint32_t rstate, int streaming)
 {
+	if (streaming) {
+		uint32_t b = HW_GET(MT7996_ICAP_CR8_BAND, TB_R32(MT7996_ICAP_CR8(0)));
+
+		if (b < MT7996_PROBE_TRIBAND_BANDS)
+			return b;
+	}
 	for (uint32_t b = 0u; b < MT7996_PROBE_TRIBAND_BANDS; b++)
 		if (rstate & RADIO_STATE_SELECTED(b))
 			return b;
@@ -540,7 +543,7 @@ void triband_occ_step(int ctl_busy, uint32_t stream_chunk, int streaming)
 		return;
 	}
 
-	active_band = tb_active_band(rstate);
+	active_band = tb_active_band(rstate, streaming);
 	TB_R32(MT7996_PROBE_TRIBAND_ACTIVE_BAND) = active_band;
 	period_ms = tb_period_ms();
 

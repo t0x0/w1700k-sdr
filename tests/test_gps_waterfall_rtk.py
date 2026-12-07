@@ -757,6 +757,129 @@ class GpsWaterfallRtkDaemonTests(unittest.TestCase):
             stop_ev.set()
             t_pty.join(timeout=2.0)
 
+    def test_rx_burst_sync_tx_kick_debounce_and_pair392_fail_fast(self):
+        """UART RX after >=80 ms silence immediately kicks queued $PAIR (debounced within 60 ms), and un-ACKed $PAIR392 fails fast (<14 s vs 25 s)."""
+        stop_ev = threading.Event()
+        events = []  # (monotonic_ts, cmd_id, band_or_none)
+        band0_first = threading.Event()
+        band1_seen = threading.Event()
+        lock = threading.Lock()
+
+        def responder():
+            buf = ''
+            while not stop_ev.is_set():
+                r, _, _ = select.select([self.master_fd], [], [], 0.01)
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(self.master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                now_t = time.monotonic()
+                buf += chunk.decode('ascii', errors='ignore')
+                while '\n' in buf:
+                    line, buf = buf.split('\n', 1)
+                    line = line.strip()
+                    if not (line.startswith('$PAIR') and '*' in line):
+                        continue
+                    body = line[1:line.index('*')]
+                    parts = body[4:].split(',')
+                    if not parts[0].isdigit():
+                        continue
+                    cid = int(parts[0])
+                    if cid == 392 and len(parts) >= 2 and parts[1].isdigit():
+                        b = int(parts[1])
+                        with lock:
+                            events.append((now_t, 392, b))
+                        if b == 0:
+                            # Simulate sleeping/unreachable Band 0 (never ACK $PAIR392,0)
+                            band0_first.set()
+                        elif b == 1:
+                            band1_seen.set()
+                            os.write(self.master_fd, nmea('PAIR001,392,0'))
+                            os.write(self.master_fd, build_pairjam_stream(
+                                1, 1596022900, 1195425, 8334500, 7, 2400, 400, 5, True))
+                    else:
+                        with lock:
+                            events.append((now_t, cid, None))
+                        os.write(self.master_fd, nmea(f'PAIR001,{cid},0'))
+
+        t_pty = threading.Thread(target=responder, daemon=True)
+        t_pty.start()
+        time.sleep(0.25)
+
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, sraw = self.http_req('GET', '/api/status')
+                if json.loads(sraw)['control']['pending_cmds'] == 0:
+                    break
+                time.sleep(0.05)
+
+            # Establish initial UART RX timestamp, then wait >80 ms of UART silence
+            os.write(self.master_fd, nmea('GNGGA,000001.00,0000.0000,N,00000.0000,E,0,00,99.9,0.0,M,0.0,M,,'))
+            time.sleep(0.11)
+
+            with lock:
+                events.clear()
+            code, resp = self.http_req(
+                'POST', '/api/control',
+                json.dumps({'jam_continuous': True, 'jam_bands': [0, 1], 'jam_dwell_ms': 200}),
+            )
+            self.assertEqual(code, 200, resp)
+            self.assertTrue(band0_first.wait(timeout=2.0), 'initial PAIR392,0 not transmitted')
+
+            with lock:
+                t0 = [ts for ts, cid, b in events if cid == 392 and b == 0][0]
+
+            # Wait 55 ms (still well before 180 ms poll retry!), then inject a 2-chunk 1 Hz wake burst
+            time.sleep(0.055)
+            t_burst = time.monotonic()
+            os.write(self.master_fd, nmea('GNGGA,000002.00,0000.0000,N,00000.0000,E,0,00,99.9,0.0,M,0.0,M,,'))
+            time.sleep(0.015)
+            os.write(self.master_fd, nmea('GNRMC,000002.00,V,,,,,,,010126,,,N,V'))
+            time.sleep(0.065)
+
+            with lock:
+                kicks = [ts for ts, cid, b in events
+                         if cid == 392 and b == 0 and (t_burst - 0.005) <= ts <= (t_burst + 0.080)]
+            self.assertEqual(
+                len(kicks), 1,
+                f'expected exactly 1 debounced RX-synced TX kick on wake burst, got {len(kicks)} ({kicks})',
+            )
+            self.assertLess(kicks[0] - t_burst, 0.055, 'RX-synced kick did not fire immediately on wake burst')
+
+            # Part (b): un-ACKed $PAIR392,0 must fail fast around ~9.5 s (well before 25 s timeout) and advance to Band 1
+            self.assertTrue(band1_seen.wait(timeout=14.0), 'PAIR392,0 hung instead of failing fast to Band 1')
+            with lock:
+                b0_txs = [ts for ts, cid, b in events if cid == 392 and b == 0]
+                b1_txs = [ts for ts, cid, b in events if cid == 392 and b == 1]
+            elapsed_to_b1 = b1_txs[0] - t0
+            self.assertGreaterEqual(elapsed_to_b1, 7.5, f'PAIR392,0 gave up too early ({elapsed_to_b1:.2f}s)')
+            self.assertLess(elapsed_to_b1, 13.5, f'PAIR392,0 did not fail fast ({elapsed_to_b1:.2f}s)')
+            self.assertGreaterEqual(len(b0_txs), 10)
+
+            # Band 1 must complete cleanly after fail-fast advance
+            deadline = time.monotonic() + 3.0
+            wf = None
+            while time.monotonic() < deadline:
+                _, wraw = self.http_req('GET', '/api/waterfall')
+                wf = json.loads(wraw)
+                if wf['bands']['1']['count'] >= 1:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(wf)
+            self.assertEqual(wf['bands']['0']['count'], 0)
+            self.assertGreaterEqual(wf['bands']['1']['count'], 1)
+            self.assertEqual(wf['bands']['1']['sweeps'][0]['start_hz'], 1596022900)
+
+            self.http_req('POST', '/api/control', json.dumps({'jam_continuous': False}))
+        finally:
+            stop_ev.set()
+            t_pty.join(timeout=2.0)
+
 
 class GpsParserAsanUbsanTests(unittest.TestCase):
     def test_c_parser_waterfall_and_rtk_ring_asan_ubsan(self):

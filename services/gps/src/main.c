@@ -319,6 +319,7 @@ struct pair_cmd {
 	int cmd_id;
 	char body[64];
 	int tries;
+	uint64_t first_tx_ms;
 	uint64_t last_tx_ms;
 };
 
@@ -353,6 +354,8 @@ struct gpsd_app {
 	uint64_t last_open_try_ms;
 	uint64_t uart_rx_bytes;
 	uint64_t uart_tx_bytes;
+	uint64_t uart_last_rx_ms;
+	uint64_t uart_last_kick_ms;
 
 	int http_listen_fd;
 	int raw_listen_fd;
@@ -394,6 +397,7 @@ static void pair_queue_push(struct gpsd_app *app, int cmd_id, const char *body)
 	app->pq[idx].cmd_id = cmd_id;
 	snprintf(app->pq[idx].body, sizeof(app->pq[idx].body), "%s", body);
 	app->pq[idx].tries = 0;
+	app->pq[idx].first_tx_ms = 0;
 	app->pq[idx].last_tx_ms = 0;
 	app->pq_count++;
 }
@@ -620,14 +624,26 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 		return;
 	app->pq_hold_until_ms = 0;
 	struct pair_cmd *c = &app->pq[app->pq_head];
+	int max_tries = (c->cmd_id == 392 || c->cmd_id == 4) ? 50 : 25;
+	uint64_t max_ms = (c->cmd_id == 392 || c->cmd_id == 4) ? 9500ULL : 5000ULL;
 
-	if (c->tries > 0 && now < c->last_tx_ms + 180)
-		return;
-	if (c->tries >= 25) {
-		/* Give up on this command after ~4.5s and advance */
+	if (c->tries >= max_tries || (c->first_tx_ms > 0 && now >= c->first_tx_ms + max_ms)) {
+		/* Give up on this command and advance; fail-fast if $PAIR392 never got an ACK */
+		int exhausted_id = c->cmd_id;
+
 		pair_queue_pop(app);
+		if (exhausted_id == 392 && app->st.jam_scanning && !app->st.jam_got_hdr) {
+			app->st.jam_scanning = 0;
+			app->st.jam_got_hdr = 0;
+			app->st.jam_err = 1;
+			app->st.dirty = 1;
+			if (app->st.jam_continuous)
+				schedule_next_jam_band(app, now);
+		}
 		return;
 	}
+	if (c->tries > 0 && now < c->last_tx_ms + 180)
+		return;
 	char pkt[96];
 	size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
 
@@ -637,8 +653,41 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 		if (w > 0)
 			app->uart_tx_bytes += (uint64_t)w;
 	}
+	if (c->first_tx_ms == 0)
+		c->first_tx_ms = now;
 	c->tries++;
 	c->last_tx_ms = now;
+}
+
+/* AG3352Q sleeps UART0 RX between 1 Hz bursts and opens a narrow RX window right when
+ * it transmits its 1 Hz NMEA/$PAIRJAM burst. Kick the head queued $PAIR command directly
+ * inside that wake window (without burning retry budget) so commands land on epoch 1. */
+static void pair_queue_kick_on_rx(struct gpsd_app *app, uint64_t now)
+{
+	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0)
+		return;
+	if (app->pq_hold_until_ms && now < app->pq_hold_until_ms)
+		return;
+	app->pq_hold_until_ms = 0;
+	struct pair_cmd *c = &app->pq[app->pq_head];
+
+	if (c->tries > 0 && c->last_tx_ms >= now)
+		return; /* Already transmitted on this wake burst (e.g., via gnss_feed callback) */
+	char pkt[96];
+	size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
+
+	if (n > 0) {
+		ssize_t w = write(app->uart_fd, pkt, n);
+
+		if (w > 0)
+			app->uart_tx_bytes += (uint64_t)w;
+	}
+	if (c->first_tx_ms == 0)
+		c->first_tx_ms = now;
+	if (c->tries == 0)
+		c->tries = 1;
+	c->last_tx_ms = now;
+	app->uart_last_kick_ms = now;
 }
 
 /* Restore WAAS ON and RTCM3 OFF on clean shutdown so RTK raw stream stops with the service. */
@@ -1979,12 +2028,21 @@ int main(int argc, char **argv)
 					ssize_t n = read(app->uart_fd, buf, sizeof(buf));
 
 					if (n > 0) {
+						int fresh_burst = (app->uart_last_rx_ms == 0 ||
+								   now >= app->uart_last_rx_ms + 80);
+
 						app->uart_rx_bytes += (uint64_t)n;
+						app->uart_last_rx_ms = now;
 						broadcast_fds(app->raw_fds, MAX_TCP_CLIENTS, buf, (size_t)n);
 						gnss_feed(&app->st, buf, (size_t)n, now);
+						if (fresh_burst &&
+						    (app->uart_last_kick_ms == 0 || now >= app->uart_last_kick_ms + 60))
+							pair_queue_kick_on_rx(app, now);
 					} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
 						close(app->uart_fd);
 						app->uart_fd = -1;
+						app->uart_last_rx_ms = 0;
+						app->uart_last_kick_ms = 0;
 						snprintf(app->port_state, sizeof(app->port_state), "disconnected");
 					}
 				} else if (tag == -2) {

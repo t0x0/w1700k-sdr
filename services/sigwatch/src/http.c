@@ -206,11 +206,15 @@ static int post_get_str_strict(const char *body, const char *key, char *out, siz
 			else if (*p == 'b') { ch = '\b'; p++; }
 			else if (*p == 'f') { ch = '\f'; p++; }
 			else if (*p == 'u') {
+				if (!p[1] || !p[2] || !p[3] || !p[4])
+					return -1;
 				int d0 = hex_val(p[1]), d1 = hex_val(p[2]),
 				    d2 = hex_val(p[3]), d3 = hex_val(p[4]);
 				if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0)
 					return -1;
 				unsigned cp = (unsigned)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
+				if (cp == 0u)
+					return -1;
 				ch = (cp < 0x80u) ? (unsigned char)cp : 0x7fu;
 				p += 5;
 			} else {

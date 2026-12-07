@@ -771,9 +771,13 @@ $('audio-mode').onchange = () => {
 $('audio-vol').oninput = () => {
   if (audioMode !== 'off') ensureAudioUnlocked();
 };
-$('btn-audio-test').onclick = () => {
+$('btn-audio-test').onclick = async () => {
   const ctx = ensureAudioUnlocked();
-  if (ctx) playChime(audioMode === 'caution' ? 'caution' : 'alert', true);
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch (_) { return; }
+  }
+  playChime(audioMode === 'caution' ? 'caution' : 'alert', true);
 };
 $('btn-wh-save').onclick = async () => {
   const url = $('wh-url').value.trim();

@@ -282,6 +282,10 @@ class TacticalLedAndAlertsTest(unittest.TestCase):
             {'url': 'http://2852039166/x'},
             {'url': f'http://127.0.0.1:{wh_port}/ok\r\nX-Injected: yes'},
             '{"url":"http://127.0.0.1:8080/ok\\u000d\\u000aX-Injected: yes"}',
+            '{"url":"\\u0000http://169.254.169.254/"}',
+            '{"url":"http://127.0.0.1:9999/ok\\u0000\\r\\nX-Bad: 1"}',
+            '{"url":"http://127.0.0.1:9999/\\u',
+            '{"url":"http://127.0.0.1:9999/\\u00',
         ):
             code, raw = _http_req(http_port, 'POST', '/api/webhook', bad)
             self.assertEqual(code, 400, f'expected 400 for {bad!r}, got {code}: {raw}')

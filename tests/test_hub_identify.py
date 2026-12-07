@@ -86,12 +86,21 @@ class HubIdentifyTest(unittest.TestCase):
             if p.stderr is not None:
                 p.stderr.close()
 
-    def _spawn_hub(self, serial_file: Path, identify_file: Path, extra_args=()):
+    def _spawn_hub(
+        self,
+        serial_file: Path,
+        identify_file: Path,
+        proc_mtd: Path | None = None,
+        mtd_dir: Path | None = None,
+        extra_args=(),
+    ):
         port_file = self.tmp / f'hub-{len(self.procs)}.port'
         env = dict(
             os.environ,
             W1700K_SERIAL_FILE=str(serial_file),
             W1700K_LED_IDENTIFY_FILE=str(identify_file),
+            W1700K_PROC_MTD=str(proc_mtd or (self.tmp / 'no-proc-mtd')),
+            W1700K_MTD_DIR=str(mtd_dir or (self.tmp / 'no-mtd-dir')),
         )
         proc = subprocess.Popen(
             [
@@ -304,11 +313,83 @@ class HubIdentifyTest(unittest.TestCase):
         code, _ = _http_req(port, 'DELETE', '/api/identify')
         self.assertEqual(code, 405)
 
-        # 10. Absent serial file -> system.serial is null (never crashes)
-        serial_file.unlink()
-        code, raw = _http_req(port, 'GET', '/api/services')
+        # 10. Absent serial file & absent /proc/mtd on a fresh hubd -> system.serial is null
+        port_none = self._spawn_hub(self.tmp / 'no-serial', self.tmp / 'run-led2/identify')
+        code, raw = _http_req(port_none, 'GET', '/api/services')
         self.assertEqual(code, 200)
         self.assertIsNone(json.loads(raw.decode())['system']['serial'])
+
+    def test_calibration_mtd_readonly_serial_fallback_and_diag_redaction(self):
+        """When /proc/device-tree/chosen/w1700k,serial is absent (real W1700K hardware),
+        w1700k-hubd scans /proc/mtd for "calibration", opens /dev/mtdXro strictly O_RDONLY,
+        extracts serial_number= from the 0x800-byte window, caches it once at startup,
+        never leaks adjacent calibration credentials, and keeps /api/diag 100% redacted."""
+        mtd_serial = 'W1700KTEST000001'
+        proc_mtd = self.tmp / 'proc_mtd'
+        mtd_dir = self.tmp / 'dev_mtd'
+        mtd_dir.mkdir()
+        proc_mtd.write_text(
+            'dev:    size   erasesize  name\n'
+            'mtd0: 00080000 00040000 "bl2"\n'
+            'mtd1: 00380000 00040000 "fip"\n'
+            'mtd2: 00200000 00040000 "calibration"\n'
+            'mtd3: 07900000 00040000 "ubi"\n',
+            encoding='utf-8',
+        )
+        mtd2ro = mtd_dir / 'mtd2ro'
+        payload = (
+            b'wifi_psk=DO_NOT_LEAK_PSK\n'
+            + f'serial_number={mtd_serial}\x00\n'.encode('ascii')
+            + b'password=SECRET_CAL_PASS\r\n'
+        )
+        payload += b'\xff' * (2048 - len(payload))
+        mtd2ro.write_bytes(payload)
+        mtd2ro.chmod(0o444)  # read-only: any accidental O_RDWR open fails
+
+        port = self._spawn_hub(
+            serial_file=self.tmp / 'absent-dt-serial',
+            identify_file=self.tmp / 'run-led-mtd/identify',
+            proc_mtd=proc_mtd,
+            mtd_dir=mtd_dir,
+        )
+
+        # 1. GET /api/services returns the calibration serial and zero adjacent secrets
+        code, raw = _http_req(port, 'GET', '/api/services')
+        self.assertEqual(code, 200)
+        text = raw.decode('utf-8')
+        svcs = json.loads(text)
+        self.assertEqual(svcs['system']['serial'], mtd_serial)
+        self.assertNotIn('DO_NOT_LEAK_PSK', text)
+        self.assertNotIn('SECRET_CAL_PASS', text)
+
+        # 2. Cached once at startup: unlinking mtd2ro does not break subsequent polls (no repeat MTD reads)
+        mtd2ro.chmod(0o644)
+        mtd2ro.unlink()
+        code, raw2 = _http_req(port, 'GET', '/api/services')
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw2.decode())['system']['serial'], mtd_serial)
+
+        # 3. GET /api/diag (JSON + TXT) remains 100% redacted (ZERO serial or secret leak)
+        for path in ('/api/diag', '/api/diag?format=txt'):
+            code, d_raw = _http_req(port, 'GET', path)
+            self.assertEqual(code, 200)
+            d_txt = d_raw.decode('utf-8', errors='replace')
+            self.assertNotIn(mtd_serial, d_txt, f'{path} must NEVER leak calibration serial')
+            self.assertNotIn('DO_NOT_LEAK_PSK', d_txt)
+            self.assertNotIn('SECRET_CAL_PASS', d_txt)
+
+        # 4. /proc/mtd without "calibration" partition -> system.serial is null
+        proc_mtd_no_cal = self.tmp / 'proc_mtd_nocal'
+        proc_mtd_no_cal.write_text('dev:    size   erasesize  name\nmtd0: 00080000 00040000 "bl2"\n')
+        port2 = self._spawn_hub(
+            serial_file=self.tmp / 'absent-dt-serial-2',
+            identify_file=self.tmp / 'run-led-mtd2/identify',
+            proc_mtd=proc_mtd_no_cal,
+            mtd_dir=mtd_dir,
+        )
+        code, raw3 = _http_req(port2, 'GET', '/api/services')
+        self.assertEqual(code, 200)
+        self.assertIsNone(json.loads(raw3.decode())['system']['serial'])
 
     def test_hub_spa_identify_button_dropdown_and_node_check(self):
         html = HUB_SPA.read_text(encoding='utf-8')

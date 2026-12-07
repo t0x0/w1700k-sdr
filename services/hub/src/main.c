@@ -124,6 +124,8 @@ struct hub_cfg {
 	const char *led_hints_dir;
 	const char *led_identify_file;
 	const char *serial_file;
+	const char *proc_mtd;
+	const char *mtd_dir;
 	uint64_t health_interval_ms;
 	struct health_paths health;
 	struct service_cfg svcs[NUM_SERVICES];
@@ -242,6 +244,8 @@ struct hub_server {
 	struct thermal_state thermal;
 	int led_mode;
 	int led_fault_hint_written;
+	int have_serial;
+	char unit_serial[64];
 	struct ota_probe ota_probe;
 	struct gps_hw_state gps_hw;
 	struct gps_hw_state efr32_hw;
@@ -1499,31 +1503,29 @@ static void led_clear_hub_hint(struct hub_server *h)
 #define IDENTIFY_MIN_S 1
 #define IDENTIFY_MAX_S 300
 #define IDENTIFY_SANITY_MS ((uint64_t)(IDENTIFY_MAX_S + 60) * 1000ull)
+#define CALIBRATION_IDENTITY_BYTES 2048u
 
-static int read_unit_serial(const char *path, char *out, size_t cap)
+static void secure_wipe(void *ptr, size_t len)
 {
-	if (!out || cap < 2)
+	volatile unsigned char *p = (volatile unsigned char *)ptr;
+
+	while (len--)
+		*p++ = 0;
+}
+
+static int sanitize_serial_bytes(const unsigned char *raw, size_t len, char *out, size_t cap)
+{
+	if (!raw || !out || cap < 2)
 		return 0;
 	out[0] = '\0';
-	if (!path || !*path)
-		return 0;
-	FILE *f = fopen(path, "rb");
-
-	if (!f)
-		return 0;
-	char raw[128];
-	size_t n = fread(raw, 1, sizeof(raw) - 1, f);
-
-	fclose(f);
-	raw[n] = '\0';
 	size_t i = 0;
 
-	while (i < n && raw[i] != '\0' && (raw[i] == ' ' || raw[i] == '\t'))
+	while (i < len && raw[i] != 0x00 && raw[i] != 0xff && (raw[i] == ' ' || raw[i] == '\t'))
 		i++;
 	size_t o = 0;
 
-	while (i < n && raw[i] != '\0' && raw[i] != '\r' && raw[i] != '\n') {
-		unsigned char ch = (unsigned char)raw[i++];
+	while (i < len && raw[i] != 0x00 && raw[i] != 0xff && raw[i] != '\r' && raw[i] != '\n') {
+		unsigned char ch = raw[i++];
 
 		if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.') {
 			if (o + 1 < cap)
@@ -1534,6 +1536,149 @@ static int read_unit_serial(const char *path, char *out, size_t cap)
 	}
 	out[o] = '\0';
 	return o > 0;
+}
+
+static int read_unit_serial_file(const char *path, char *out, size_t cap)
+{
+	if (!out || cap < 2)
+		return 0;
+	out[0] = '\0';
+	if (!path || !*path)
+		return 0;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return 0;
+	unsigned char raw[128];
+	size_t total = 0;
+
+	while (total < sizeof(raw)) {
+		ssize_t n = read(fd, raw + total, sizeof(raw) - total);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	close(fd);
+	int ok = sanitize_serial_bytes(raw, total, out, cap);
+
+	secure_wipe(raw, sizeof(raw));
+	return ok;
+}
+
+/* Read-only fallback for real W1700K hardware where U-Boot unsets serial_number instead of
+ * exporting /proc/device-tree/chosen/w1700k,serial: scan /proc/mtd for "calibration", open
+ * /dev/mtdXro strictly O_RDONLY (zero NAND writes), read the 0x800-byte identity window,
+ * extract only serial_number=<val>, and wipe the buffer immediately. */
+static int read_unit_serial_mtd(const char *proc_mtd, const char *mtd_dir, char *out, size_t cap)
+{
+	if (!out || cap < 2)
+		return 0;
+	out[0] = '\0';
+	if (!proc_mtd || !*proc_mtd || !mtd_dir || !*mtd_dir)
+		return 0;
+
+	FILE *f = fopen(proc_mtd, "r");
+
+	if (!f)
+		return 0;
+	char mtd_num[8] = "";
+	char line[256];
+
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "mtd", 3) != 0 || !isdigit((unsigned char)line[3]))
+			continue;
+		const char *p = line + 3;
+		size_t dlen = 0;
+
+		while (isdigit((unsigned char)p[dlen]) && dlen + 1 < sizeof(mtd_num))
+			dlen++;
+		if (dlen == 0 || p[dlen] != ':')
+			continue;
+		const char *q = strstr(p + dlen + 1, "\"calibration\"");
+
+		if (!q)
+			continue;
+		char after = q[13];
+
+		if (after != '\0' && after != '\n' && after != '\r' && after != ' ' && after != '\t')
+			continue;
+		memcpy(mtd_num, p, dlen);
+		mtd_num[dlen] = '\0';
+		break;
+	}
+	fclose(f);
+	if (!mtd_num[0])
+		return 0;
+
+	char dev_path[512];
+	int dn = snprintf(dev_path, sizeof(dev_path), "%s/mtd%sro", mtd_dir, mtd_num);
+
+	if (dn < 0 || (size_t)dn >= sizeof(dev_path))
+		return 0;
+	int fd = open(dev_path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return 0;
+	unsigned char raw[CALIBRATION_IDENTITY_BYTES];
+	size_t total = 0;
+
+	while (total < sizeof(raw)) {
+		ssize_t n = read(fd, raw + total, sizeof(raw) - total);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	close(fd);
+
+	int found = 0;
+	size_t pos = 0;
+
+	while (pos < total) {
+		if (raw[pos] == 0xff)
+			break;
+		if (raw[pos] == '\r' || raw[pos] == '\n' || raw[pos] == '\0') {
+			pos++;
+			continue;
+		}
+		size_t line_start = pos;
+
+		while (pos < total && raw[pos] != '\r' && raw[pos] != '\n' &&
+		       raw[pos] != '\0' && raw[pos] != 0xff)
+			pos++;
+		size_t ls = line_start;
+
+		while (ls < pos && (raw[ls] == ' ' || raw[ls] == '\t'))
+			ls++;
+		if (pos - ls > 14 && memcmp(raw + ls, "serial_number=", 14) == 0) {
+			if (sanitize_serial_bytes(raw + ls + 14, pos - (ls + 14), out, cap)) {
+				found = 1;
+				break;
+			}
+		}
+	}
+	secure_wipe(raw, sizeof(raw));
+	return found;
+}
+
+static void load_unit_serial(struct hub_server *h)
+{
+	h->have_serial = 0;
+	h->unit_serial[0] = '\0';
+	if (read_unit_serial_file(h->cfg.serial_file, h->unit_serial, sizeof(h->unit_serial)) ||
+	    read_unit_serial_mtd(h->cfg.proc_mtd, h->cfg.mtd_dir, h->unit_serial, sizeof(h->unit_serial)))
+		h->have_serial = 1;
 }
 
 static int led_identify_read_remaining(const char *path, uint64_t now)
@@ -2031,15 +2176,11 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_put_json_str(&sb, h->health.board);
 	else
 		sb_puts(&sb, "null");
-	{
-		char serial[64];
-
-		sb_puts(&sb, ",\"serial\":");
-		if (read_unit_serial(h->cfg.serial_file, serial, sizeof(serial)))
-			sb_put_json_str(&sb, serial);
-		else
-			sb_puts(&sb, "null");
-	}
+	sb_puts(&sb, ",\"serial\":");
+	if (h->have_serial)
+		sb_put_json_str(&sb, h->unit_serial);
+	else
+		sb_puts(&sb, "null");
 	if (h->health.have_uptime)
 		sb_printf(&sb, ",\"uptime_s\":%llu", (unsigned long long)h->health.uptime_s);
 	else
@@ -4544,7 +4685,7 @@ static int usage(void)
 		"       [--ota-script PATH] [--ota-confirmed-file PATH] [--durable-lock PATH] [--ota-poll-ms N]\n"
 		"       [--conf-dir DIR] [--overrides-script PATH] [--logs-dir DIR]\n"
 		"       [--hwmon-dir DIR] [--meminfo-file FILE] [--work-dir DIR] [--net-dir DIR] [--net-iface NAME]\n"
-		"       [--board-file FILE] [--serial-file FILE] [--uptime-file FILE] [--health-ms N]\n"
+		"       [--board-file FILE] [--serial-file FILE] [--proc-mtd FILE] [--mtd-dir DIR] [--uptime-file FILE] [--health-ms N]\n"
 		"       [--thermal-etc PATH] [--thermal-run PATH] [--reset-bin PATH] [--radio-dev PATH]\n"
 		"       [--led-etc PATH] [--led-run-mode PATH] [--led-hints-dir DIR] [--led-identify-file PATH]\n"
 		"       [--sniffer-script PATH] [--sniffer-run DIR] [--sniffer-port N]\n"
@@ -4651,6 +4792,10 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 			c->led_identify_file = v;
 		} else if (!strcmp(a, "--serial-file")) {
 			c->serial_file = v;
+		} else if (!strcmp(a, "--proc-mtd")) {
+			c->proc_mtd = v;
+		} else if (!strcmp(a, "--mtd-dir")) {
+			c->mtd_dir = v;
 		} else if (!strcmp(a, "--health-ms")) {
 			char *end = NULL;
 
@@ -4789,6 +4934,8 @@ int main(int argc, char **argv)
 		.led_hints_dir = "/run/w1700k-led-hints",
 		.led_identify_file = "/run/w1700k-led/identify",
 		.serial_file = "/proc/device-tree/chosen/w1700k,serial",
+		.proc_mtd = "/proc/mtd",
+		.mtd_dir = "/dev",
 		.health_interval_ms = HEALTH_SAMPLE_MS,
 		.ota_poll_idle_ms = OTA_POLL_IDLE_MS,
 		.ota_poll_pending_ms = OTA_POLL_PENDING_MS,
@@ -4910,6 +5057,8 @@ int main(int argc, char **argv)
 	const char *env_confirmed = getenv("W1700K_OTA_CONFIRMED");
 	const char *env_ident = getenv("W1700K_LED_IDENTIFY_FILE");
 	const char *env_serial = getenv("W1700K_SERIAL_FILE");
+	const char *env_proc_mtd = getenv("W1700K_PROC_MTD");
+	const char *env_mtd_dir = getenv("W1700K_MTD_DIR");
 
 	if (env_confirmed && env_confirmed[0])
 		h->cfg.ota_confirmed_file = env_confirmed;
@@ -4917,6 +5066,10 @@ int main(int argc, char **argv)
 		h->cfg.led_identify_file = env_ident;
 	if (env_serial && env_serial[0])
 		h->cfg.serial_file = env_serial;
+	if (env_proc_mtd && env_proc_mtd[0])
+		h->cfg.proc_mtd = env_proc_mtd;
+	if (env_mtd_dir && env_mtd_dir[0])
+		h->cfg.mtd_dir = env_mtd_dir;
 	if (parse_args(argc, argv, &h->cfg)) {
 		free(h);
 		return usage();
@@ -4960,6 +5113,7 @@ int main(int argc, char **argv)
 	thermal_init(&h->thermal);
 	thermal_load_conf(&h->thermal, h->cfg.thermal_etc_conf, h->cfg.thermal_run_conf);
 	led_load_mode(h);
+	load_unit_serial(h);
 	cpu_meter_sample(&h->cpu, last_bind_ms);
 	health_sample(&h->cfg.health, &h->health, last_bind_ms);
 	thermal_step_fan(&h->thermal, h->cfg.health.hwmon_dir, h->health.have_temp, h->health.temp_c);
